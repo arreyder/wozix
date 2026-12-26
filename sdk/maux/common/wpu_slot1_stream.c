@@ -93,6 +93,14 @@ void wpu_s1_stream_set_pid_live(wpu_s1_pid_live_fn fn)
 
 static int s1_self_pid(void) { return (int)getpid(); }
 
+/* A2-3755 fork guard: a context inherited across fork() belongs to
+ * the parent pid recorded at init.  Foreign pids are rejected
+ * without touching hardware, the gate, or the lease fd/path. */
+static int s1_ctx_foreign(int owner_pid)
+{
+    return owner_pid > 0 && owner_pid != s1_self_pid();
+}
+
 /* --- fd-held lease (RFC section 3) --- */
 /* Acquire outcomes: 1 = acquired fresh, 2 = acquired by reclaiming a
  * stale owner's lease (caller must CTRL.RESET before first START),
@@ -487,6 +495,7 @@ wpu_offload_status_t wpu_s1_sha256_init(wpu_s1_sha256_ctx *ctx)
     ctx->lease_fd = -1;
     if (!s1_stream_open(&ctx->lease_fd, &reclaimed, &why))
         return why;                      /* SW route, sw ctx ready */
+    ctx->owner_pid = s1_self_pid();
     if (s1_exec(WPU_S1_OP_SHA256_INIT, (const uint8_t *)"", 0) != 0) {
         s1_hw_fail(&ctx->lease_fd);
         s1_gate_end();
@@ -502,6 +511,12 @@ int wpu_s1_sha256_update(wpu_s1_sha256_ctx *ctx, const uint8_t *buf,
 {
     if (ctx->failed)
         return -1;
+    if (s1_ctx_foreign(ctx->owner_pid)) {
+        ctx->on_device = 0;      /* forked child: never touch hw/lease */
+        ctx->failed = 1;
+        ctx->route = WPU_S1_ROUTE_SW;
+        return -1;
+    }
     if (!ctx->on_device)
         return -1;               /* caller runs its software core */
     while (len > 0) {
@@ -525,6 +540,12 @@ int wpu_s1_sha256_finish(wpu_s1_sha256_ctx *ctx, uint8_t md[32])
     unsigned i;
     if (ctx->failed)
         return -1;
+    if (s1_ctx_foreign(ctx->owner_pid)) {
+        ctx->on_device = 0;      /* forked child: never touch hw/lease */
+        ctx->failed = 1;
+        ctx->route = WPU_S1_ROUTE_SW;
+        return -1;
+    }
     if (!ctx->on_device)
         return -1;               /* caller runs its software core */
     if (s1_exec(WPU_S1_OP_SHA256_FINAL, (const uint8_t *)"", 0) != 0 ||
@@ -545,6 +566,8 @@ int wpu_s1_sha256_finish(wpu_s1_sha256_ctx *ctx, uint8_t md[32])
 
 void wpu_s1_sha256_abort(wpu_s1_sha256_ctx *ctx)
 {
+    if (s1_ctx_foreign(ctx->owner_pid))
+        return;                  /* forked child: parent owns the lease */
     if (ctx->on_device) {
         s1_wr(WPU_S1_REG_CTRL, WPU_S1_CTRL_RESET);
         ctx->on_device = 0;
@@ -562,6 +585,7 @@ wpu_offload_status_t wpu_s1_crc32_init(wpu_s1_crc32_ctx *ctx)
     ctx->lease_fd = -1;
     if (!s1_stream_open(&ctx->lease_fd, &reclaimed, &why))
         return why;
+    ctx->owner_pid = s1_self_pid();
     if (s1_exec(WPU_S1_OP_CRC32_INIT, (const uint8_t *)"", 0) != 0) {
         s1_hw_fail(&ctx->lease_fd);
         s1_gate_end();
@@ -577,6 +601,12 @@ int wpu_s1_crc32_update(wpu_s1_crc32_ctx *ctx, const uint8_t *buf,
 {
     if (ctx->failed)
         return -1;
+    if (s1_ctx_foreign(ctx->owner_pid)) {
+        ctx->on_device = 0;      /* forked child: never touch hw/lease */
+        ctx->failed = 1;
+        ctx->route = WPU_S1_ROUTE_SW;
+        return -1;
+    }
     if (!ctx->on_device)
         return -1;               /* caller runs its software core */
     while (len > 0) {
@@ -601,6 +631,12 @@ int wpu_s1_crc32_finish(wpu_s1_crc32_ctx *ctx, uint32_t *out)
     uint32_t v = 0;
     if (ctx->failed)
         return -1;
+    if (s1_ctx_foreign(ctx->owner_pid)) {
+        ctx->on_device = 0;      /* forked child: never touch hw/lease */
+        ctx->failed = 1;
+        ctx->route = WPU_S1_ROUTE_SW;
+        return -1;
+    }
     if (!ctx->on_device)
         return -1;               /* caller runs its software core */
     if (s1_exec(WPU_S1_OP_CRC32_FINAL, (const uint8_t *)"", 0) != 0 ||
@@ -622,6 +658,8 @@ int wpu_s1_crc32_finish(wpu_s1_crc32_ctx *ctx, uint32_t *out)
 
 void wpu_s1_crc32_abort(wpu_s1_crc32_ctx *ctx)
 {
+    if (s1_ctx_foreign(ctx->owner_pid))
+        return;                  /* forked child: parent owns the lease */
     if (ctx->on_device) {
         s1_wr(WPU_S1_REG_CTRL, WPU_S1_CTRL_RESET);
         ctx->on_device = 0;

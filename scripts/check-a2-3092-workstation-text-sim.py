@@ -481,14 +481,22 @@ check(bool(m_prom) and
 m_lib = re.search(r'^\$\(PORTS\)/sbase/libutil\.a:.*?'
                   r'(?=^\$\(PORTS\)/sbase/libutil-oz\.a:)', mk, re.M | re.S)
 libblock = m_lib.group(0) if m_lib else ''
-check(libblock.count('-Os -ffunction-sections -fdata-sections') >= 2 and
-      '-Oz -ffunction-sections' not in libblock,
+# Only Makefile recipe lines (tab-led) count: prose comments between
+# rules mention -Os/-Oz and must not pollute the flag audit.
+librecipe = "\n".join(l for l in libblock.splitlines() if l.startswith("\t"))
+check(librecipe.count('-Os -ffunction-sections -fdata-sections') >= 2 and
+      '-Oz -ffunction-sections' not in librecipe,
       'shared sbase libutil/libutf archive stays -Os')
+# Terminate at the next ports-binary rule (any tool): PR #112 inserted
+# the sha256sum.bin rule (whose comment mentions -Os) between
+# libutil-oz.a and sha1sum.bin, so anchoring on sha1sum.bin made the
+# -Oz block swallow that rule (A2-3755 WP #1093 1/549).
 m_oz = re.search(r'^\$\(PORTS\)/sbase/libutil-oz\.a:.*?'
-                 r'(?=^\$\(BIN\)/ports/sha1sum\.bin:)', mk, re.M | re.S)
+                 r'(?=^\$\(BIN\)/ports/)', mk, re.M | re.S)
 ozblock = m_oz.group(0) if m_oz else ''
-check(ozblock.count('-Oz -ffunction-sections -fdata-sections') >= 2 and
-      '-Os' not in ozblock,
+ozrecipe = "\n".join(l for l in ozblock.splitlines() if l.startswith("\t"))
+check(ozrecipe.count('-Oz -ffunction-sections -fdata-sections') >= 2 and
+      '-Os' not in ozrecipe,
       'separate libutil-oz archive compiles libutil/libutf at -Oz')
 for tool in ('wc', 'cut', 'paste'):
     src = (ROOT / 'build' / 'ports' / 'sbase' / 'src' / (tool + '.c'))

@@ -32,6 +32,7 @@ extern pid_t waitpid(pid_t pid, int *status, int options);
 #include <kstat.h>
 #include <wpu.h>
 #include <wpu_svc.h>
+#include <errno.h>
 #include <wpu_slot1_stream.h>
 
 static int checks, fails;
@@ -199,6 +200,19 @@ void wpu_s1s_reg_write(unsigned reg, uint8_t val)
     default:
         break;
     }
+}
+
+/* A2-3755 failed-rewind injection: --wrap=lseek fails SEEK_SET only
+ * while wrap_fail_setseek is set (other lseek calls pass through). */
+extern off_t __real_lseek(int fd, off_t off, int whence);
+static int wrap_fail_setseek;
+off_t __wrap_lseek(int fd, off_t off, int whence)
+{
+    if (wrap_fail_setseek && whence == SEEK_SET) {
+        errno = ESPIPE;
+        return (off_t)-1;
+    }
+    return __real_lseek(fd, off, whence);
 }
 
 /* wpu_offload.c host reg hooks: delegate to the fake window. */
@@ -1062,6 +1076,89 @@ static void test_reclaim_rival_race(void)
     unlink(lease_path);
 }
 
+/* A2-3755 fork safety: a child inheriting a live context is
+ * rejected by update/finish and its abort is a no-op; the parent
+ * lease and stream survive untouched. */
+static void test_fork_child_ctx_rejected(void)
+{
+    wpu_s1_sha256_ctx ctx;
+    wpu_s1_crc32_ctx cctx;
+    uint8_t md[32], expect[32];
+    uint32_t crc = 0;
+    pid_t child;
+    int status;
+
+    wpu_sha256_sw(pattern, 1024, expect);
+    check(wpu_s1_sha256_init(&ctx) == WPU_OFFLOAD_OK && ctx.on_device,
+          "fork-guard sha init");
+    check(ctx.owner_pid == (int)getpid(), "fork-guard owner pid recorded");
+    check(wpu_s1_sha256_update(&ctx, pattern, 512) == 0, "fork-guard parent upd");
+    child = fork();
+    check(child >= 0, "fork-guard fork");
+    if (child == 0) {
+        if (wpu_s1_sha256_update(&ctx, pattern, 512) == 0)
+            _exit(2);
+        if (!ctx.failed)
+            _exit(3);
+        if (wpu_s1_sha256_finish(&ctx, md) == 0)
+            _exit(4);
+        wpu_s1_sha256_abort(&ctx);
+        if (access(lease_path, F_OK) != 0)
+            _exit(5);   /* child dropped the parent's lease */
+        _exit(0);
+    }
+    check(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+          WEXITSTATUS(status) == 0, "fork-guard child rejected cleanly");
+    check(access(lease_path, F_OK) == 0, "fork-guard parent lease survives");
+    check(wpu_s1_sha256_update(&ctx, pattern + 512, 512) == 0,
+          "fork-guard parent upd2");
+    check(wpu_s1_sha256_finish(&ctx, md) == 0, "fork-guard parent finish");
+    check(memcmp(md, expect, 32) == 0, "fork-guard parent digest exact");
+    check(access(lease_path, F_OK) != 0, "fork-guard parent releases lease");
+
+    check(wpu_s1_crc32_init(&cctx) == WPU_OFFLOAD_OK && cctx.on_device,
+          "fork-guard crc init");
+    check(cctx.owner_pid == (int)getpid(), "fork-guard crc owner pid");
+    child = fork();
+    check(child >= 0, "fork-guard crc fork");
+    if (child == 0) {
+        if (wpu_s1_crc32_update(&cctx, pattern, 512) == 0)
+            _exit(2);
+        wpu_s1_crc32_abort(&cctx);
+        if (access(lease_path, F_OK) != 0)
+            _exit(5);
+        _exit(0);
+    }
+    check(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+          WEXITSTATUS(status) == 0, "fork-guard crc child rejected");
+    check(wpu_s1_crc32_finish(&cctx, &crc) == 0, "fork-guard crc parent finish");
+}
+
+/* A2-3755 midstream fault + failed rewind: explicit -1, never a
+ * silently wrong digest (seekable recovery and non-seekable SW
+ * routing are covered by test_err_no_stream/test_fd_helpers). */
+static void test_failed_rewind_explicit_error(void)
+{
+    int fd, route = -1;
+    uint8_t md[32], expect[32];
+
+    wpu_sha256_sw(pattern, 2048, expect);
+    fd = write_tmp(pattern, 2048);
+    check(fd >= 0, "rewind-fail tmpfile");
+    fake_drop = 1;
+    wrap_fail_setseek = 1;
+    check(stream_file_sha(fd, md, &route) == -1,
+          "rewind-fail returns explicit -1");
+    check(access(lease_path, F_OK) != 0, "rewind-fail lease released");
+    wrap_fail_setseek = 0;
+    fake_drop = 0;
+    fake_reset_device();
+    check(lseek(fd, 0, SEEK_SET) == 0, "rewind-fail seek restored");
+    check(stream_file_sha(fd, md, &route) == 0, "rewind-fail recovery ok");
+    check(memcmp(md, expect, 32) == 0, "rewind-fail recovery digest exact");
+    close(fd);
+}
+
 int main(void)
 {
     snprintf(lease_path, sizeof lease_path, "/tmp/wpu-stream-test-%ld.lck",
@@ -1087,6 +1184,8 @@ int main(void)
     test_creator_reclaimer_race();
     test_reclaimer_empty_read_race();
     test_reclaim_rival_race();
+    test_fork_child_ctx_rejected();
+    test_failed_rewind_explicit_error();
 
     unlink(lease_path);
     printf("wpu_slot1_stream_host_test: %d checks, %d failures\n",

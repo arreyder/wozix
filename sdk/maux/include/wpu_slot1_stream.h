@@ -38,7 +38,14 @@
  *
  * Route reporting for WOZIX_OFFLOAD_TRACE=1 callers: ctx.route is
  * WPU_S1_ROUTE_SLOT1 only when the hardware actually completed the
- * stream; WPU_S1_ROUTE_SW otherwise. */
+ * stream; WPU_S1_ROUTE_SW otherwise.
+ *
+ * Fork safety (A2-3755): init records owner_pid = getpid().  A
+ * forked child inheriting this context (and its lease_fd) is
+ * rejected by update/finish (failed, SW route) and abort is a
+ * no-op there: it can neither drive the hardware nor RESET,
+ * close or unlink the parent's lease.  Only the owner pid may
+ * operate on or release the lease. */
 #ifndef _MAUX_WPU_SLOT1_STREAM_H
 #define _MAUX_WPU_SLOT1_STREAM_H
 
@@ -106,6 +113,7 @@ void wpu_s1_stream_set_test_hook(wpu_s1_test_hook_fn fn);
  * contract is the caller's restart, exactly as sha256sum does). */
 typedef struct {
     int lease_fd;          /* fd-held lease, -1 when not held */
+    int owner_pid;         /* getpid() at init (A2-3755 fork guard) */
     uint8_t on_device;     /* stream lives in the Slot-1 engine */
     uint8_t failed;        /* hardware op failed; caller restarts SW */
     uint8_t route;         /* WPU_S1_ROUTE_* */
@@ -126,6 +134,7 @@ void wpu_s1_sha256_abort(wpu_s1_sha256_ctx *ctx);   /* RESET+release */
 /* --- CRC-32 streaming context (IEEE, zlib final form) --- */
 typedef struct {
     int lease_fd;
+    int owner_pid;         /* getpid() at init (A2-3755 fork guard) */
     uint8_t on_device;
     uint8_t failed;
     uint8_t route;

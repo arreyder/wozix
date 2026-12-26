@@ -33,8 +33,11 @@
 #include "crc32_core.h"
 #include <wpu_slot1_stream.h>   /* A2-3696 Slot-1 streaming */
 
-/* One reducer window; the guest buffer is static (no allocation). */
-#define CRC32_CHUNK 4096u
+/* One filesystem-native chunk (A2-3755 owner criteria: 512 B default
+ * in both sha256sum and crc32); the guest buffer is static (no
+ * allocation).  The reducer seed op accepts any window length, and
+ * the state chaining is chunk-size independent. */
+#define CRC32_CHUNK 512u
 static uint8_t crc_buf[CRC32_CHUNK];
 
 static void usage(void)
@@ -58,7 +61,7 @@ static uint8_t lanes_code(unsigned lanes)
     return A2F_RDC_LANES_1;
 }
 
-/* CRC-32 of an open fd through the SDK.  Each 4 KiB window is a seeded
+/* CRC-32 of an open fd through the SDK.  Each 512 B window is a seeded
  * reducer op (A2-1683): the running state is the previous window's final
  * CRC xored with 0xFFFFFFFF, so there is no crc32_combine on the hot path.
  * Returns 0, or -1 on a read error.  *out is the final CRC, *bytes the
