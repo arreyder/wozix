@@ -148,6 +148,12 @@ static int crc_named(a2f_sdk_t *sdk, const char *name, int fd, int no_offload)
     uint32_t bytes = 0u;
     int sr = 1;
 
+    /* A2-3761 (gh#48): fd 0 defaults to Apple II text translation (bit 7
+     * masked, CR -> LF).  Hashing binary stdin (file redirect, pipe or "-")
+     * requires raw pass-through; stdout stays text for the digest line. */
+    if (fd == 0)
+        (void)maux_set_binary(0, 1);
+
     if (!no_offload)
         sr = crc_fd_slot1(fd, &crc, &bytes);
     if (sr == 0) {

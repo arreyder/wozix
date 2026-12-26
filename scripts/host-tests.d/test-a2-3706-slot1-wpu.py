@@ -11,9 +11,14 @@ Covered for both shipped binaries:
   * file input, empty file, multiple files: exact digests, exit status,
     backend=slot1-wpu-stream trace, op 3..5 / 6..8 register traffic and
     lease create/unlink.
-  * stdin: tty (default fdstat) and pipe (fdstat=1) must stay software with
-    no lease/no hardware writes (guest lseek fails on non-files, IO-01);
-    file-backed stdin (fdstat=3) takes the hardware route with exact digest.
+  * stdin (A2-3761, gh#48): all three input modes (file argument,
+    file-backed stdin `<` redirect represented by fdstat=3, and pipe
+    fdstat=1) hash raw bytes with maux_set_binary(0,1); tty (default
+    fdstat) and pipe stay software with no lease/no hardware writes
+    (guest lseek fails on non-files, IO-01); file-backed stdin takes the
+    hardware route.  Both offload-enabled and WOZIX_NO_OFFLOAD=1 paths
+    are covered with all 256 byte values, embedded NULs, CR/LF/CRLF and
+    high-bit data ($8A/$8D/$FF), scored against hashlib.sha256/zlib.crc32.
   * live contention: SYS_KSTAT op-2 authoritative live mask, kill fallback
     ERR_INVAL (0xE1) and ERR_PERM (0xF1) live; lease preserved, software
     fallback, exact digest.  Real two-process contention via a shared host
@@ -57,16 +62,16 @@ VR_CPU = ROOT / "tools" / "vendor" / "vrEmu6502" / "src" / "vrEmu6502.c"
 HOST_SCRIPT = ROOT / "scripts" / "test-wpu-slot1-stream-host.sh"
 
 TOOLS = ("sha256sum", "crc32")
-# Shipped card binaries (size, sha256) on merged main b9bb328e +
-# A2-3755 (512 B crc32 chunks, owner_pid fork guard).
+# Shipped card binaries (size, sha256) at base 2d309d07 + A2-3761
+# (patch 0015 raw fd 0; crc32 includes A2-3755 512 B chunks/fork guard).
 PINNED = {
     "sha256sum": (
-        38092,
-        "4fe350e133deea051dfe49974c4cd44db4edf394623becc7e4e6b33524badfcb",
+        38168,
+        "1f7364ed4a9e0baeaf8dd56941e42eee83f4156b07d2e02ee8b7becfd78a8d5f",
     ),
     "crc32": (
-        18035,
-        "f630ddb360950c15750955b6e716e9d8c73284ab0d2429877b617a42c02be15c",
+        18115,
+        "3e4d8ccf53c4c17f24928ad4c65991c4acd65f0e202d3233a75ba293311f4846",
     ),
 }
 
@@ -79,6 +84,11 @@ DATA_4K = bytes((i * 37 + 11) & 0xFF for i in range(4096))
 DATA_BIG = bytes((0x0A if i % 32 == 31 else (i * 29 + 7) & 0xFF)
                  for i in range(BIG_LEN))
 STDIN_BYTES = b"Ab\x8d\x0d\xff\x80hello\n"
+# A2-3761 regression corpus: all 256 byte values, embedded NULs, CR, LF,
+# CRLF, and high-bit data including $8A/$8D/$FF; >512 B to span crc32/sha
+# streaming chunks and >2045 B to exercise the sha256 software route.
+BIN_STDIN = (bytes(range(256)) * 9 +
+             b"\x00\x00nul\r\n\x0d\x0a\x8a\x8d\xff\x80")
 
 
 class Failure(AssertionError):
@@ -125,10 +135,13 @@ def crc_out(name, data):
                               len(data), name)).encode()
 
 
-def sw_trace(tool, name, data_len):
+def sw_trace(tool, name, data_len, offload_disabled=False):
     if tool == "crc32":
         return ("crc32: %s: backend=sw\n" % name).encode()
-    reason = "too_large" if data_len > 2045 else "no_card"
+    if offload_disabled:
+        reason = "offload_disabled"
+    else:
+        reason = "too_large" if data_len > 2045 else "no_card"
     return ("sha256sum: %s: backend=sw reason=%s\n" %
             (name, reason)).encode()
 
@@ -269,7 +282,7 @@ def assert_hw_log(res, tool, name, updates=True, fresh=True):
           "%s %s: lease not released" % (tool, name))
 
 
-def assert_sw_log(res, tool, name, data_len):
+def assert_sw_log(res, tool, name, data_len, offload_disabled=False):
     log = res.log
     check("wpu start" not in log,
           "%s %s: hardware started on software fallback" % (tool, name))
@@ -277,7 +290,8 @@ def assert_sw_log(res, tool, name, data_len):
           "%s %s: fresh lease created on software fallback" % (tool, name))
     check("unlink name=WPU-STREAM.LCK result=ok" not in log,
           "%s %s: lease unlinked on software fallback" % (tool, name))
-    eq("software trace", res.err, sw_trace(tool, name, data_len))
+    eq("software trace", res.err,
+       sw_trace(tool, name, data_len, offload_disabled))
 
 
 def test_file_hardware(g):
@@ -336,30 +350,65 @@ def test_empty_and_multi(g):
 
 
 def test_stdin_io(g):
-    decoded = decode_fd0_text(STDIN_BYTES)
+    noff_env = ("WOZIX_NO_OFFLOAD=1", "WOZIX_OFFLOAD_TRACE=1")
     for tool in TOOLS:
         name = "<stdin>" if tool == "sha256sum" else "-"
-        want = (sha_out(name, decoded) if tool == "sha256sum"
-                else crc_out(name, decoded))
-        # tty fdstat (default 0x80): explicit kind gate -> software, no hardware.
-        res = g.run(tool, (), stdin=STDIN_BYTES)
-        eq("%s stdin tty rc" % tool, res.rc, 0)
-        eq("%s stdin tty out" % tool, res.out, want)
-        assert_sw_log(res, tool, name, len(decoded))
-        # pipe fdstat=1: explicit kind gate -> software, no hardware.
-        res = g.run(tool, (), stdin=STDIN_BYTES,
-                    extra=("--fdstat", "0:1"))
-        eq("%s stdin pipe rc" % tool, res.rc, 0)
-        eq("%s stdin pipe out" % tool, res.out, want)
-        assert_sw_log(res, tool, name, len(decoded))
-        # file-backed stdin fdstat=3: regular-file gate -> hardware route.
-        res = g.run(tool, (), stdin=STDIN_BYTES,
-                    extra=("--fdstat", "0:3"))
-        eq("%s stdin file rc" % tool, res.rc, 0)
-        eq("%s stdin file out" % tool, res.out, want)
-        eq("%s stdin file trace" % tool, res.err, hw_trace(tool, name))
-        assert_hw_log(res, tool, name)
-    print("ok   stdin tty/pipe software (IO-01) + file-backed stdin hardware")
+        for label, payload in (("raw-mixed", STDIN_BYTES),
+                               ("all-256", BIN_STDIN)):
+            want = (sha_out(name, payload) if tool == "sha256sum"
+                    else crc_out(name, payload))
+            # tty fdstat (default 0x80): explicit kind gate -> software, no
+            # hardware; stdin bytes are raw (A2-3761).
+            res = g.run(tool, (), stdin=payload)
+            eq("%s stdin %s tty rc" % (tool, label), res.rc, 0)
+            eq("%s stdin %s tty out" % (tool, label), res.out, want)
+            assert_sw_log(res, tool, name, len(payload))
+            # pipe fdstat=1: explicit kind gate -> software, no hardware,
+            # both offload-enabled and WOZIX_NO_OFFLOAD=1 paths.
+            res = g.run(tool, (), stdin=payload, extra=("--fdstat", "0:1"))
+            eq("%s stdin %s pipe rc" % (tool, label), res.rc, 0)
+            eq("%s stdin %s pipe out" % (tool, label), res.out, want)
+            assert_sw_log(res, tool, name, len(payload))
+            res = g.run(tool, (), stdin=payload, extra=("--fdstat", "0:1"),
+                        envs=noff_env)
+            eq("%s stdin %s pipe noff rc" % (tool, label), res.rc, 0)
+            eq("%s stdin %s pipe noff out" % (tool, label), res.out, want)
+            assert_sw_log(res, tool, name, len(payload),
+                          offload_disabled=True)
+            # file-backed stdin fdstat=3 (`<` redirect): regular-file gate ->
+            # hardware route when offload enabled, software under NO_OFFLOAD.
+            res = g.run(tool, (), stdin=payload,
+                        extra=("--fdstat", "0:3"))
+            eq("%s stdin %s file rc" % (tool, label), res.rc, 0)
+            eq("%s stdin %s file out" % (tool, label), res.out, want)
+            eq("%s stdin %s file trace" % (tool, label), res.err,
+               hw_trace(tool, name))
+            assert_hw_log(res, tool, name)
+            res = g.run(tool, (), stdin=payload,
+                        extra=("--fdstat", "0:3"), envs=noff_env)
+            eq("%s stdin %s file noff rc" % (tool, label), res.rc, 0)
+            eq("%s stdin %s file noff out" % (tool, label), res.out, want)
+            assert_sw_log(res, tool, name, len(payload),
+                          offload_disabled=True)
+            # File argument: both offload-enabled and WOZIX_NO_OFFLOAD=1.
+            res = g.run(tool, ("BIN",), files={"BIN": payload})
+            eq("%s file %s rc" % (tool, label), res.rc, 0)
+            eq("%s file %s out" % (tool, label), res.out,
+               (sha_out("BIN", payload) if tool == "sha256sum"
+                else crc_out("BIN", payload)))
+            eq("%s file %s trace" % (tool, label), res.err,
+               hw_trace(tool, "BIN"))
+            assert_hw_log(res, tool, "BIN")
+            res = g.run(tool, ("BIN",), files={"BIN": payload},
+                        envs=noff_env)
+            eq("%s file %s noff rc" % (tool, label), res.rc, 0)
+            eq("%s file %s noff out" % (tool, label), res.out,
+               (sha_out("BIN", payload) if tool == "sha256sum"
+                else crc_out("BIN", payload)))
+            assert_sw_log(res, tool, "BIN", len(payload),
+                          offload_disabled=True)
+    print("ok   stdin raw all modes (file/< /pipe) x offload/no-offload "
+          "+ all-256/NUL/CR/LF/CRLF/high-bit")
 
 
 def test_live_contention(g):

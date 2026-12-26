@@ -250,11 +250,9 @@ def _(g):
 
 # ---------------- crc32 ----------------
 def crc_line(data: bytes, name: str) -> bytes:
-    if name == "-":
-        # crc32 never sets stdin binary, so the guest text layer normalizes
-        # stdin bytes: strip high bit, CR ($0D/$8D) becomes LF. File inputs
-        # stay raw (probed per-byte, A2-3125). Length is unchanged.
-        data = bytes(0x0A if (b & 0x7F) == 0x0D else b & 0x7F for b in data)
+    # A2-3761 (gh#48): crc32 calls maux_set_binary(0, 1) before hashing
+    # fd 0, so stdin and file inputs both hash the exact bytes (all 256
+    # values, NULs, CR/LF/CRLF and high-bit data).
     return (b"%08x %d %s\n" % (zlib.crc32(data) & 0xFFFFFFFF, len(data), name.encode()))
 
 USAGE = (b"usage: crc32 [--no-offload] [--lanes 1|2|4] [file ...]\n"
@@ -270,6 +268,31 @@ def _(g):
         st, out, err = g.run("crc32", ["--no-offload"], data)
         eq(f"status {data[:8]!r}", st, 0); eq(f"stdout {data[:8]!r}", out, crc_line(data, "-"))
         eq("stderr", err, b"")
+
+@case("crc32 binary stdin raw: all 256 bytes, NUL, CR/LF/CRLF, high-bit (A2-3761)")
+def _(g):
+    data = (bytes(range(256)) * 9 +
+            b"\x00\x00nul\r\n\x0d\x0a\x8a\x8d\xff\x80")
+    for args in ([], ["-"], ["--no-offload"], ["--no-offload", "-"]):
+        st, out, err = g.run("crc32", args, data)
+        eq(f"status {args}", st, 0)
+        eq(f"stdout {args}", out, crc_line(data, "-"))
+        eq(f"stderr {args}", err, b"")
+    st, out, err = g.run("crc32", [], data, env=["WOZIX_NO_OFFLOAD=1"])
+    eq("status NO_OFFLOAD", st, 0)
+    eq("stdout NO_OFFLOAD", out, crc_line(data, "-"))
+    eq("stderr NO_OFFLOAD", err, b"")
+    st, out, err = g.run("crc32", ["--no-offload", "bin"], b"",
+                         {"bin": data})
+    eq("status file", st, 0)
+    eq("stdout file", out, crc_line(data, "bin"))
+    eq("stderr file", err, b"")
+    # Pin raw vs translated: the old fd0 text layer would hash other bytes.
+    translated = bytes(0x0A if (b & 0x7F) == 0x0D else b & 0x7F
+                       for b in data)
+    eq("fixture catches fd0 translation",
+       (zlib.crc32(data) & 0xFFFFFFFF) ==
+       (zlib.crc32(translated) & 0xFFFFFFFF), False)
 
 @case("crc32 file args in order, sizes exact, >4KiB chunk-spanning file")
 def _(g):

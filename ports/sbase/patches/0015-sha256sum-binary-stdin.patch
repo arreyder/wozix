@@ -1,0 +1,17 @@
+From: apple2-lab (local port patch, not upstream)
+Subject: [PATCH] sha256sum: raw binary stdin via maux_set_binary(0, 1)
+
+A2-3761 (gh#48): 0008 replaced cryptmain() with sha256main() for
+normal digest mode, bypassing the maux_set_binary(0, 1) call that 0003
+added to cryptmain().  On maux, fd 0 defaults to Apple II text
+translation (high bit stripped, CR -> LF), so piped or redirected
+binary stdin produced wrong SHA-256 digests.  Set fd 0 binary at both
+stdin entry points in sha256main(); -c check mode stays on sha256check
+with its fd 0 text list reader unchanged.
+---
+--- a/sha256sum.c
++++ b/sha256sum.c
+@@ -343,0 +344 @@
++		maux_set_binary(0, 1);
+@@ -351,0 +353 @@
++				maux_set_binary(0, 1);

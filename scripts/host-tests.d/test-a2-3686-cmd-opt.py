@@ -10,8 +10,12 @@ previously had no dedicated option/edge host suite:
     path operands echoed as typed while MLI lookup is case-insensitive,
     multiple operands with stdout/stderr ordering and accumulated rc 1,
     repeated "-" EOF behavior, and missing-file diagnostics.
-  * stdin/pipe text-mode decoding (fd 0 masks bit 7 and maps $0D/$8D to
-    LF) vs raw fd >= 3 file bytes, including high-bit/CR/NUL fixtures.
+  * stdin/pipe binary pass-through (A2-3761: sha256sum calls
+    maux_set_binary(0, 1), so fd 0 hashes the exact input bytes without
+    the Apple II high-bit/CR text transform) vs raw fd >= 3 file bytes,
+    covering all 256 byte values, embedded NULs, CR/LF/CRLF and
+    high-bit data ($8A/$8D/$FF), in both offload-enabled and
+    WOZIX_NO_OFFLOAD=1 software paths.
   * Check mode (-c): LF, CR-only, CRLF, unterminated final lines and
     high-bit Apple II CR ($8D) list bytes.  Named list files are read
     raw through fd >= 3 (getline splits only on LF, so a CR-only named
@@ -67,10 +71,10 @@ TOOL = "sha256sum"
 # a provenance pin, not the behavioral oracle.
 PINNED = {
     TOOL: (
-        # A2-3755: libmaux with PR #66 + PR #71 + PR #112 slot1 stream
-        # on merged main b9bb328e (owner_pid fork guard, 512 B chunks).
-        38092,
-        "4fe350e133deea051dfe49974c4cd44db4edf394623becc7e4e6b33524badfcb",
+        # A2-3761: base 2d309d07 libmaux + ports/sbase/patches/0015
+        # (sha256main sets maux_set_binary(0, 1) for raw binary stdin).
+        38168,
+        "1f7364ed4a9e0baeaf8dd56941e42eee83f4156b07d2e02ee8b7becfd78a8d5f",
     ),
 }
 
@@ -378,7 +382,9 @@ def model_normal(operands, stdin, files, envs, read_errors):
         if stdin_used:
             return b""
         stdin_used = True
-        return decode_fd0_text(stdin)
+        # A2-3761 (gh#48): normal digest mode sets fd 0 binary with
+        # maux_set_binary(0, 1), so stdin bytes are hashed verbatim.
+        return stdin
 
     if not operands:
         consume("<stdin>", consume_stdin())
@@ -417,8 +423,12 @@ def self_check_models():
        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
     eq("sha256 abc vector", sha256_hex(b"abc"),
        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
-    eq("fd0 decode masks bit7/maps CR", decode_fd0_text(b"a\rb\x8dc\n\xff"),
-       b"a\nb\nc\n\x7f")
+    eq("fd0 check-list decode masks bit7/maps CR",
+       decode_fd0_text(b"a\rb\x8dc\n\xff"), b"a\nb\nc\n\x7f")
+    bin_all = bytes(range(256)) + b"\x00\r\n\r\n\x8a\x8d\xff"
+    eq("normal stdin binary raw model",
+       model([], stdin=bin_all)[1],
+       maux_text("%s  <stdin>\n" % sha256_hex(bin_all)))
     eq("maux text encode", maux_text("a\nb\r"), b"\xe1\x8d\xe2\x8d")
     eq("parse -bc", parse_args(["-bc"]), (True, [], False))
     eq("parse -- -b", parse_args(["--", "-b"]), (False, ["-b"], False))
@@ -512,7 +522,7 @@ def case_options(g):
         expect(g, label, args, stdin=stdin, files=files)
 
 
-@case("stdin/file/pipe decode, mixed operands, repeated dash, path echo")
+@case("stdin/file/pipe raw, mixed operands, repeated dash, path echo")
 def case_transport(g):
     raw = b"a\r\nb\x8dc\n\xff\n\x00end"
     small = b"abc\n"
@@ -528,6 +538,27 @@ def case_transport(g):
     expect(g, "path operand echoed as typed", ["sub/f"], files={"F": raw})
     expect(g, "missing single operand", ["nosuch"])
     expect(g, "file then dash", ["f", "-"], stdin=small, files={"F": raw})
+
+
+@case("binary stdin raw: all 256 bytes, NUL, CR/LF/CRLF, high-bit (A2-3761)")
+def case_binary_stdin(g):
+    fixture = bytes(range(256)) + b"\x00\x00nul\r\n\x0d\x0a\x8a\x8d\xff\x80"
+    for label, args, stdin, files in (
+        ("no operand", [], fixture, {}),
+        ("dash operand", ["-"], fixture, {}),
+        ("file operand", ["bin"], b"", {"BIN": fixture}),
+        ("two dash operands", ["-", "-"], fixture, {}),
+        ("file then dash", ["bin", "-"], fixture, {"BIN": fixture}),
+        ("dash then file", ["-", "bin"], fixture, {"BIN": fixture}),
+    ):
+        for envs in ((), ("WOZIX_NO_OFFLOAD=1",), ("WOZIX_OFFLOAD=0",)):
+            expect(g, "%s env=%r" % (label, envs), args, stdin=stdin,
+                   files=files, envs=envs)
+    # Pin the raw-vs-text distinction explicitly: a translated byte stream
+    # would hash differently.
+    raw_digest = sha256_hex(fixture)
+    decoded_digest = sha256_hex(decode_fd0_text(fixture))
+    eq("fixture catches fd0 translation", raw_digest == decoded_digest, False)
 
 
 @case("check mode: LF, CR-only, CRLF, high-bit CR/LF list differential")
@@ -715,7 +746,7 @@ def case_boundaries(g):
     expect(g, "2046 noff disabled precedence", ["f"],
            files={"F": payload(2046)},
            envs=["WOZIX_NO_OFFLOAD=1", "WOZIX_OFFLOAD_TRACE=1"])
-    expect(g, "stdin 2047 streaming decoded", [],
+    expect(g, "stdin 2047 streaming raw binary", [],
            stdin=payload(2047), envs=["WOZIX_OFFLOAD_TRACE=1"])
 
 

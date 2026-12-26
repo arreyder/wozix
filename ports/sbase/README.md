@@ -12,7 +12,7 @@ Built with LLVM-MOS (`sdk/maux/bin/mos-maux-clang`).
 
 | command | sources | local patches |
 |---|---|---|
-| sha256sum | sha256sum.c, libutil (crypt, sha256, eprintf, fshut) | 0001, 0002, 0003 |
+| sha256sum | sha256sum.c, libutil (crypt, sha256, eprintf, fshut) | 0001, 0002, 0003, 0008, 0009, 0010, 0012, 0014, 0015 |
 | sha1sum | sha1sum.c, libutil (crypt, sha1, ...) | 0001, 0003 |
 | md5sum | md5sum.c, libutil (crypt, md5, ...) | 0001, 0003 |
 | sha512sum | sha512sum.c, libutil (crypt, sha512, ...) | 0001, 0003 |
@@ -101,6 +101,11 @@ Patches:
   `libutil-oz.a` build at `-Oz`; the other sbase ports keep the original `-Os`
   build. Promoted to `PORTS_SBASE` and staged on
   `build/disks/maux-direct-workstation.hdv`.
+- `0015-sha256sum-binary-stdin.patch`: `sha256main()` sets fd 0 raw with
+  `maux_set_binary(0, 1)` for both no-operand and `-` stdin operands (A2-3761,
+  gh#48). 0008 had bypassed `cryptmain()`'s 0003 `maux_set_binary(0, 1)`,
+  leaving binary stdin text-translated in normal digest mode; `-c` check mode
+  keeps its fd 0 text list reader.
 
 Build: `make ports` puts `build/bin/ports/*.bin` into `build/disks/maux-ports.po`
 and `make maux-unix` installs them into `build/disks/maux-unix.po`. The four
