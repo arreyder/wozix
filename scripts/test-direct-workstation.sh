@@ -313,11 +313,23 @@ EOF
 }
 
 stage_ssc() {
+    # A2-3827: each concurrent SSC check gets its own workdir (sim/sp.bin
+    # links) and its own card copy; sharing $W/ws.hdv across two live sims
+    # races on the same image.
+    local d
+    for d in ssc-burst ssc-tx; do
+        rm -rf "$W/$d"
+        mkdir -p "$W/$d"
+        ln -s "$W/sim" "$W/$d/sim"
+        ln -s "$W/sp.bin" "$W/$d/sp.bin"
+        cp "$W/ws.hdv" "$W/$d/ws.hdv"
+    done
+    [[ -e "$W/tools" ]] || ln -s "$ROOT/build/tools" "$W/tools"
     local tasks="$W/.ssc-tasks"
     : >"$tasks"
     cat >"$tasks" <<EOF
-python3 -I -B scripts/check-direct-ssc-burst.py "$W" "$W/ws.hdv" "$ROOT/build/direct/maux/build/MAUXPLAY.SYSTEM_Output.txt"
-timeout 900 python3 -I -B scripts/check-direct-ssc-tx-enable.py "$W" "$W/ws.hdv" "$ROOT/build/direct/maux/build/MAUXPLAY.SYSTEM_Output.txt"
+python3 -I -B scripts/check-direct-ssc-burst.py "$W/ssc-burst" "$W/ssc-burst/ws.hdv" "$ROOT/build/direct/maux/build/MAUXPLAY.SYSTEM_Output.txt"
+timeout 900 python3 -I -B scripts/check-direct-ssc-tx-enable.py "$W/ssc-tx" "$W/ssc-tx/ws.hdv" "$ROOT/build/direct/maux/build/MAUXPLAY.SYSTEM_Output.txt"
 EOF
     run_task_pool ssc "${A2_WS_SSC_JOBS:-2}" "$tasks"
 }
@@ -444,6 +456,13 @@ if [ "$mode" = stage ]; then
 fi
 
 if [ "$mode" = parallel ]; then
+    # A2-3827: stages already run in a $jobs-wide pool; default each stage's
+    # inner task pool to 1 (unless explicitly set) so total concurrency stays
+    # bounded by $jobs instead of multiplying stage_jobs x inner_jobs.
+    export A2_WS_BOOT_JOBS="${A2_WS_BOOT_JOBS:-1}"
+    export A2_WS_SSC_JOBS="${A2_WS_SSC_JOBS:-1}"
+    export A2_WS_KSOCK_JOBS="${A2_WS_KSOCK_JOBS:-1}"
+    export A2_WS_POLL_JOBS="${A2_WS_POLL_JOBS:-1}"
     echo "== workstation parallel: image + sim (jobs=$jobs) =="
     stage_image
     stage_sim

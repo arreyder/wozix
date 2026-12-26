@@ -730,7 +730,11 @@ job_workstation() {
     echo "== host-scripts: ProDOS-free workstation card (A2-882) =="
     # A2-3084: independent card stages run in parallel workdirs (A2_WS_JOBS,
     # default 4); the runner builds the image and harness once up front.
-    bash scripts/test-direct-workstation.sh --parallel "${A2_WS_JOBS:-$POOL}"
+    # A2-3827: cap the stage pool at 4 and at $POOL so this job, already one
+    # slot of the host pool, cannot nest a second full-width pool inside it.
+    local ws_jobs=${A2_WS_JOBS:-4}
+    (( ws_jobs <= POOL )) || ws_jobs=$POOL
+    bash scripts/test-direct-workstation.sh --parallel "$ws_jobs"
     echo "== host-scripts: shipped head/tail/nl/wc option + edge cases (A2-3157) =="
     python3 -I -B scripts/test-a2-3157-cmd-opt.py --card "${A2_WS_WORKDIR:-$root/build/workstation-test}/ws.hdv"
 }
@@ -878,6 +882,9 @@ run_cmd_opt_tasks() {
 }
 
 job_command_options() {
+    # A2-3827: task lines below run under child `bash -c` workers, which only
+    # inherit exported variables; $REPO_ROOT must stay exported for them.
+    export REPO_ROOT
     local default_jobs=$POOL
     (( default_jobs <= 4 )) || default_jobs=4
     local jobs=${A2_CMD_OPT_JOBS:-$default_jobs}
@@ -914,7 +921,10 @@ bash "$REPO_ROOT/scripts/run-host-dropins.sh" "$REPO_ROOT/scripts/host-tests.d" 
 if [ -s "$REPO_ROOT/build/disks/maux-direct-workstation.hdv" ]; then python3 -I -B "$REPO_ROOT/scripts/test-cmdsim-ln-readlink.py" --card "$REPO_ROOT/build/disks/maux-direct-workstation.hdv"; else echo "host-scripts: ln/readlink cmdsim suite NOT RUN (no workstation card built; trunk-ci --full runs it unconditionally)"; fi
 if [ -s "$REPO_ROOT/build/disks/maux-direct-workstation.hdv" ]; then python3 -I -B "$REPO_ROOT/scripts/test-a3114-cmd-sim.py"; else echo "host-scripts: A2-3114 seq/tee/xargs cmdsim suite NOT RUN (no workstation card built; trunk-ci --full runs it unconditionally after the card build)"; fi
 CMD_OPT_TASKS
-    export A2_DROPINS_JOBS="${A2_DROPINS_JOBS:-$jobs}"
+    # A2-3827: the drop-in task already runs inside this bounded pool; forcing
+    # its own pool to $jobs would nest width^2 workers. Keep it serial here
+    # (standalone run-host-dropins.sh still honours A2_DROPINS_JOBS).
+    export A2_DROPINS_JOBS=1
     run_cmd_opt_tasks "$jobs" "$tasks"
 }
 
