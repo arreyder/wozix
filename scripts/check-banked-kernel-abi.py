@@ -252,7 +252,9 @@ def bank1(sym, image, listing):
 
 def bank59(sym):
     # Bind the disassembly to the loaded image. Keep the only mapping
-    # transitions in the separately reviewed page-one template.
+    # transitions in the separately reviewed page-one template. A read-only
+    # BIT $C012 status probe is allowed (same RDLCRAM test as p1_dispatch);
+    # every other $C0xx operand is rejected.
     image = (OBJ / 'b59.bin').read_bytes()
     template = bytes.fromhex('8d02c0 8d04c0 201f10 a454 8c73c0 207801 a452 8c73c0 '
                              '8d03c0 8d05c0 60 7c4001 8d03c0 8d05c0 200002 8d02c0 8d04c0 60 2c12c0 10e8 4c03e1')
@@ -294,7 +296,7 @@ def bank59(sym):
         if len(raw) == 3:
             addr = int.from_bytes(raw[1:], 'little')
             require(not 0xc000 <= addr < 0xc100 or
-                    (pc == read_lc_status and raw == bytes.fromhex('2c12c0')),
+                    raw == bytes.fromhex('2c12c0'),
                     f'B59 direct I/O {line}')
             if raw[0] in (0x20, 0x4c):
                 targets.add(addr)

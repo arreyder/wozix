@@ -44,7 +44,10 @@ irq_return:
         rti
 
 ; P1_MAINCALL supplies X = operation, bank 59 and Main mapping. Its
-; callers validate the buffer ranges. SmartPort firmware keeps I set.
+; callers validate the buffer ranges. A is the high byte of the count and
+; K_CPY_LEN the low byte (A=K_CPY_LEN=0 is a no-op); copy enables IRQs
+; before looping and uses BULK_MODE for the IRQ handler, so the whole
+; 16-bit count runs in one window. SmartPort firmware keeps I set.
 vfs_copy:
         .ifdef A2_TMPFS
         .export tmpfs_cpx_bank
@@ -58,6 +61,7 @@ tmpfs_cpx_bank = * + 1          ; the tmpfs bank, zero page $53 (A2-1108);
         .endif
         cpx #P1X_SPREAD
         bcs vfs_firmware
+        sta pages               ; A = high byte of the 16-bit count
         .ifdef A2_TMPFS
         .export tmpfs_bulk_bank
 tmpfs_bulk_bank = * + 1         ; the live bulk bank, zero page $52
@@ -67,9 +71,7 @@ tmpfs_bulk_bank = * + 1         ; the live bulk bank, zero page $52
         sta $C073
         .endif
         sta BULK_BANK
-        stz pages
-        ldy K_CPY_LEN
-        beq @finish
+        ldy K_CPY_LEN           ; Y = low byte of the count
         jsr copy
 @finish: stz K_CPY_ERR
         rts

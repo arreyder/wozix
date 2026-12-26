@@ -1,0 +1,139 @@
+A2-3826: batch Bank-59/Main copies to one 16-bit VFS window
+
+The bulk copy engine (bulkio.s) already loops across 256-byte pages from
+`pages`, and file_copy has always used that 16-bit count.  The Bank-59
+copy hook still split every transfer at RW_CHUNK=128 and passed only the
+low byte through K_CPY_LEN, so a 512 B or 1 KiB VFS data transfer paid
+four to eight P1_MAINCALL/vfs_copy windows, each with a closing interrupt
+gap.  Pass the high byte in A when the LC RAM copy path is active (the
+same RDLCRAM test p1_dispatch uses), so one vfs_copy call copies the
+whole transfer.  bulkio.copy enables IRQs before its loop and uses
+BULK_MODE for the IRQ handler, so the longer window is not a masked run
+(the A2-1003 128-byte chunk limit applies to the ROM COPYIN/COPYOUT
+fallback, which still chunks at RW_CHUNK and passes A=0).  Zero-length
+gap calls now pass A=0 explicitly.
+
+--- a/os/maux/vfs/b59stub.s
++++ b/os/maux/vfs/b59stub.s
+@@ -4,8 +4,10 @@
+ ;
+ ; These run aux-mapped (Bank-59 context: ALTZP=0, $C073=59, RAMRD=RAMWRT=
+ ; aux, I=1, 80STORE off -- vfs_call forces it). Every Main access goes
+-; through P1_MAINCALL in page 1, one RW_CHUNK piece per call, which opens
+-; an interrupt gap under the Main mapping before each piece.
++; through P1_MAINCALL in page 1: one 16-bit bulk window per copy when the
++; LC RAM copy path is live, or RW_CHUNK pieces through the kernel
++; COPYIN/COPYOUT fallback (8-bit counts).  Each P1_MAINCALL opens an
++; interrupt gap under the Main mapping before the copy.
+ ;
+ ; llvm-mos C ABI (vfs_disp.h, A2-557/A2-563):
+ ;   int b59_copy_in (void *ctx, void *dst_b59, uint16_t guest_src, uint16_t len);
+@@ -73,6 +75,7 @@
+         lda     K_CPY_ERR
+         pha
+         stz     K_CPY_LEN
++        lda     #0              ; A = high length byte (zero)
+         ldx     #P1X_COPYIN
+         jsr     P1_MAINCALL
+         pla
+@@ -118,15 +121,25 @@
+         pha
+         dex
+         bpl     1b
+-2:      lda     ZR13            ; this chunk: min(len, RW_CHUNK)
+-        bne     3f
++        bit     $C012           ; LC RAM readable: one 16-bit bulk copy
++        bmi     2f
++; Kernel COPYIN/COPYOUT fallback takes 8-bit counts only: chunk it.
++3:      lda     ZR13
++        bne     4f
+         lda     ZR12
+         cmp     #RW_CHUNK
+-        bcc     4f
+-3:      lda     #RW_CHUNK
+-4:      sta     K_CPY_LEN
++        bcc     5f
++4:      lda     #RW_CHUNK
++5:      sta     K_CPY_LEN
+         sta     ZR15
+-        lda     ZR8
++        stz     ZR16
++        bra     6f
++2:      lda     ZR12            ; full remaining length: low in K_CPY_LEN/ZR15,
++        sta     K_CPY_LEN       ; high in A at the call and ZR16 here
++        sta     ZR15
++        lda     ZR13
++        sta     ZR16
++6:      lda     ZR8
+         sta     K_CPY_MAIN
+         lda     ZR9
+         sta     K_CPY_MAIN+1
+@@ -134,45 +147,49 @@
+         sta     K_CPY_PROC
+         lda     ZR11
+         sta     K_CPY_PROC+1
++        lda     ZR16
+         ldx     ZR14
+         jsr     P1_MAINCALL     ; gap, then one COPYIN/COPYOUT window
+         lda     K_CPY_ERR
+-        bne     5f
++        bne     9f
+         clc
+         lda     ZR8
+         adc     ZR15
+         sta     ZR8
+-        bcc     6f
+-        inc     ZR9
+-6:      clc
++        lda     ZR9
++        adc     ZR16
++        sta     ZR9
++        clc
+         lda     ZR10
+         adc     ZR15
+         sta     ZR10
+-        bcc     7f
+-        inc     ZR11
+-7:      sec
++        lda     ZR11
++        adc     ZR16
++        sta     ZR11
++        sec
+         lda     ZR12
+         sbc     ZR15
+         sta     ZR12
+-        bcs     8f
+-        dec     ZR13
+-8:      lda     ZR12
+-        ora     ZR13
+-        bne     2b
++        lda     ZR13
++        sbc     ZR16
++        sta     ZR13
++        ora     ZR12
++        bne     3b              ; ROM fallback loops; fast path is done
+         ldy     #0
+-        bra     9f
+-5:      ldy     #1
+-9:      phy                     ; closing gap: a zero-length COPYIN is a
++        bra     8f
++9:      ldy     #1
++8:      phy                     ; closing gap: a zero-length COPYIN is a
+         stz     K_CPY_LEN       ; no-op that still passes the P1 gap, so
+-        ldx     #P1X_COPYIN     ; the caller's code after us does not
+-        jsr     P1_MAINCALL     ; extend our last masked window
++        lda     #0              ; the caller's code after us does not
++        ldx     #P1X_COPYIN     ; extend our last masked window
++        jsr     P1_MAINCALL
+         ply
+         ldx     #0              ; restore K_CPY_*
+-10:     pla
++7:      pla
+         sta     K_CPY_PROC,x
+         inx
+         cpx     #6
+-        bne     10b
++        bne     7b
+         tya
+         ldx     #0
+         rts

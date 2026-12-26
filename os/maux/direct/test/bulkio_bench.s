@@ -62,8 +62,9 @@ start:
         ldy BENCH_LEN
         jsr BULK_FILE
         bra @done
-; vfs calls: the VFS layer leaves the two pointers and the length in the
-; A2-1003 cells; X = 0 reads the bank, X = 2 writes it.
+; vfs calls: the VFS layer leaves the two pointers and the low length
+; byte in the A2-1003 cells, the high byte in A; X = 0 reads the bank,
+; X = 2 writes it.
 @vfs:   lda #<AUXSRC
         sta K_CPY_PROC
         lda #>AUXSRC
@@ -78,7 +79,8 @@ start:
         lda BENCH_KIND
         beq @vfsgo
         ldx #2
-@vfsgo:  jsr BULK_VFS
+@vfsgo:  lda BENCH_HIGH        ; A = high count byte (16-bit VFS ABI)
+        jsr BULK_VFS
 @done:  lda #$A5
         sta BENCH_MARK
         jmp HALT
