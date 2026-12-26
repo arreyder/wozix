@@ -394,14 +394,74 @@ static unsigned s1_modeled_polls(unsigned op, unsigned len)
     return 21u + len / 64u;      /* 21 @<=1024 B rising to ~85 @4096 B */
 }
 
+/* A2-3796 (A2-3763 Rank 1): FIFO staging was the largest removable guest
+ * cost in the Slot-1 stream path (41.5 cyc/B in the generic 16-bit pointer
+ * loop).  Stage 256-byte pages with `lda (zp),y / sta $C096 / iny / bne`
+ * (14 cyc/B); the page-aligned base keeps the indexed load inside one page
+ * (no page-crossing penalty) and Y wraps 0->255 without touching the
+ * pointer.  A counted (zp),y loop handles the <256-byte tail.  The host
+ * test and cc65 builds keep the portable loop below (the asm writes
+ * $C096 and the host test drives a fake register window). */
+#if defined(__clang__) && !defined(WPU_S1_HOST_TEST)
+static void s1_fifo_page(const uint8_t *page, uint8_t y0)
+{
+    __asm__ volatile(
+        "ldy %1\n"
+        "1:\n"
+        "lda (%0),y\n"
+        "sta $C096\n"
+        "iny\n"
+        "bne 1b\n"
+        : : "r"(page), "r"(y0) : "a", "y", "memory");
+}
+
+static void s1_fifo_counted(const uint8_t *page, uint8_t y0, uint8_t yend)
+{
+    __asm__ volatile(
+        "ldy %1\n"
+        "1:\n"
+        "lda (%0),y\n"
+        "sta $C096\n"
+        "iny\n"
+        "cpy %2\n"
+        "bne 1b\n"
+        : : "r"(page), "r"(y0), "r"(yend) : "a", "y", "memory");
+}
+#endif
+
+static void s1_fifo_fill(const uint8_t *buf, unsigned len)
+{
+#if defined(__clang__) && !defined(WPU_S1_HOST_TEST)
+    while (len != 0) {
+        unsigned low = (unsigned)(uintptr_t)buf & 0xFFu;
+        unsigned to_end = 256u - low;
+        const uint8_t *page = (const uint8_t *)((uintptr_t)buf - low);
+        if (len >= to_end) {
+            /* Pushes 256 - low bytes through the page end (low == 0 is a
+             * full page); Y wraps to 0 and the bne exits. */
+            s1_fifo_page(page, (uint8_t)low);
+            buf += to_end;
+            len -= to_end;
+        } else {
+            /* Tail shorter than the page remainder: stop Y at low + len. */
+            s1_fifo_counted(page, (uint8_t)low, (uint8_t)(low + len));
+            return;
+        }
+    }
+#else
+    unsigned i;
+    for (i = 0; i < len; i++)
+        s1_wr(WPU_S1_REG_FIFO, buf[i]);
+#endif
+}
+
 /* Feed buf[0..len) as one staged op and START it; poll bounded.
  * Returns 0 DONE, -1 timeout, -2 ERR (incl. ERR_NO_STREAM). */
 static int s1_exec(uint8_t op, const uint8_t *buf, unsigned len)
 {
-    unsigned budget, spins = 0, i;
+    unsigned budget, spins = 0;
     uint8_t st;
-    for (i = 0; i < len; i++)
-        s1_wr(WPU_S1_REG_FIFO, buf[i]);
+    s1_fifo_fill(buf, len);
     s1_wr(WPU_S1_REG_OP, op);
     s1_wr(WPU_S1_REG_LENLO, (uint8_t)len);
     s1_wr(WPU_S1_REG_LENHI, (uint8_t)(len >> 8));

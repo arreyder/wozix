@@ -63,15 +63,16 @@ HOST_SCRIPT = ROOT / "scripts" / "test-wpu-slot1-stream-host.sh"
 
 TOOLS = ("sha256sum", "crc32")
 # Shipped card binaries (size, sha256) at base 2d309d07 + A2-3761
-# (patch 0015 raw fd 0; crc32 includes A2-3755 512 B chunks/fork guard).
+# (patch 0015 raw fd 0; crc32 includes A2-3755 512 B chunks/fork guard)
+# + A2-3796 (s1_exec FIFO page/counted rewrite; +96 B text each, 0 B BSS/data).
 PINNED = {
     "sha256sum": (
-        38168,
-        "1f7364ed4a9e0baeaf8dd56941e42eee83f4156b07d2e02ee8b7becfd78a8d5f",
+        38264,
+        "722a08dda3e074ab6e27bacf032c82dabb3d2cc1a43b4c6d50de17033ac94589",
     ),
     "crc32": (
-        18115,
-        "3e4d8ccf53c4c17f24928ad4c65991c4acd65f0e202d3233a75ba293311f4846",
+        18211,
+        "d77158dbcf84d1f1428e63014a3d457fa7117daff97a2257e5e475ba690b48aa",
     ),
 }
 
