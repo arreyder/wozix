@@ -284,6 +284,9 @@ stage_boot() {
     mkdir -p "$W/boot-main" "$W/mountvroot" "$W/tmpdir" "$W/xunlink" \
         "$W/shatrace" "$W/pfxenv" "$W/text" "$W/parity" "$W/headfold" \
         "$W/grepsed" "$W/nl3123" "$W/tc" "$W/cycles"
+    # A2-3838: check-direct-workstation.py opens <workdir>/cols40.hdv, so the
+    # boot-main workdir needs the cols40 image from the stage root.
+    ln -sfn ../cols40.hdv "$W/boot-main/cols40.hdv"
     local tasks="$W/.boot-tasks"
     : >"$tasks"
     cat >"$tasks" <<EOF
