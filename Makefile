@@ -827,7 +827,10 @@ $(DISKS)/maux-pool.po: $(DISKS)/maux-patched.po $(foreach a,$(MAUX_POOL_APPS),$(
 # ended 88 B below the stack, so opendir's 600-B DIR and setenv failed
 # ENOMEM. A2-3519's fail-closed ids added ~420 B of code and did it again
 # (645 B of heap). Measured stack high-water is 353 B: 768 B leaves 901 B heap.
-$(BIN)/maux/cposix2.bin: CC65_OPT += -Wl -D,__STACKSIZE__=0x300
+# A2-3753: the typed unlink/rmdir (A2-3705) and spawn split (A2-3525) each
+# passed alone but left 188 B together, so opendir failed ENOMEM again.
+# 512 B of stack leaves 444 B of heap (363 B passed MAME on A2-3525 alone).
+$(BIN)/maux/cposix2.bin: CC65_OPT += -Wl -D,__STACKSIZE__=0x200
 $(BIN)/maux/%.bin: apps/maux/%.c $(MAUX_SDK)/maux.lib $(MAUX_CL65)
 	@mkdir -p $(@D)
 	$(MAUX_CL65) $(CC65_OPT) -g -o $@ -m $(@:.bin=.map) -Wl --dbgfile,$(@:.bin=.dbg) $<
