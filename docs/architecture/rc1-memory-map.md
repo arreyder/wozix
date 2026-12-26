@@ -20,7 +20,7 @@ free byte), matching the gates.
 
 All three PASS on the current direct build; the first prints the free-byte
 budgets quoted below (`flat: 1049 B free (floor 512)`, `LSEG: 124`,
-`LSEG2: 249`, `KSEG: 31`, `__init: 29`, `kernel ZP: 3`).
+`LSEG2: 249`, `KSEG: 72`, `__init: 29`, `kernel ZP: 3`).
 
 A2-3507 remeasured the rebased A2-2932 candidate on trunk `37497911`
 (plain and `--tmpfs` direct builds, both PASS). A2-3563 remeasured the
@@ -77,10 +77,10 @@ takes the no-re-arm path): KSEG was 83 B free.  On merge-base
 reclaims) `check-rc1-doc-drift.py` prints Bank-59 `$AE9B` plain
 (3605 B below `$BCB0`) and `$AE87` `--tmpfs` (3625 B below), and
 `check-b59-stack.py` prints worst soft-stack chain 596 B (limit 800)
-on the plain direct build.  A2-3749 (KERN-01) spends a further 52 B
-of KSEG on the claim-time disarm in `ksockctl.s`: KSEG is 31 B free
-to `$E000` on the exact PR #71 head (plain and `--tmpfs` direct
-builds measured).
+on the plain direct build.  A2-3749 (KERN-01) spends a further 11 B
+of KSEG on the claim-time disarm in `ksockctl.s`: KSEG is 72 B free
+to `$E000` (end `$DFB8`) on the exact PR #71 head (plain and
+`--tmpfs` direct builds measured).
 
 ## Main RAM
 
@@ -101,7 +101,7 @@ builds measured).
 | Window | Range | Budget |
 |---|---|---|
 | Bank 2 LSEG2 | `$D000-$D307` | 775 B used of 1,024; **249 B free** to `$D400` (floor 249) |
-| Bank 2 KSEG | `$D400-$DFE1` | **31 B free** to `$E000` (floor 1; `kdevblk.s` + `kstmask.s` since 0025, `ksockctl.s` since 0059); image padded to the fixed 12-page window |
+| Bank 2 KSEG | `$D400-$DFB8` | **72 B free** to `$E000` (floor 1; `kdevblk.s` + `kstmask.s` since 0025, `ksockctl.s` since 0059); image padded to the fixed 12-page window |
 | Bank 1 island | `$D000-$D8DE` | 2,270 B loaded (`bank1.bin`, 929 instructions; `B1_CALL` + stubs + vectors); **1,826 B free** to `$E000` |
 | `COPYIN_LC` | `$E000-$E100` | 192 B staged (189 B code, `LC_LEN`); socket-ABI page `$E0C0-$E0FF` clear at boot |
 | IRQ entry + bulk copy | `$E100-$E200` | main IRQ entry (`$FFFE` → `BULK_IRQ`) and the shared VFS/file copy |
