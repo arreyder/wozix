@@ -108,6 +108,10 @@ PRC_RET_OK_A lda #0
 PRC_FAIL_A sta RESA
  sec
  rts
+PRC_FAIL_INVAL lda #ERR_INVAL
+ sta RESA
+ sec
+ rts
 SC_XUNLINK inc XUCALLS
  lda DPARM
  sta LASTDPARM
