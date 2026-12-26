@@ -67,8 +67,9 @@ TOOL = "sha256sum"
 # a provenance pin, not the behavioral oracle.
 PINNED = {
     TOOL: (
-        38626,
-        "f51f477a1d6b9a7376df3ea6caba765c6fe30f473bf9a0d39bf08088f4486bfb",
+        # A2-3753: libmaux with both A2-3705 (PR #66) and A2-3525 (PR #71).
+        38815,
+        "8cb168298bcae39c50826aa61d07b2c7e2d11a51db78b9e3b63d600127608e9e",
     ),
 }
 

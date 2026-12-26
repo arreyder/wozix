@@ -64,7 +64,15 @@ path-mutator invalidation (error returns included), the patch-0022
 `b59asm.s` `.bss` pad from 71 B to 32/68 B, so the ledger values are
 unchanged.
 
-The A2-3525 build adds kernel patch 0059 (`ksockctl.s` in KSEG for the
+A2-3729 added the SYS_XUNLINK change (PR #66); A2-3743 remeasured it on
+`main` `85ae8ab0`, plain and `--tmpfs` direct builds: the type check in
+`pdos.c` puts Bank-59 at `$AEE1` plain (+70 B over main's `$AE9B`, 3535 B
+below `$BCB0`) and `$AEC7` `--tmpfs` (+64 B over `$AE87`, 3561 B below). The
+same growth moves `pd`'s low byte from main's `$F5`/`$E1` to `$3B` plain /
+`$21` `--tmpfs`. The
+direct flat kernel ends at `$A3E5` (1027 B free on both).
+
+The A2-3525 build adds kernel patch 0060 (`ksockctl.s` in KSEG for the
 quota-aware socket control ops). A2-3695 measured it rebased onto trunk
 `5290fc35` against that trunk (plain and `--tmpfs` direct builds, all PASS):
 `check-banked-kernel-abi.py` prints flat 1049 B free (floor 512), LSEG 124,
@@ -81,6 +89,11 @@ on the plain direct build.  A2-3749 (KERN-01) spends a further 11 B
 of KSEG on the claim-time disarm in `ksockctl.s`: KSEG is 72 B free
 to `$E000` (end `$DFB8`) on the exact PR #71 head (plain and
 `--tmpfs` direct builds measured).
+A2-3753 rebased PR #71 onto `main` `07564887`, renumbering its patch
+from 0059 to 0060.  Plain and `--tmpfs` builds of the combined tree measure
+the same as `07564887` for flat (1027 B free) and Bank-59 (`$AEE1` plain,
+3535 B below; `$AEC7` `--tmpfs`, 3561 B below), with KSEG 72 B free; the
+`$AE9B`/`$AE87` figures above are the pre-rebase base.
 
 ## Main RAM
 

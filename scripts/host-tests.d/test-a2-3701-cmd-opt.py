@@ -80,8 +80,9 @@ TOOL = "rand"
 # a provenance pin, not the behavioral oracle.
 PINNED = {
     TOOL: (
-        11060,
-        "197c85ca574e5c63e680f4c658ddfbfd53c0f40ffd824c05d261d85fa3808975",
+        # A2-3753: libmaux with both A2-3705 (PR #66) and A2-3525 (PR #71).
+        11249,
+        "d8503708cf8b1f28b88ee9edbcc8311939eed4cfd1b2a0273399a3717fecdbb9",
     ),
 }
 
