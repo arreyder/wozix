@@ -101,7 +101,7 @@ to `$E000` (end `$DFB8`) on the exact PR #71 head (plain and
 | Window | Range | Budget |
 |---|---|---|
 | Bank 2 LSEG2 | `$D000-$D307` | 775 B used of 1,024; **249 B free** to `$D400` (floor 249) |
-| Bank 2 KSEG | `$D400-$DFB8` | **72 B free** to `$E000` (floor 1; `kdevblk.s` + `kstmask.s` since 0025, `ksockctl.s` since 0059); image padded to the fixed 12-page window |
+| Bank 2 KSEG | `$D400-$DFB8` | **72 B free** to `$E000` (floor 1; `kdevblk.s` + `kstmask.s` since 0025, `ksockctl.s` since 0060); image padded to the fixed 12-page window |
 | Bank 1 island | `$D000-$D8DE` | 2,270 B loaded (`bank1.bin`, 929 instructions; `B1_CALL` + stubs + vectors); **1,826 B free** to `$E000` |
 | `COPYIN_LC` | `$E000-$E100` | 192 B staged (189 B code, `LC_LEN`); socket-ABI page `$E0C0-$E0FF` clear at boot |
 | IRQ entry + bulk copy | `$E100-$E200` | main IRQ entry (`$FFFE` → `BULK_IRQ`) and the shared VFS/file copy |

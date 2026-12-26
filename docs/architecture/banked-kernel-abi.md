@@ -1,7 +1,7 @@
 # Direct kernel banked-call ABI
 
 Applies to the direct build with kernel patches 0014 (LSEG2) through
-0059 (A2-3525 quota-aware socket control; 0026 retired).
+0060 (A2-3525 quota-aware socket control; 0026 retired).
 Use the generated MAUXPLAY.SYSTEM_Output.txt, direct.map and loaded bytes
 together. Every budget below is the current measurement on the A2-3525
 direct build (`scripts/check-banked-kernel-abi.py`, `check-rc1-doc-drift.py`);
@@ -90,7 +90,7 @@ inside the island).
 
 The default A2-995 direct build uses the A2-982 socket layout. Ends are
 exclusive. The Free column is the current headroom at A2-3525 (after
-patch 0059 adds `src/kernel/ksockctl.s` to KSEG);
+patch 0060 adds `src/kernel/ksockctl.s` to KSEG);
 `scripts/check-banked-kernel-abi.py` enforces the floors (flat 512, LSEG
 67, LSEG2 249, KSEG 1, `__init` 3, ZP 3). A deliberate spend needs review
 of both the limit and the caller's stack and IRQ paths.
