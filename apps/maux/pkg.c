@@ -112,6 +112,13 @@ static void pkg_chmod0755(const char *path)
 #include "lanfmt.h"
 #endif
 
+/* A2-3774: Slot-1 WPU streaming SHA-256 on guest builds and on the host
+ * WPU unit test (which links the real SDK stream context + fake card). */
+#if defined(__mos__) || defined(__CC65__) || defined(PKG_WPU_HOST_TEST)
+#include <wpu_slot1_stream.h>
+#define PKG_HAVE_SLOT1 1
+#endif
+
 #define REPO_DIR_DEFAULT "/usr/pkg"
 #define REPOS_FILE_DEFAULT "/etc/pkg.repos"
 #define CACHE_DIR_DEFAULT "/var/cache/pkg"
@@ -140,7 +147,7 @@ static const char *pkg_db_file = DB_FILE_DEFAULT;
 static char pkg_line[MAX_LINE];       /* one text line (index/repos/db) */
 static char pkg_scratch[PATH_MAX_LOCAL]; /* ensure_dir working copy */
 static char pkg_tmpp[PATH_MAX_LOCAL];    /* "<path>.tmp" for atomic rewrites */
-static unsigned char pkg_chunk[256];     /* stream copy / HTTP read chunk */
+static unsigned char pkg_chunk[512];     /* stream copy / HTTP read chunk */
 
 /* A2-1406: the card HASH is one-shot and rides the owned async service,
  * whose frame (COGS_AQ_FRAME_MAX) is shorter than the card's 2,045-byte
@@ -272,6 +279,88 @@ static void sha_final(PkgSha256 *c, unsigned char out[32])
         out[4 * i + 2] = (unsigned char)(c->h[i] >> 8);
         out[4 * i + 3] = (unsigned char)c->h[i];
     }
+}
+
+/* A2-3774: hash during the existing read pass. When the Slot-1 WPU SDK
+ * probe proves the card and acquires the stream lease, each payload chunk
+ * goes to the hardware streaming SHA-256; otherwise the self-contained SW
+ * core runs over the same bytes. A hardware update failure clears s1_on
+ * (the SDK already RESET+released the lease) and returns -1 so the caller
+ * restarts the copy from the source in SW; finish failure returns -1 the
+ * same way. WOZIX_NO_OFFLOAD=1 / WOZIX_OFFLOAD=0 are enforced inside the
+ * SDK probe, so the SW route takes no lease and touches no registers. */
+typedef struct {
+    PkgSha256 sw;
+#if defined(PKG_HAVE_SLOT1)
+    wpu_s1_sha256_ctx s1;
+#endif
+    int s1_on;
+} PkgHash;
+
+static void pkg_hash_begin(PkgHash *h, int allow_slot1)
+{
+    sha_init(&h->sw);
+    h->s1_on = 0;
+#if defined(PKG_HAVE_SLOT1)
+    if (allow_slot1 &&
+        wpu_s1_sha256_init(&h->s1) == WPU_OFFLOAD_OK &&
+        h->s1.on_device)
+        h->s1_on = 1;
+#else
+    (void)allow_slot1;
+#endif
+}
+
+static PKG_NOINLINE int pkg_hash_update(PkgHash *h, const unsigned char *buf,
+                                        unsigned n)
+{
+#if defined(PKG_HAVE_SLOT1)
+    if (h->s1_on) {
+        if (wpu_s1_sha256_update(&h->s1, buf, (size_t)n) == 0)
+            return 0;
+        h->s1_on = 0;
+        return -1;
+    }
+#endif
+    sha_update(&h->sw, buf, (size_t)n);
+    return 0;
+}
+
+static void pkg_hash_abort(PkgHash *h)
+{
+#if defined(PKG_HAVE_SLOT1)
+    if (h->s1_on) {
+        wpu_s1_sha256_abort(&h->s1);
+        h->s1_on = 0;
+    }
+#else
+    (void)h;
+#endif
+}
+
+static int pkg_hash_final(PkgHash *h, unsigned char md[32])
+{
+#if defined(PKG_HAVE_SLOT1)
+    if (h->s1_on) {
+        int r = wpu_s1_sha256_finish(&h->s1, md);
+        h->s1_on = 0;
+        return r;
+    }
+#endif
+    sha_final(&h->sw, md);
+    return 0;
+}
+
+static void pkg_hash_trace(const char *name, int slot1)
+{
+#if defined(PKG_HAVE_SLOT1)
+    if (wpu_s1_stream_trace())
+        fprintf(stderr, "pkg: %s: backend=%s\n", name,
+                slot1 ? "slot1-wpu-stream" : "sw");
+#else
+    (void)name;
+    (void)slot1;
+#endif
 }
 
 /* ---- index handling ---- */
@@ -652,14 +741,16 @@ static PKG_NOINLINE void ensure_parent_dir(const char *filepath)
 }
 
 /* Stream-copy src to dst, hashing and counting along the way. 0 ok, -1 on
- * any error (partial dst removed). */
-static PKG_NOINLINE int stream_copy(const char *src, const char *dst, PkgSha256 *sha, long *total_out, int append)
+ * any I/O error, -2 on a Slot-1 hardware failure (caller restarts in SW);
+ * partial dst removed. hash is caller-initialised (pkg_hash_begin) and may
+ * be NULL (plain index copy). */
+static PKG_NOINLINE int stream_copy(const char *src, const char *dst, PkgHash *hash, long *total_out, int append)
 {
     unsigned char *chunk = pkg_chunk;
     int in = open(src, O_RDONLY);
     int out;
     long total = 0;
-    int bad = 0;
+    int rc = 0;
 
     if (in < 0)
         return -1;
@@ -668,21 +759,21 @@ static PKG_NOINLINE int stream_copy(const char *src, const char *dst, PkgSha256 
         close(in);
         return -1;
     }
-    if (sha)
-        sha_init(sha);
     for (;;) {
         int got = (int)read(in, chunk, sizeof(pkg_chunk));
 
         if (got < 0) {
-            bad = 1;
+            rc = -1;
             break;
         }
         if (got > 0) {
-            if (sha)
-                sha_update(sha, chunk, (unsigned)got);
+            if (hash && pkg_hash_update(hash, chunk, (unsigned)got) != 0) {
+                rc = -2;
+                break;
+            }
             total += (long)got;
             if (write_all_fd(out, (const char *)chunk, (unsigned)got) != 0) {
-                bad = 1;
+                rc = -1;
                 break;
             }
         }
@@ -691,24 +782,24 @@ static PKG_NOINLINE int stream_copy(const char *src, const char *dst, PkgSha256 
     }
     close(in);
     if (close(out) != 0)
-        bad = 1;
-    if (bad) {
+        rc = -1;
+    if (rc != 0) {
         remove(dst);
-        return -1;
+        return rc;
     }
     if (total_out)
         *total_out = total;
     return 0;
 }
 
-static PKG_NOINLINE int fetch_emit(int out, PkgSha256 *sha, long *total, const unsigned char *buf, unsigned n)
+static PKG_NOINLINE int fetch_emit(int out, PkgHash *hash, long *total, const unsigned char *buf, unsigned n)
 {
     if (n == 0)
         return 0;
     if (write_all_fd(out, (const char *)buf, n) != 0)
         return -1;
-    if (sha)
-        sha_update(sha, buf, n);
+    if (hash && pkg_hash_update(hash, buf, n) != 0)
+        return -2;
     *total += (long)n;
     return 0;
 }
@@ -741,14 +832,15 @@ static int pkg_ipv4(const char *s, unsigned char ip[4])
 #endif
 
 /* One HTTP/1.0 GET of url into dst (streamed; hand-rolled header scan).
- * On success returns 0 and (optionally) the body's SHA-256 context (already
- * updated; caller sha_final()s it) and byte count. A non-2xx status, EOF
- * before the header terminator, or a transport error removes the partial
- * dst and returns -1. Transport: a chip socket for dotted IPv4 hosts on
- * the guest (the gateway fallback did not fit the image budget); on the
- * host, a plain POSIX socket so host tests exercise this same code over
- * loopback. */
-static PKG_LC int http_fetch_to_file(const char *url, const char *dst, PkgSha256 *sha, long *total_out)
+ * On success returns 0 and (optionally) the body's hash context (already
+ * updated; caller pkg_hash_final()s it) and byte count. A non-2xx status,
+ * EOF before the header terminator, or a transport error removes the partial
+ * dst and returns -1; a Slot-1 hardware failure returns -2 so the caller
+ * can restart the fetch in SW. Transport: a chip socket for dotted IPv4
+ * hosts on the guest (the gateway fallback did not fit the image budget);
+ * on the host, a plain POSIX socket so host tests exercise this same code
+ * over loopback. */
+static PKG_LC int http_fetch_to_file(const char *url, const char *dst, PkgHash *hash, long *total_out)
 {
     static char host[LAN_HOST_MAX];
     static char path[272]; /* URL path: '/' + a <=256-char relpath */
@@ -824,8 +916,6 @@ static PKG_LC int http_fetch_to_file(const char *url, const char *dst, PkgSha256
     out = open(dst, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (out < 0)
         goto done;
-    if (sha)
-        sha_init(sha);
     err = 0;
     for (;;) {
         int r = (int)read(fd, chunk, sizeof(pkg_chunk));
@@ -861,15 +951,19 @@ static PKG_LC int http_fetch_to_file(const char *url, const char *dst, PkgSha256
                     err = 1;
                     break;
                 }
-                if (used < (unsigned)r &&
-                    fetch_emit(out, sha, &total, chunk + used, (unsigned)r - used) != 0) {
-                    err = 1;
-                    break;
+                if (used < (unsigned)r) {
+                    int fe = fetch_emit(out, hash, &total, chunk + used,
+                                        (unsigned)r - used);
+                    if (fe != 0) {
+                        err = fe == -2 ? -2 : 1;
+                        break;
+                    }
                 }
             }
         } else {
-            if (fetch_emit(out, sha, &total, chunk, (unsigned)r) != 0) {
-                err = 1;
+            int fe = fetch_emit(out, hash, &total, chunk, (unsigned)r);
+            if (fe != 0) {
+                err = fe == -2 ? -2 : 1;
                 break;
             }
         }
@@ -896,7 +990,7 @@ done:
         close(fd);
 #endif
     if (err)
-        return -1;
+        return err == -2 ? -2 : -1;
     if (total_out)
         *total_out = total;
     return 0;
@@ -1381,6 +1475,12 @@ static int cmd_info(const char *repo, const char *name)
  * renames over <bindir>/<lowercase name>. A failed verify leaves any
  * previously installed binary untouched.
  *
+ * A2-3774: the payload is hashed during that single streaming read pass
+ * through the Slot-1 WPU streaming SHA-256 SDK (wpu_s1_sha256_*) when the
+ * card/lease is available; when it is absent, WOZIX_NO_OFFLOAD=1/0, or
+ * contended, the same pass feeds the self-contained 65C02 SHA-256, and a
+ * hardware fault restarts the copy in SW. No second filesystem pass.
+ *
  * A2-1406: the card HASH ($30) offer is wired behind PKG_COGS_OFFLOAD
  * (cogs_open_default + cogs_aq_hash_once, both in .lc.text) but the link
  * is over budget: pkg's image already packs flat text/data + the LC copy,
@@ -1394,10 +1494,11 @@ static int install_entry(const struct pkg_entry *e, const char *src, int src_is_
                          const char *bindir)
 {
     char tmp[PATH_MAX_LOCAL], dst[PATH_MAX_LOCAL], lname[64];
-    PkgSha256 sh;
+    PkgHash h;
+    unsigned char raw[32];
     char hex[65];
     long total = 0;
-    int i;
+    int i, attempt, done = 0, was_slot1 = 0;
     static const char hexd[] = "0123456789abcdef";
 
     if (!is_prodos_name(e->name)) {
@@ -1413,13 +1514,42 @@ static int install_entry(const struct pkg_entry *e, const char *src, int src_is_
     /* A stale temp file (interrupted install) must not block creation:
      * ProDOS MLI CREATE fails if the file already exists. */
     (void)remove(tmp);
-    if (src_is_url) {
-        if (http_fetch_to_file(src, tmp, &sh, &total) != 0) {
-            fprintf(stderr, "pkg: cannot fetch %s\n", src);
+    /* A2-3774: one read pass hashes the payload. Attempt 0 tries the
+     * Slot-1 WPU streaming engine via the SDK probe/lease; any hardware
+     * failure (update or finish) restarts the copy lazily in SW (attempt 1),
+     * so the SW fallback never needs a second pass on the happy path. */
+    for (attempt = 0; attempt < 2 && !done; attempt++) {
+        int rc;
+
+        pkg_hash_begin(&h, attempt == 0);
+        if (src_is_url)
+            rc = http_fetch_to_file(src, tmp, &h, &total);
+        else
+            rc = stream_copy(src, tmp, &h, &total, 0);
+        if (rc == -2) {
+            pkg_hash_abort(&h);
+            remove(tmp);
+            continue;
+        }
+        if (rc != 0) {
+            pkg_hash_abort(&h);
+            if (src_is_url)
+                fprintf(stderr, "pkg: cannot fetch %s\n", src);
+            else
+                fprintf(stderr, "pkg: cannot open %s\n", src);
             return PKG_ERR;
         }
-    } else if (stream_copy(src, tmp, &sh, &total, 0) != 0) {
-        fprintf(stderr, "pkg: cannot open %s\n", src);
+        was_slot1 = h.s1_on;
+        if (pkg_hash_final(&h, raw) != 0) {
+            pkg_hash_abort(&h);
+            remove(tmp);
+            continue;
+        }
+        done = 1;
+    }
+    if (!done) {
+        remove(tmp);
+        fprintf(stderr, "pkg: cannot hash %s\n", e->name);
         return PKG_ERR;
     }
     if (total != e->size) {
@@ -1427,32 +1557,28 @@ static int install_entry(const struct pkg_entry *e, const char *src, int src_is_
         remove(tmp);
         return PKG_ERR;
     }
-    {
-        unsigned char raw[32];
-        int have = 0;
+    pkg_hash_trace(e->name, was_slot1);
 #if defined(PKG_COGS_OFFLOAD) && defined(__mos__) && defined(PKG_USE_LC)
-        if (pkg_cogs_fits(total)) {
-            static unsigned char cbuf[PKG_COGS_HASH_MAX];
-            int cf = open(tmp, O_RDONLY);
+    /* A2-1406 CoGS offer remains compile-time gated; A2-3774 skips its
+     * second-pass offer when Slot-1 completed the streaming digest. */
+    if (!was_slot1 && pkg_cogs_fits(total)) {
+        static unsigned char cbuf[PKG_COGS_HASH_MAX];
+        int cf = open(tmp, O_RDONLY);
 
-            if (cf >= 0) {
-                int got = (int)read(cf, cbuf, sizeof cbuf);
+        if (cf >= 0) {
+            int got = (int)read(cf, cbuf, sizeof cbuf);
 
-                close(cf);
-                if (got == (int)total &&
-                    pkg_cogs_sha256(cbuf, (unsigned)got, raw) == 0)
-                    have = 1;
-            }
+            close(cf);
+            if (got == (int)total)
+                (void)pkg_cogs_sha256(cbuf, (unsigned)got, raw);
         }
-#endif
-        if (!have)
-            sha_final(&sh, raw);
-        for (i = 0; i < 32; i++) {
-            hex[2 * i] = hexd[(raw[i] >> 4) & 0xF];
-            hex[2 * i + 1] = hexd[raw[i] & 0xF];
-        }
-        hex[64] = '\0';
     }
+#endif
+    for (i = 0; i < 32; i++) {
+        hex[2 * i] = hexd[(raw[i] >> 4) & 0xF];
+        hex[2 * i + 1] = hexd[raw[i] & 0xF];
+    }
+    hex[64] = '\0';
     if (e->sha[0] != '\0' && strcmp(hex, e->sha) != 0) {
         fprintf(stderr, "pkg: checksum mismatch for %s\n", e->name);
         remove(tmp);

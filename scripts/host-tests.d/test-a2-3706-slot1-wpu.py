@@ -6,6 +6,10 @@ the deterministic vrEmu6502 $FF00 shim wired to the real Slot-1 fast-plane
 firmware model (firmware/wpu-rp2350/src/wpu_a2pico2_slot1_fast.c at
 $C090-$C09F, modeled physical poll latency, the shared WPU-STREAM.LCK
 lease backed by real host files and SYS_KSTAT op-2 / SYS_KILL liveness).
+A2-3774 extends the same card-extracted suite to /bin/pkg: its streaming
+SHA-256 verification path (hardware, SW/no-card, NO_OFFLOAD, mid-stream
+fault restart) is exercised with a mismatch digest before SETINFO/RENAME,
+with the successful-install bytes covered by apps/maux/pkg_slot1_host_test.c.
 
 Covered for both shipped binaries:
   * file input, empty file, multiple files: exact digests, exit status,
@@ -62,9 +66,12 @@ VR_CPU = ROOT / "tools" / "vendor" / "vrEmu6502" / "src" / "vrEmu6502.c"
 HOST_SCRIPT = ROOT / "scripts" / "test-wpu-slot1-stream-host.sh"
 
 TOOLS = ("sha256sum", "crc32")
+ALL_BINS = TOOLS + ("pkg",)
 # Shipped card binaries (size, sha256) at base 2d309d07 + A2-3761
 # (patch 0015 raw fd 0; crc32 includes A2-3755 512 B chunks/fork guard)
 # + A2-3796 (s1_exec FIFO page/counted rewrite; +96 B text each, 0 B BSS/data).
+# pkg carries the A2-3774 Slot-1 streaming SHA-256 verification integration
+# (512 B chunks) on the same base.
 PINNED = {
     "sha256sum": (
         38264,
@@ -73,6 +80,10 @@ PINNED = {
     "crc32": (
         18211,
         "d77158dbcf84d1f1428e63014a3d457fa7117daff97a2257e5e475ba690b48aa",
+    ),
+    "pkg": (
+        45992,
+        "e70d62d9be00e2b14b0adace1c761228b45beeef24d366de2588b54560b4b4bc",
     ),
 }
 
@@ -655,6 +666,83 @@ def test_no_offload(g):
     print("ok   WOZIX_NO_OFFLOAD=1 forces software, no lease/hardware")
 
 
+def test_pkg_slot1_verify(g):
+    """Shipped /bin/pkg verification on the existing cmdsim harness.
+
+    A mismatched trusted digest stops install before ProDOS SETINFO/RENAME,
+    so the full streaming SHA-256 verify path runs in the shipped 65C02 pkg:
+    Slot-1 hardware route (512 B UPDATEs, lease release, trace), software
+    fallback with no card, WOZIX_NO_OFFLOAD=1, and mid-stream
+    ERR_NO_STREAM restart in SW.  The card/dest file bytes are checked by
+    the host unit test apps/maux/pkg_slot1_host_test.c (same pkg.c + SDK)."""
+    data = bytes((i * 37 + 11) & 0xFF for i in range(4096))
+    bad_sha = b"0" * 64
+    index = (b"hello|1.0|4096|" + bad_sha +
+             b"|hello.bin|slot1 verify\n")
+    files = {"INDEX.TXT": index, "HELLO.BIN": data}
+    args = ("-d", "/repo", "install", "hello")
+    mismatch = b"pkg: checksum mismatch for hello\n"
+    hw = b"pkg: hello: backend=slot1-wpu-stream\n"
+    sw = b"pkg: hello: backend=sw\n"
+
+    # 1) Slot-1 route: hash during the single read pass, fail closed on digest.
+    res = g.run("pkg", args, files=files, extra=("--log-io",))
+    eq("pkg slot1 rc", res.rc, 1)
+    eq("pkg slot1 stdout", res.out, b"")
+    eq("pkg slot1 stderr", res.err, hw + mismatch)
+    check("wpu start op=3 len=0" in res.log, "pkg slot1 INIT missing")
+    check("wpu start op=5 len=0" in res.log, "pkg slot1 FINAL missing")
+    check("wpu finish status=0x80 out=32" in res.log,
+          "pkg slot1 digest not published")
+    eq("pkg slot1 512-B update count",
+       res.log.count("wpu start op=4 len=512"), 8)
+    check("unlink name=WPU-STREAM.LCK result=ok" in res.log,
+          "pkg slot1 lease not released")
+    eq("pkg slot1 source opens",
+       res.log.count("open name=HELLO.BIN fd="), 1)
+    eq("pkg slot1 single-pass 512-B reads",
+       res.log.count("read fd=3 req=512 trans="), 9)
+
+    # 2) No card: same verification through the SW SHA-256, no lease/no WPU.
+    res = g.run("pkg", args, files=files, wpu=0, extra=("--log-io",))
+    eq("pkg no-card rc", res.rc, 1)
+    eq("pkg no-card stdout", res.out, b"")
+    eq("pkg no-card stderr", res.err, sw + mismatch)
+    check("wpu start" not in res.log, "pkg no-card: hardware started")
+    check("creat name=WPU-STREAM.LCK result=ok" not in res.log,
+          "pkg no-card: lease created")
+    eq("pkg no-card source opens",
+       res.log.count("open name=HELLO.BIN fd="), 1)
+
+    # 3) WOZIX_NO_OFFLOAD=1 forces SW even with the modeled card present.
+    res = g.run("pkg", args, files=files, wpu=1,
+                envs=("WOZIX_OFFLOAD_TRACE=1", "WOZIX_NO_OFFLOAD=1"),
+                extra=("--log-io",))
+    eq("pkg no-offload rc", res.rc, 1)
+    eq("pkg no-offload stderr", res.err, sw + mismatch)
+    check("wpu start" not in res.log,
+          "pkg no-offload: hardware started")
+    check("creat name=WPU-STREAM.LCK result=ok" not in res.log,
+          "pkg no-offload: lease created")
+
+    # 4) Mid-stream ERR_NO_STREAM: RESET + release + SW restart (second read).
+    res = g.run("pkg", args, files=files,
+                extra=("--log-io", "--wpu-fault", "no-stream"))
+    eq("pkg fault rc", res.rc, 1)
+    eq("pkg fault stderr", res.err, sw + mismatch)
+    check("wpu fault=no-stream" in res.log,
+          "pkg fault marker missing")
+    check("wpu reset" in res.log, "pkg fault CTRL.RESET missing")
+    check("unlink name=WPU-STREAM.LCK result=ok" in res.log,
+          "pkg fault lease not released")
+    eq("pkg fault fresh lease count",
+       res.log.count("creat name=WPU-STREAM.LCK result=ok"), 1)
+    eq("pkg fault restart source opens",
+       res.log.count("open name=HELLO.BIN fd="), 2)
+    print("ok   shipped /bin/pkg Slot-1 verify route (hw, SW, NO_OFFLOAD, "
+          "fault restart)")
+
+
 def test_concurrent_contention(g):
     # Two real cmdsim processes share a host lease directory.  Parent has
     # bank-id 2 and holds the lease while sleeping in START; rival has
@@ -719,7 +807,7 @@ def extract_bins(card, work):
     bindir = work / "bin"
     bindir.mkdir()
     bins = {}
-    for tool in TOOLS:
+    for tool in ALL_BINS:
         if tool not in names:
             raise SetupError("/bin/%s is not present on %s" % (tool, card))
         dst = bindir / tool
@@ -735,7 +823,7 @@ def extract_bins(card, work):
 
 
 def verify_bins(bins, source):
-    for tool in TOOLS:
+    for tool in ALL_BINS:
         raw = bins[tool].read_bytes()
         sha = hashlib.sha256(raw).hexdigest()
         n, h = PINNED[tool]
@@ -832,7 +920,7 @@ def main(argv=None):
                 bd = Path(args.bin_dir)
                 if not bd.is_dir():
                     raise SetupError("--bin-dir is not a directory: %s" % bd)
-                bins = {t: bd / t for t in TOOLS}
+                bins = {t: bd / t for t in ALL_BINS}
                 for t, p in bins.items():
                     if not p.is_file():
                         raise SetupError("missing %s in --bin-dir" % p)
@@ -852,7 +940,7 @@ def main(argv=None):
                       (card, card.stat().st_size, card_sha))
                 bins = extract_bins(card, work)
                 verify_bins(bins, "card %s" % card)
-            for tool in TOOLS:
+            for tool in ALL_BINS:
                 p = bins[tool]
                 print("A2-3706 pinned /bin/%s: size=%d sha256=%s" %
                       (tool, p.stat().st_size,
@@ -871,6 +959,7 @@ def main(argv=None):
                 ("large input", test_large_input),
                 ("no-offload", test_no_offload),
                 ("two-process contention", test_concurrent_contention),
+                ("pkg Slot-1 verify", test_pkg_slot1_verify),
             ]
             for label, fn in tests:
                 try:
