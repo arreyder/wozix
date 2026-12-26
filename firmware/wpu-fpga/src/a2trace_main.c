@@ -20,6 +20,7 @@
 #include <unistd.h>
 
 #include "a2fpga_capture.h"
+#include "a2fpga_flight_recorder.h"
 #include "a2fpga_replay.h"
 #include "a2fpga_synth.h"
 #include "a2fpga_trace.h"
@@ -101,6 +102,18 @@ static void usage(int fd)
     emit(fd, "  diff <a.a2tr> <b.a2tr>\n");
     emit(fd, "      Compare header metadata and records. Exit 0 identical,\n");
     emit(fd, "      1 divergent (first index/cycle/fields printed), 2 invalid.\n");
+    emit(fd, "  hwprofile <file.a2tr> [--json] [--top N] [--initial-bank N]\n");
+    emit(fd, "            [--sync-source emu-oracle]\n");
+    emit(fd, "      Flight-recorder profile (GitHub #51): bank changes/unknown\n");
+    emit(fd, "      banks, per-slot accesses, 4 KiB range hits, dropped events,\n");
+    emit(fd, "      reset events/retention. PC hotspots require --sync-source;\n");
+    emit(fd, "      PID attribution is unavailable without a process map.\n");
+    emit(fd, "  hwcrash <file.a2tr> [--json] [--before N] [--after N]\n");
+    emit(fd, "          [--initial-bank N] [--trigger-addr HEX]\n");
+    emit(fd, "          [--trigger-rw read|write|any]\n");
+    emit(fd, "          [--trigger-mask HEX] [--trigger-value HEX]\n");
+    emit(fd, "      Bounded pre-event crash window around the first trigger\n");
+    emit(fd, "      (default trigger: first IRQ-flagged record).\n");
     emit(fd, "\n");
     emit(fd, "exit codes: 0 ok, 2 usage, 3 I/O or file too large, 4 integrity.\n");
     emit(fd, "max file %u bytes (%u-record fabric budget + 48-byte header).\n",
@@ -156,6 +169,22 @@ static int parse_u32(const char *s, uint32_t *out)
 {
     size_t v;
     if (parse_num(s, 0u, 0xFFFFFFFFu, &v) != 0) {
+        return -1;
+    }
+    *out = (uint32_t)v;
+    return 0;
+}
+
+/* Accept decimal or 0x-prefixed hexadecimal (e.g. --trigger-addr 0xC073). */
+static int parse_u32_auto(const char *s, uint32_t *out)
+{
+    char *end = NULL;
+    unsigned long v;
+    if (s == NULL || *s == '\0' || *s == '-' || *s == '+') {
+        return -1;
+    }
+    v = strtoul(s, &end, 0);
+    if (end == NULL || *end != '\0' || v > 0xFFFFFFFFul) {
         return -1;
     }
     *out = (uint32_t)v;
@@ -655,6 +684,7 @@ static int cmd_import(int argc, char **argv)
 
 /* SYNC-fetch histogram over all 16-bit PCs; BSS-only, zero allocation. */
 static uint16_t g_pc_counts[65536];
+static uint64_t g_abs_cycles[A2F_BUDGET_RING_RECORDS];
 
 #define A2TRACE_TOP_MAX 64u
 
@@ -829,6 +859,517 @@ static int cmd_stats(int argc, char **argv)
     return EXIT_OK;
 }
 
+/* --- hwprofile / hwcrash (GitHub #51) --------------------------------- */
+
+static void sort_hot_ranges(const uint64_t *hits, size_t top,
+                            size_t *bins_out, size_t *n_out)
+{
+    uint64_t work[A2FR_RANGE_BINS];
+    size_t n = 0u;
+    size_t i, k;
+
+    for (i = 0u; i < A2FR_RANGE_BINS; i++) {
+        work[i] = hits[i];
+    }
+    for (k = 0u; k < top && k < A2FR_RANGE_BINS; k++) {
+        size_t best = 0u;
+        uint64_t best_hits = 0u;
+        for (i = 0u; i < A2FR_RANGE_BINS; i++) {
+            if (work[i] > best_hits) {
+                best_hits = work[i];
+                best = i;
+            }
+        }
+        if (best_hits == 0u) {
+            break;
+        }
+        bins_out[n] = best;
+        n++;
+        work[best] = 0u;
+    }
+    *n_out = n;
+}
+
+static void sort_hot_pcs(const uint16_t *counts, size_t top,
+                         uint16_t *pcs_out, uint64_t *counts_out,
+                         size_t *n_out)
+{
+    uint16_t work[65536];
+    size_t n = 0u;
+    size_t k;
+
+    memcpy(work, counts, sizeof(work));
+    for (k = 0u; k < top && k < A2TRACE_TOP_MAX; k++) {
+        uint32_t best = 0u;
+        uint32_t best_count = 0u;
+        uint32_t a;
+        for (a = 0u; a < 65536u; a++) {
+            if (work[a] > best_count) {
+                best_count = work[a];
+                best = a;
+            }
+        }
+        if (best_count == 0u) {
+            break;
+        }
+        pcs_out[n] = (uint16_t)best;
+        counts_out[n] = best_count;
+        n++;
+        work[best] = 0u;
+    }
+    *n_out = n;
+}
+
+static int cmd_hwprofile(int argc, char **argv)
+{
+    const char *path = NULL;
+    const char *sync_source = NULL;
+    size_t top = 8u;
+    size_t len = 0u, i;
+    size_t count;
+    int argi;
+    uint64_t overflow_markers = 0u, dropped_events;
+    a2f_header_t hdr;
+    a2f_replay_stats_t st;
+    a2f_check_result_t res;
+    a2fr_profile_t prof;
+    int initial_bank_known = 0;
+    uint8_t initial_bank = 0u;
+    int json = 0;
+    int rr;
+    size_t hot_bins[A2FR_RANGE_BINS];
+    size_t hot_bin_n = 0u;
+    uint16_t hot_pcs[A2TRACE_TOP_MAX];
+    uint64_t hot_pc_counts[A2TRACE_TOP_MAX];
+    size_t hot_pc_n = 0u;
+    const char *pc_attr = "unavailable";
+    const char *pc_reason = "no-reliable-sync-source";
+
+    for (argi = 2; argi < argc; argi++) {
+        const char *v = NULL;
+        int m;
+        if (strcmp(argv[argi], "--json") == 0) {
+            json = 1;
+        } else if (strcmp(argv[argi], "-h") == 0 ||
+                   strcmp(argv[argi], "--help") == 0) {
+            usage(OUT_FD);
+            return EXIT_OK;
+        } else if ((m = arg_value(argc, argv, &argi, "--top", &v)) != 0) {
+            if (m < 0 || parse_num(v, 1u, A2TRACE_TOP_MAX, &top) != 0) {
+                return usage_err("--top must be 1..64");
+            }
+        } else if ((m = arg_value(argc, argv, &argi, "--initial-bank", &v)) != 0) {
+            size_t bank_n;
+            if (m < 0 || parse_num(v, 0u, 127u, &bank_n) != 0) {
+                return usage_err("--initial-bank must be 0..127");
+            }
+            initial_bank_known = 1;
+            initial_bank = (uint8_t)bank_n;
+        } else if ((m = arg_value(argc, argv, &argi, "--sync-source", &v)) != 0) {
+            if (m < 0 || strcmp(v, "emu-oracle") != 0) {
+                return usage_err("--sync-source must be emu-oracle");
+            }
+            sync_source = v;
+        } else if (path == NULL) {
+            path = argv[argi];
+        } else {
+            return usage_err("unexpected argument");
+        }
+    }
+    if (path == NULL) {
+        return usage_err("hwprofile needs a file");
+    }
+    rr = read_file(path, g_in, sizeof(g_in), &len);
+    if (rr == -3) {
+        emit(ERR_FD, "a2trace: %s exceeds the %u-byte CLI limit\n", path,
+             (unsigned)sizeof(g_in));
+        return EXIT_IO;
+    }
+    if (rr != 0) {
+        emit(ERR_FD, "a2trace: cannot read %s\n", path);
+        return EXIT_IO;
+    }
+    res = a2f_trace_check(g_in, len, &hdr, &st);
+    if (res.code != A2F_CHECK_OK) {
+        fail_lines(path, len, res.code, &res);
+        return EXIT_INTEGRITY;
+    }
+    if (a2f_replay_decode(g_in, len, g_events, A2F_BUDGET_RING_RECORDS,
+                          NULL) != 0) {
+        emit(ERR_FD, "a2trace: internal decode disagreement\n");
+        return EXIT_INTEGRITY;
+    }
+    count = (size_t)hdr.recorded;
+    a2fr_profile_init(&prof, initial_bank_known, initial_bank);
+    memset(g_pc_counts, 0, sizeof(g_pc_counts));
+    for (i = 0u; i < count; i++) {
+        const a2f_event_t *ev = &g_events[i];
+        a2fr_profile_event(&prof, ev);
+        if ((ev->flags & A2F_FLAG_MARKER) != 0u) {
+            if (ev->data == A2F_MARKER_OVERFLOW) {
+                overflow_markers++;
+            }
+        } else if ((ev->flags & A2F_FLAG_SYNC) != 0u) {
+            g_pc_counts[ev->address]++;
+        }
+    }
+    dropped_events = hdr.dropped + overflow_markers;
+    if (sync_source != NULL) {
+        if (prof.instruction_fetches == 0u) {
+            pc_attr = "unavailable";
+            pc_reason = "no-sync-records";
+        } else {
+            pc_attr = sync_source;
+            pc_reason = "reliable-sync";
+            sort_hot_pcs(g_pc_counts, top, hot_pcs, hot_pc_counts,
+                         &hot_pc_n);
+        }
+    }
+    sort_hot_ranges(prof.range_hits, top, hot_bins, &hot_bin_n);
+
+    if (json) {
+        emit(OUT_FD, "{\"file\":\"%s\",\"records\":%" PRIu64
+                     ",\"samples\":%" PRIu64 ",\"bus_events\":%" PRIu64
+                     ",\"marker_events\":%" PRIu64 ",\n",
+             path, hdr.recorded, prof.samples, prof.bus_events,
+             prof.marker_events);
+        emit(OUT_FD, " \"dropped_header\":%" PRIu64
+                     ",\"overflow_markers\":%" PRIu64
+                     ",\"dropped_events\":%" PRIu64 ",\n",
+             hdr.dropped, overflow_markers, dropped_events);
+        emit(OUT_FD, " \"bank\":{\"initial_known\":%d,\"initial\":%u,"
+                     "\"final_known\":%u,\"final\":%u,\"changes\":%" PRIu64
+                     ",\"unknown_writes\":%" PRIu64
+                     ",\"unknown_accesses\":%" PRIu64 "},\n",
+             initial_bank_known, (unsigned)initial_bank,
+             (unsigned)prof.bank_known, (unsigned)prof.bank,
+             prof.bank_changes, prof.unknown_bank_writes,
+             prof.unknown_bank_accesses);
+        emit(OUT_FD, " \"slot_reads\":[");
+        for (i = 0u; i < A2FR_SLOT_COUNT; i++) {
+            emit(OUT_FD, "%s%" PRIu64, (i == 0u) ? "" : ",",
+                 prof.slot_reads[i]);
+        }
+        emit(OUT_FD, "],\"slot_writes\":[");
+        for (i = 0u; i < A2FR_SLOT_COUNT; i++) {
+            emit(OUT_FD, "%s%" PRIu64, (i == 0u) ? "" : ",",
+                 prof.slot_writes[i]);
+        }
+        emit(OUT_FD, "],\n \"range_hits\":[");
+        for (i = 0u; i < A2FR_RANGE_BINS; i++) {
+            emit(OUT_FD, "%s%" PRIu64, (i == 0u) ? "" : ",",
+                 prof.range_hits[i]);
+        }
+        emit(OUT_FD, "],\"hot_ranges\":[");
+        for (i = 0u; i < hot_bin_n; i++) {
+            emit(OUT_FD, "%s{\"base\":\"0x%04x\",\"hits\":%" PRIu64
+                         "}", (i == 0u) ? "" : ",",
+                 (unsigned)(hot_bins[i] << A2FR_RANGE_SHIFT),
+                 prof.range_hits[hot_bins[i]]);
+        }
+        emit(OUT_FD, "],\n \"io_page_events\":%" PRIu64
+                     ",\"reset_events\":%" PRIu64
+                     ",\"reset_retention\":\"%s\","
+                     "\"reset_retention_limits\":\"%s\",\n",
+             prof.io_page_events, prof.reset_events, A2FR_RESET_RETENTION,
+             A2FR_RESET_RETENTION_LIMITS);
+        emit(OUT_FD, " \"instruction_fetches\":%" PRIu64
+                     ",\"pc_attribution\":\"%s\","
+                     "\"pc_attribution_reason\":\"%s\","
+                     "\"pid_attribution\":\"unavailable\","
+                     "\"pid_attribution_reason\":\"no-process-map\",\n",
+             prof.instruction_fetches, pc_attr, pc_reason);
+        emit(OUT_FD, " \"top_pcs\":[");
+        for (i = 0u; i < hot_pc_n; i++) {
+            emit(OUT_FD, "%s{\"pc\":\"0x%04x\",\"count\":%" PRIu64 "}",
+                 (i == 0u) ? "" : ",", (unsigned)hot_pcs[i],
+                 hot_pc_counts[i]);
+        }
+        emit(OUT_FD, "]}\n");
+        return EXIT_OK;
+    }
+
+    emit(OUT_FD, "hwprofile file=%s records=%" PRIu64 " samples=%" PRIu64
+                 " bus_events=%" PRIu64 " marker_events=%" PRIu64 "\n",
+         path, hdr.recorded, prof.samples, prof.bus_events,
+         prof.marker_events);
+    emit(OUT_FD, "dropped header=%" PRIu64 " overflow_markers=%" PRIu64
+                 " total=%" PRIu64 "\n",
+         hdr.dropped, overflow_markers, dropped_events);
+    emit(OUT_FD, "bank initial_known=%d initial=%u final_known=%u final=%u"
+                 " changes=%" PRIu64 " unknown_writes=%" PRIu64
+                 " unknown_accesses=%" PRIu64 "\n",
+         initial_bank_known, (unsigned)initial_bank,
+         (unsigned)prof.bank_known, (unsigned)prof.bank, prof.bank_changes,
+         prof.unknown_bank_writes, prof.unknown_bank_accesses);
+    emit(OUT_FD, "io_page_events=%" PRIu64 " reset_events=%" PRIu64
+                 " reset_retention=%s\n",
+         prof.io_page_events, prof.reset_events, A2FR_RESET_RETENTION);
+    emit(OUT_FD, "reset_retention_limits=%s\n",
+         A2FR_RESET_RETENTION_LIMITS);
+    emit(OUT_FD, "instruction_fetches=%" PRIu64 " sync_source=%s"
+                 " pc_attribution=%s pc_attribution_reason=%s"
+                 " pid_attribution=unavailable pid_attribution_reason=no-process-map\n",
+         prof.instruction_fetches, (sync_source != NULL) ? sync_source : "none",
+         pc_attr, pc_reason);
+    for (i = 0u; i < A2FR_SLOT_COUNT; i++) {
+        emit(OUT_FD, "slot %zu reads=%" PRIu64 " writes=%" PRIu64 "\n", i,
+             prof.slot_reads[i], prof.slot_writes[i]);
+    }
+    for (i = 0u; i < hot_bin_n; i++) {
+        emit(OUT_FD, "hot_range 0x%04x hits=%" PRIu64 "\n",
+             (unsigned)(hot_bins[i] << A2FR_RANGE_SHIFT),
+             prof.range_hits[hot_bins[i]]);
+    }
+    for (i = 0u; i < hot_pc_n; i++) {
+        emit(OUT_FD, "top_pc 0x%04x count=%" PRIu64 "\n",
+             (unsigned)hot_pcs[i], hot_pc_counts[i]);
+    }
+    return EXIT_OK;
+}
+
+static int cmd_hwcrash(int argc, char **argv)
+{
+    const char *path = NULL;
+    size_t before = 16u, after = 8u;
+    size_t len = 0u, i;
+    size_t count;
+    int json = 0;
+    int rr;
+    int argi;
+    int have_addr = 0;
+    int have_mask = 0;
+    int rw_set = 0;
+    int rw_write = 0; /* 0 any, 1 write, 2 read */
+    uint32_t trigger_addr = 0u;
+    uint32_t trigger_mask = 0u;
+    uint32_t trigger_value = 0u;
+    uint64_t initial_bank0 = 0u;
+    int have_initial_bank = 0;
+    a2f_header_t hdr;
+    a2f_replay_stats_t st;
+    a2f_check_result_t res;
+    a2fr_profile_t prof;
+    uint64_t overflow_markers = 0u, dropped_events, abs_cycle = 0u;
+    size_t trigger_index = 0u;
+    int found = 0;
+    char tags[96];
+
+    for (argi = 2; argi < argc; argi++) {
+        const char *v = NULL;
+        int m;
+        if (strcmp(argv[argi], "--json") == 0) {
+            json = 1;
+        } else if (strcmp(argv[argi], "-h") == 0 ||
+                   strcmp(argv[argi], "--help") == 0) {
+            usage(OUT_FD);
+            return EXIT_OK;
+        } else if ((m = arg_value(argc, argv, &argi, "--before", &v)) != 0) {
+            if (m < 0 || parse_num(v, 0u, A2F_BUDGET_RING_RECORDS,
+                                   &before) != 0) {
+                return usage_err("--before must be 0..8192");
+            }
+        } else if ((m = arg_value(argc, argv, &argi, "--after", &v)) != 0) {
+            if (m < 0 || parse_num(v, 0u, A2F_BUDGET_RING_RECORDS,
+                                   &after) != 0) {
+                return usage_err("--after must be 0..8192");
+            }
+        } else if ((m = arg_value(argc, argv, &argi, "--trigger-addr", &v)) != 0) {
+            if (m < 0 || parse_u32_auto(v, &trigger_addr) != 0 ||
+                trigger_addr > 0xFFFFu) {
+                return usage_err("--trigger-addr must be 0..0xFFFF");
+            }
+            have_addr = 1;
+        } else if ((m = arg_value(argc, argv, &argi, "--trigger-mask", &v)) != 0) {
+            if (m < 0 || parse_u32_auto(v, &trigger_mask) != 0 ||
+                trigger_mask > 0xFFu) {
+                return usage_err("--trigger-mask must be 0..0xFF");
+            }
+            have_mask = 1;
+        } else if ((m = arg_value(argc, argv, &argi, "--trigger-value", &v)) != 0) {
+            if (m < 0 || parse_u32_auto(v, &trigger_value) != 0 ||
+                trigger_value > 0xFFu) {
+                return usage_err("--trigger-value must be 0..0xFF");
+            }
+        } else if ((m = arg_value(argc, argv, &argi, "--initial-bank", &v)) != 0) {
+            if (m < 0 || parse_num(v, 0u, 127u, &initial_bank0) != 0) {
+                return usage_err("--initial-bank must be 0..127");
+            }
+            have_initial_bank = 1;
+        } else if ((m = arg_value(argc, argv, &argi, "--trigger-rw", &v)) != 0) {
+            if (m < 0) {
+                return usage_err("--trigger-rw needs a value");
+            }
+            if (strcmp(v, "any") == 0) {
+                rw_write = 0;
+            } else if (strcmp(v, "write") == 0) {
+                rw_write = 1;
+            } else if (strcmp(v, "read") == 0) {
+                rw_write = 2;
+            } else {
+                return usage_err("--trigger-rw must be read|write|any");
+            }
+            rw_set = 1;
+        } else if (path == NULL) {
+            path = argv[argi];
+        } else {
+            return usage_err("unexpected argument");
+        }
+    }
+    if (path == NULL) {
+        return usage_err("hwcrash needs a file");
+    }
+    rr = read_file(path, g_in, sizeof(g_in), &len);
+    if (rr == -3) {
+        emit(ERR_FD, "a2trace: %s exceeds the %u-byte CLI limit\n", path,
+             (unsigned)sizeof(g_in));
+        return EXIT_IO;
+    }
+    if (rr != 0) {
+        emit(ERR_FD, "a2trace: cannot read %s\n", path);
+        return EXIT_IO;
+    }
+    res = a2f_trace_check(g_in, len, &hdr, &st);
+    if (res.code != A2F_CHECK_OK) {
+        fail_lines(path, len, res.code, &res);
+        return EXIT_INTEGRITY;
+    }
+    if (a2f_replay_decode(g_in, len, g_events, A2F_BUDGET_RING_RECORDS,
+                          NULL) != 0) {
+        emit(ERR_FD, "a2trace: internal decode disagreement\n");
+        return EXIT_INTEGRITY;
+    }
+    count = (size_t)hdr.recorded;
+    {
+        uint32_t mask = have_mask ? trigger_mask : A2F_FLAG_IRQ;
+        uint32_t value = have_mask ? (trigger_value & trigger_mask)
+                                   : A2F_FLAG_IRQ;
+        int default_irq = !have_addr && !have_mask &&
+                          !(rw_set && rw_write != 0);
+        a2fr_profile_init(&prof, have_initial_bank,
+                          (uint8_t)initial_bank0);
+        for (i = 0u; i < count; i++) {
+            const a2f_event_t *ev = &g_events[i];
+            int match;
+            abs_cycle += ev->delta_cycles;
+            g_abs_cycles[i] = abs_cycle;
+            a2fr_profile_event(&prof, ev);
+            if ((ev->flags & A2F_FLAG_MARKER) != 0u) {
+                if (ev->data == A2F_MARKER_OVERFLOW) {
+                    overflow_markers++;
+                }
+                continue;
+            }
+            if (!found) {
+                match = 1;
+                if (default_irq) {
+                    match = ((ev->flags & mask) == value) ? 1 : 0;
+                } else {
+                    if (have_addr && ev->address != (uint16_t)trigger_addr) {
+                        match = 0;
+                    }
+                    if (have_mask &&
+                        ((ev->flags & mask) != value)) {
+                        match = 0;
+                    }
+                    if (rw_set) {
+                        if (rw_write == 1 &&
+                            (ev->flags & A2F_FLAG_WRITE) == 0u) {
+                            match = 0;
+                        }
+                        if (rw_write == 2 &&
+                            (ev->flags & A2F_FLAG_WRITE) != 0u) {
+                            match = 0;
+                        }
+                    }
+                }
+            } else {
+                match = 0;
+            }
+            if (match) {
+                found = 1;
+                trigger_index = i;
+            }
+        }
+        dropped_events = hdr.dropped + overflow_markers;
+        if (!found) {
+            if (json) {
+                emit(OUT_FD, "{\"file\":\"%s\",\"verdict\":\"no-trigger\","
+                             "\"records\":%" PRIu64 ",\"dropped_events\":%" PRIu64
+                             "}\n",
+                     path, hdr.recorded, dropped_events);
+            } else {
+                emit(OUT_FD, "hwcrash file=%s verdict=no-trigger records=%" PRIu64
+                             " dropped_events=%" PRIu64 "\n",
+                     path, hdr.recorded, dropped_events);
+            }
+            return 1;
+        }
+        {
+            size_t win_lo = (trigger_index > before) ?
+                                (trigger_index - before) : 0u;
+            size_t win_hi = trigger_index + after + 1u;
+            if (win_hi > count) {
+                win_hi = count;
+            }
+            if (win_hi <= win_lo) {
+                win_hi = win_lo;
+            }
+            if (json) {
+                emit(OUT_FD, "{\"file\":\"%s\",\"verdict\":\"triggered\","
+                             "\"records\":%" PRIu64 ",\"trigger_index\":%zu,"
+                             "\"trigger_abs_cycle\":%" PRIu64
+                             ",\"before\":%zu,\"after\":%zu,"
+                             "\"dropped_events\":%" PRIu64
+                             ",\"unknown_bank_accesses\":%" PRIu64
+                             ",\"reset_events\":%" PRIu64 ",\n",
+                     path, hdr.recorded, trigger_index,
+                     g_abs_cycles[trigger_index], before, after, dropped_events,
+                     prof.unknown_bank_accesses, prof.reset_events);
+                emit(OUT_FD, " \"window\":[");
+                for (i = win_lo; i < win_hi; i++) {
+                    const a2f_event_t *ev = &g_events[i];
+                    emit(OUT_FD, "%s{\"index\":%zu,\"abs_cycle\":%" PRIu64
+                                 ",\"delta_cycles\":%" PRIu32
+                                 ",\"address\":\"0x%04x\",\"data\":\"0x%02x\","
+                                 "\"flags\":\"0x%02x\",\"tags\":\"%s\"}",
+                         (i == win_lo) ? "" : ",", i, g_abs_cycles[i],
+                         ev->delta_cycles, (unsigned)ev->address,
+                         (unsigned)ev->data, (unsigned)ev->flags,
+                         flag_tags(ev->flags, tags, sizeof(tags)));
+                }
+                emit(OUT_FD, "]}\n");
+            } else {
+                emit(OUT_FD, "hwcrash file=%s verdict=triggered records=%" PRIu64
+                             " trigger_index=%zu trigger_abs_cycle=%" PRIu64
+                             " trigger_addr=0x%04x trigger_data=0x%02x"
+                             " trigger_flags=0x%02x before=%zu after=%zu"
+                             " dropped_events=%" PRIu64
+                             " unknown_bank_accesses=%" PRIu64
+                             " reset_events=%" PRIu64 "\n",
+                     path, hdr.recorded, trigger_index,
+                     g_abs_cycles[trigger_index],
+                     (unsigned)g_events[trigger_index].address,
+                     (unsigned)g_events[trigger_index].data,
+                     (unsigned)g_events[trigger_index].flags, before, after,
+                     dropped_events, prof.unknown_bank_accesses,
+                     prof.reset_events);
+                for (i = win_lo; i < win_hi; i++) {
+                    const a2f_event_t *ev = &g_events[i];
+                    emit(OUT_FD, "crash index=%zu abs=%" PRIu64
+                                 " delta=%" PRIu32 " addr=0x%04x data=0x%02x"
+                                 " flags=0x%02x tags=%s\n",
+                         i, g_abs_cycles[i], ev->delta_cycles,
+                         (unsigned)ev->address, (unsigned)ev->data,
+                         (unsigned)ev->flags,
+                         flag_tags(ev->flags, tags, sizeof(tags)));
+                }
+            }
+        }
+    }
+    return EXIT_OK;
+}
+
 /* --- diff (A2-1593) ----------------------------------------------------- */
 
 static int cmd_diff(int argc, char **argv)
@@ -950,6 +1491,12 @@ int main(int argc, char **argv)
     }
     if (strcmp(argv[1], "diff") == 0) {
         return cmd_diff(argc, argv);
+    }
+    if (strcmp(argv[1], "hwprofile") == 0) {
+        return cmd_hwprofile(argc, argv);
+    }
+    if (strcmp(argv[1], "hwcrash") == 0) {
+        return cmd_hwcrash(argc, argv);
     }
     return usage_err("unknown command");
 }

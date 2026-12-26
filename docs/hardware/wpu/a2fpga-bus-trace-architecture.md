@@ -669,3 +669,11 @@ A fresh checkout needs no other step: the target builds the maux SDK
 runtime (`make maux-sdk`, for the 65C02 parity harness) and the held-out
 trace once before the two-run assertion, and each gate's `make` rc must
 be 0 in both runs in addition to its PASS marker (A2-1915).
+
+**GitHub #51 / A2-3799 flight recorder:** the passive tap is extended by
+`A2F_TRIG_PRE` bounded pre-event crash ring semantics (mode 3, MMIO STATUS
+bits `0x10` TRIGGERED / `0x20` FROZEN) and the
+`a2fpga_flight_recorder` profile-counter wrapper plus `a2trace
+hwprofile`/`hwcrash` CLI and MAME oracle; see
+[`a2fpga-flight-recorder.md`](a2fpga-flight-recorder.md) for retention,
+attribution, CLI contracts and resource/timing evidence.

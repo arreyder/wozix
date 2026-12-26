@@ -40,7 +40,7 @@ extern "C" {
     ((uint16_t)(A2F_MMIO_SLOT_BASE + A2F_MMIO_SLOT_STRIDE * (slot)))
 
 #define A2F_MMIO_CTRL       0x0u /* W: ARM|STICKY_CLR|RING_RESET */
-#define A2F_MMIO_STATUS     0x1u /* R: ARMED|OVERFLOW|HAVE_EVICTED|FULL */
+#define A2F_MMIO_STATUS     0x1u /* R: ARMED|OVERFLOW|HAVE_EVICTED|FULL|TRIG|FROZEN */
 #define A2F_MMIO_ID         0x2u /* R: 0x54 */
 #define A2F_MMIO_CAPS       0x3u /* R: version<<4 | log2(depth) */
 #define A2F_MMIO_ADDR_LO    0x4u /* RW */
@@ -78,6 +78,8 @@ extern "C" {
 #define A2F_MMIO_ST_OVERFLOW    0x02u /* sticky */
 #define A2F_MMIO_ST_HAVE_EVICTED 0x04u
 #define A2F_MMIO_ST_RING_FULL   0x08u
+#define A2F_MMIO_ST_TRIGGERED  0x10u /* A2F_TRIG_PRE first trigger seen */
+#define A2F_MMIO_ST_FROZEN     0x20u /* A2F_TRIG_PRE post window closed */
 
 /* FILT fields */
 #define A2F_MMIO_FILT_RW_SHIFT   0u

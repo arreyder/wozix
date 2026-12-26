@@ -215,9 +215,16 @@ typedef enum {
 typedef enum {
     A2F_TRIG_OFF = 0,   /* filter alone decides capture */
     A2F_TRIG_ONLY,      /* capture only events matching the trigger */
-    A2F_TRIG_WINDOW     /* a trigger match opens a window capturing the
+    A2F_TRIG_WINDOW,    /* a trigger match opens a window capturing the
                            next `window_events` filter-passing events
                            (the trigger event itself included) */
+    A2F_TRIG_PRE        /* rolling pre-event ring (GitHub #51): capture
+                           every filter-passing event until the first
+                           trigger; then capture the trigger plus up to
+                           `window_events` following filter-passing events
+                           and freeze. `window_events` counts events AFTER
+                           the trigger (0 = freeze on trigger). Only the
+                           a2f_tap_t model/RTL implement this mode. */
 } a2f_trigger_mode_t;
 
 typedef struct {

@@ -53,6 +53,8 @@ typedef struct {
     uint8_t  overflow_sticky;
     uint8_t  have_evicted;
     uint8_t  ring_full;
+    uint8_t  triggered; /* A2F_TRIG_PRE first trigger seen */
+    uint8_t  frozen;    /* A2F_TRIG_PRE post window closed */
     uint16_t count;     /* records currently in the ring */
     uint16_t captured;  /* records ever captured (low 16 bits) */
     uint16_t filtered;  /* events rejected (low 16 bits) */

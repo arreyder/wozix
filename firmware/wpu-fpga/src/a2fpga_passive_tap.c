@@ -215,6 +215,31 @@ int a2f_tap_sample(a2f_tap_t *tap, uint32_t cycle,
         }
         tap->window_remaining--;
         break;
+    case A2F_TRIG_PRE:
+        if (tap->pre_frozen) {
+            tap->filtered_out++;
+            return A2F_TAP_FILTERED;
+        }
+        if (!tap->pre_triggered) {
+            if (is_trigger) {
+                /* First trigger: capture this record, then arm the
+                 * bounded post-trigger window (0 = freeze now). */
+                tap->pre_triggered = 1;
+                if (tap->filter.window_events == 0u) {
+                    tap->post_remaining = 0u;
+                    tap->pre_frozen = 1;
+                } else {
+                    tap->post_remaining = tap->filter.window_events;
+                }
+            }
+        } else {
+            /* Retriggers do not extend the frozen window. */
+            tap->post_remaining--;
+            if (tap->post_remaining == 0u) {
+                tap->pre_frozen = 1;
+            }
+        }
+        break;
     case A2F_TRIG_OFF:
     default:
         break;
@@ -263,6 +288,22 @@ uint64_t a2f_tap_overflow_count(const a2f_tap_t *tap)
 int a2f_tap_overflow_sticky(const a2f_tap_t *tap)
 {
     return (tap != NULL) ? tap->overflow_sticky : 0;
+}
+
+int a2f_tap_pre_triggered(const a2f_tap_t *tap)
+{
+    if (tap == NULL || tap->filter.trigger_mode != A2F_TRIG_PRE) {
+        return 0;
+    }
+    return tap->pre_triggered;
+}
+
+int a2f_tap_pre_frozen(const a2f_tap_t *tap)
+{
+    if (tap == NULL || tap->filter.trigger_mode != A2F_TRIG_PRE) {
+        return 0;
+    }
+    return tap->pre_frozen;
 }
 
 /* Delta of record `index` (0 = oldest) exactly as a2f_capture_push

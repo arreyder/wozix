@@ -107,7 +107,9 @@ typedef struct {
     a2f_trigger_mode_t trigger_mode;
     uint8_t            trigger_mask;
     uint8_t            trigger_value;
-    uint32_t           window_events;  /* A2F_TRIG_WINDOW */
+    /* A2F_TRIG_WINDOW: total events including trigger.
+     * A2F_TRIG_PRE: post-trigger events after the trigger record. */
+    uint32_t           window_events;
 } a2f_tap_filter_t;
 
 /* ------------------------------------------------------------------ */
@@ -142,6 +144,11 @@ typedef struct {
     int               overflow_sticky; /* set on first overwrite */
     int               oracle_sync_en;  /* HOST-only; default 0 */
     uint64_t          oracle_sync_used;
+    /* A2F_TRIG_PRE state (GitHub #51). CPU RES does not clear these;
+     * only a2f_tap_init / FPGA reset does. */
+    int               pre_triggered;   /* first trigger seen */
+    int               pre_frozen;      /* post-trigger bound reached */
+    uint32_t          post_remaining;  /* post-trigger events left */
 } a2f_tap_t;
 
 /* Initialize over caller storage (no dynamic allocation anywhere).
@@ -179,6 +186,10 @@ size_t a2f_tap_count(const a2f_tap_t *tap);
 int a2f_tap_get(const a2f_tap_t *tap, size_t index, a2f_tap_record_t *out);
 uint64_t a2f_tap_overflow_count(const a2f_tap_t *tap);
 int a2f_tap_overflow_sticky(const a2f_tap_t *tap);
+/* A2F_TRIG_PRE status: 1 after the first trigger / after the bounded
+ * post-trigger window closed. Zero for other trigger modes. */
+int a2f_tap_pre_triggered(const a2f_tap_t *tap);
+int a2f_tap_pre_frozen(const a2f_tap_t *tap);
 
 /* Drain the ring oldest-first into wire events (delta_cycles recomputed
  * exactly as a2f_capture_push would have stored them). Returns the

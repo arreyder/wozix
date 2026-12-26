@@ -34,6 +34,13 @@ TAP_HDR  := include/a2fpga_passive_tap.h
 TAP_TEST := test/test_a2fpga_passive_tap.c
 TAP_SH   := test/run_passive_tap.sh
 
+# A2-3799 (GitHub #51) flight recorder / hardware profiler on the #18 tap.
+FLIGHT_SRC := src/a2fpga_flight_recorder.c
+FLIGHT_HDR := include/a2fpga_flight_recorder.h
+FLIGHT_TEST := test/test_a2fpga_flight_recorder.c
+FLIGHT_RTL := rtl/a2fpga_flight_recorder.v
+FLIGHT_TB  := rtl/tb_a2fpga_flight_recorder.v
+
 # A2-1871 (GitHub #18 Phase 2) slot-register MMIO wrapper + 65C02 guest
 # helper + C-vs-RTL golden vectors.
 MMIO_SRC   := src/a2fpga_tap_mmio.c
@@ -53,6 +60,7 @@ SYNTH_GATE := test/check_synth_stat.py
 PAR_GATE   := test/check_par_fmax.py
 PAR_SEEDS  ?= 8
 PAR_MIN_MHZ ?= 108
+FR_SEEDS   ?= 3
 YOSYS   ?= $(shell command -v yosys 2>/dev/null)
 NEXTPNR ?= $(shell command -v nextpnr-himbaechel-gowin 2>/dev/null)
 
@@ -123,7 +131,7 @@ RTL_GEN    := test/gen_rtl_vectors.c
 MOS_MAUX   := ../../sdk/maux/bin/mos-maux-clang
 A2EMU65    ?= $(shell command -v a2emu65 2>/dev/null)
 
-.PHONY: all test test-asan bench rtl-check tap-gate synth-gate par-gate parity-gate synth-gowin coproc-check coproc-pnr gh18-closeout fullcard-timing clean multired-check chain-check chained-workload-check
+.PHONY: all test test-asan bench rtl-check tap-gate flight-recorder-gate flight-recorder-synth flight-recorder-pnr synth-gate par-gate parity-gate synth-gowin coproc-check coproc-pnr gh18-closeout fullcard-timing clean multired-check chain-check chained-workload-check
 
 all: test
 
@@ -131,6 +139,7 @@ test: build/test_plain build/test_bridge build/test_fuzz build/a2trace \
       build/test_bulkio build/test_reducer build/test_sdk build/test_fpgabench \
       build/test_emu65_reducer build/test_crc32_core build/test_gh18 \
       build/test_passive_tap build/test_a2fpga_tap_guest \
+      build/test_flight_recorder \
       build/test_a2tapctl_host build/test_a2tapctl_e2e \
       build/test_a21891_host \
       build/test_proactive build/test_proactive_seq build/test_proactive_sdk \
@@ -150,6 +159,7 @@ test: build/test_plain build/test_bridge build/test_fuzz build/a2trace \
 	./build/test_gh18
 	./build/test_passive_tap
 	./build/test_a2fpga_tap_guest
+	./build/test_flight_recorder
 	./build/test_a2tapctl_host
 	./build/test_a2tapctl_e2e
 	./build/test_a21891_host
@@ -181,6 +191,7 @@ test-asan: build/test_asan build/test_bridge_asan build/test_fuzz_asan \
            build/test_emu65_reducer_asan build/test_crc32_core_asan \
            build/test_gh18_asan build/test_passive_tap_asan \
            build/test_a2fpga_tap_guest_asan \
+           build/test_flight_recorder_asan \
            build/test_a2tapctl_host_asan build/test_a2tapctl_e2e_asan \
            build/test_a21891_host_asan \
            build/test_proactive_asan build/test_proactive_seq_asan \
@@ -199,6 +210,7 @@ test-asan: build/test_asan build/test_bridge_asan build/test_fuzz_asan \
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_gh18_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_passive_tap_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_a2fpga_tap_guest_asan
+	ASAN_OPTIONS=detect_leaks=0 ./build/test_flight_recorder_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_a2tapctl_host_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_a2tapctl_e2e_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_a21891_host_asan
@@ -234,6 +246,41 @@ gh18-closeout:
 # re-encode, and the optional a2emu65 fetch-sequence cross-check.
 tap-gate: build/test_passive_tap build/test_passive_tap_asan
 	sh $(TAP_SH) ./build/test_passive_tap ./build/test_passive_tap_asan $(A2EMU65)
+	$(MAKE) --no-print-directory flight-recorder-gate
+
+# A2-3799 (GitHub #51): deterministic pre-event ring/profile model x2
+# (plain + ASan/UBSan) and MAME 0.285 oracle CLI checks.
+flight-recorder-gate: build/test_flight_recorder build/test_flight_recorder_asan build/a2trace
+	sh test/run_flight_recorder.sh ./build/test_flight_recorder \
+	    ./build/test_flight_recorder_asan ./build/a2trace \
+	    ../../internal/prof/testdata/proftest.trace
+	$(MAKE) --no-print-directory flight-recorder-synth
+
+# A2-3799 synthesis fit gate. The wrapper adds 32 x 16-bit profile counters
+# on top of the #18 tap, so its justified LUT budget is 2200 (measured 2093,
+# still 17% of the 12,176 free A2N20v2 LUT4 vs the 2000 cap for the bare
+# tap); BSRAM stays <= 4 and DFF <= 1200. The LFSR P&R probe itself stays
+# inside the unadjusted #18 budget (measured 1999 LUT / 936 DFF / 4 BSRAM).
+flight-recorder-synth:
+	mkdir -p build/synth
+	@test -n "$(YOSYS)" || { echo "flight-recorder-synth: yosys not installed (required)" >&2; exit 2; }
+	$(YOSYS) -p "read_verilog rtl/a2fpga_passive_tap.v $(FLIGHT_RTL); hierarchy -top a2fpga_flight_recorder; synth_gowin -family gw2a -top a2fpga_flight_recorder -json build/synth/flight-recorder-synth.json; stat" > build/synth/flight-recorder-synth.log 2>&1
+	python3 -I -B $(SYNTH_GATE) --lut-max 2200 build/synth/flight-recorder-synth.log
+	$(YOSYS) -p "read_verilog rtl/a2fpga_passive_tap.v $(FLIGHT_RTL) rtl/flight_recorder_pnr_top.v; hierarchy -top flight_recorder_pnr_top; synth_gowin -family gw2a -top flight_recorder_pnr_top -json build/synth/flight_recorder_pnr_top.json; stat" > build/synth/flight-recorder-pnr-synth.log 2>&1
+	python3 -I -B $(SYNTH_GATE) build/synth/flight-recorder-pnr-synth.log
+
+# NON-DEPLOYABLE-PROBE: synthesize flight_recorder_pnr_top.v and run
+# nextpnr over $(FR_SEEDS) seeds; fails on fit or min Fmax < 2x 54 MHz.
+flight-recorder-pnr: flight-recorder-synth
+	@echo "flight-recorder-pnr: NON-DEPLOYABLE-PROBE (standalone LFSR probe; not full-card a2fpga_core timing; never flash)"
+	@if [ -n "$(YOSYS)" ] && [ -n "$(NEXTPNR)" ]; then \
+	  rm -f build/synth/flight-recorder-seed-*.log; \
+	  for s in $$(seq 1 $(FR_SEEDS)); do \
+	    $(NEXTPNR) --device GW2A-LV18QN88C8/I7 --vopt family=GW2A-18C --vopt cst=rtl/flight_recorder_pnr_top.cst --json build/synth/flight_recorder_pnr_top.json --write build/synth/flight_recorder_seed$$s.json --freq 54 --timing-allow-fail --seed $$s --report build/synth/flight_recorder_seed$$s-report.json > build/synth/flight-recorder-seed-$$s.log 2>&1 || exit 1; \
+	    grep -E "Max frequency" build/synth/flight-recorder-seed-$$s.log | tail -1; \
+	  done; \
+	  python3 -I -B $(COPROC_GATE) --stat build/synth/flight-recorder-pnr-synth.log --seeds build/synth/flight-recorder-seed-*.log; \
+	else echo "flight-recorder-pnr: yosys/nextpnr-himbaechel-gowin not installed -- skipped"; fi
 
 # A2-1886 synthesis fit gate: re-run Yosys synth_gowin and fail if the tap
 # no longer fits (BSRAM > 4, LUT > 2000, DFF > 1200, or BSRAM not
@@ -312,7 +359,8 @@ coproc-pnr:
 # Verilog testbench when iverilog/verilator exists, and prove the SDK
 # compiles for 65C02 with the pinned toolchain.
 rtl-check: build/gen_rtl_vectors build/gen_rtl_vectors_asan build/test_passive_tap \
-           build/test_a2fpga_tap_guest build/test_a2tapctl_host build/test_a2tapctl_e2e \
+           build/test_a2fpga_tap_guest build/test_flight_recorder \
+           build/test_a2tapctl_host build/test_a2tapctl_e2e \
            build/gen_proactive_vectors build/gen_proactive_vectors_asan \
            build/test_proactive_trace_parity
 	mkdir -p build/rtl-vectors
@@ -383,6 +431,8 @@ rtl-check: build/gen_rtl_vectors build/gen_rtl_vectors_asan build/test_passive_t
 	sh test/run_rtl_tb.sh build/rtl-vectors/tb-regs.log 'tb_a2fpga_regs: PASS' -- vvp build/rtl-vectors/tb.vvp
 	iverilog -g2001 -o build/rtl-vectors/tb_tap.vvp rtl/a2fpga_passive_tap.v rtl/tb_a2fpga_passive_tap.v
 	sh test/run_rtl_tb.sh build/rtl-vectors/tb-tap.log 'tb_a2fpga_passive_tap: PASS' -- vvp build/rtl-vectors/tb_tap.vvp
+	iverilog -g2001 -DA2FPGA_SIM -o build/rtl-vectors/tb_flight_recorder.vvp rtl/a2fpga_passive_tap.v $(FLIGHT_RTL) rtl/tb_a2fpga_flight_recorder.v
+	sh test/run_rtl_tb.sh build/rtl-vectors/tb-flight-recorder.log 'tb_a2fpga_flight_recorder: PASS' -- vvp build/rtl-vectors/tb_flight_recorder.vvp
 	iverilog -g2001 -o build/rtl-vectors/tb_mmio.vvp rtl/a2fpga_passive_tap.v rtl/a2fpga_tap_mmio.v rtl/tb_a2fpga_tap_mmio.v
 	sh test/run_rtl_tb.sh build/rtl-vectors/tb-mmio.log 'tb_a2fpga_tap_mmio: PASS' -- vvp build/rtl-vectors/tb_mmio.vvp +VECTORS=build/rtl-vectors/mmio1.txt
 	iverilog -g2001 -DE2E_RING_AW6 -o build/rtl-vectors/tb_mmio_e2e.vvp rtl/a2fpga_passive_tap.v rtl/a2fpga_tap_mmio.v rtl/tb_a2fpga_tap_mmio.v
@@ -976,9 +1026,9 @@ build/test_fuzz: $(SRC) $(FUZZ_SRC) $(HDRS)
 	mkdir -p build
 	$(CC) $(CFLAGS) -o $@ $(SRC) $(FUZZ_SRC)
 
-build/a2trace: $(SRC) $(CLI_SRC) $(HDRS)
+build/a2trace: $(SRC) $(FLIGHT_SRC) $(TAP_SRC) $(CLI_SRC) $(HDRS) $(FLIGHT_HDR) $(TAP_HDR)
 	mkdir -p build
-	$(CC) $(CFLAGS) -o $@ $(SRC) $(CLI_SRC)
+	$(CC) $(CFLAGS) -o $@ $(SRC) $(FLIGHT_SRC) $(TAP_SRC) $(CLI_SRC)
 
 build/test_asan: $(SRC) $(TEST_SRC) $(HDRS)
 	mkdir -p build
@@ -993,9 +1043,20 @@ build/test_fuzz_asan: $(SRC) $(FUZZ_SRC) $(HDRS)
 	mkdir -p build
 	$(CC) $(ASAN_CFLAGS) -o $@ $(SRC) $(FUZZ_SRC)
 
-build/a2trace_asan: $(SRC) $(CLI_SRC) $(HDRS)
+build/a2trace_asan: $(SRC) $(FLIGHT_SRC) $(TAP_SRC) $(CLI_SRC) $(HDRS) $(FLIGHT_HDR) $(TAP_HDR)
 	mkdir -p build
-	$(CC) $(ASAN_CFLAGS) -o $@ $(SRC) $(CLI_SRC)
+	$(CC) $(ASAN_CFLAGS) -o $@ $(SRC) $(FLIGHT_SRC) $(TAP_SRC) $(CLI_SRC)
+
+build/test_flight_recorder: $(FLIGHT_SRC) $(FLIGHT_HDR) $(TAP_SRC) $(TAP_HDR) \
+                            $(TRACE_SRC) $(FLIGHT_TEST)
+	mkdir -p build
+	$(CC) $(CFLAGS) -o $@ $(FLIGHT_SRC) $(TAP_SRC) $(TRACE_SRC) $(FLIGHT_TEST)
+
+build/test_flight_recorder_asan: $(FLIGHT_SRC) $(FLIGHT_HDR) $(TAP_SRC) \
+                                  $(TAP_HDR) $(TRACE_SRC) $(FLIGHT_TEST)
+	mkdir -p build
+	$(CC) $(ASAN_CFLAGS) -o $@ $(FLIGHT_SRC) $(TAP_SRC) $(TRACE_SRC) \
+	    $(FLIGHT_TEST)
 
 clean:
 	rm -rf build

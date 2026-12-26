@@ -197,9 +197,14 @@ static void test_filter_arm(void)
     CHECK(a2f_guest_set_filter(&g, &filt) == A2F_GUEST_ERR_FILTER,
           "reserved slot mode rejected");
     filt.slot_mode = 0u;
-    filt.trig_mode = 3u;
+    filt.trig_mode = 4u;
     CHECK(a2f_guest_set_filter(&g, &filt) == A2F_GUEST_ERR_FILTER,
           "reserved trigger rejected");
+    filt.trig_mode = (uint8_t)A2F_TRIG_PRE;
+    filt.trig_mask = 0u;
+    CHECK(a2f_guest_set_filter(&g, &filt) == A2F_GUEST_ERR_FILTER,
+          "pre-trigger without mask rejected");
+    filt.trig_mask = A2F_FLAG_IRQ; /* earlier filter had IRQ mask */
     filt.trig_mode = 0u;
     filt.slot_any = 0u;
     filt.slot = 9u;
@@ -297,6 +302,60 @@ static void test_overflow(void)
     CHECK(st.count == 0u && st.armed == 0u && st.overflow == 0u,
           "reset clears ring");
     CHECK(a2f_guest_drain(&g, NULL, 8u) == 0, "empty drain ok");
+}
+
+static void test_pre_mode(void)
+{
+    static a2f_tap_record_t ring[64];
+    fake_t f;
+    a2f_guest_t g;
+    a2f_guest_bus_t bus;
+    a2f_guest_filter_t filt;
+    a2f_guest_status_t st;
+    size_t i;
+
+    printf("-- A2F_TRIG_PRE guest status bits\n");
+    fake_setup(&f, ring, 64u, 4u);
+    bus = fake_bus(&f);
+    CHECK(a2f_guest_init(&g, &bus, 4u) == A2F_GUEST_OK, "init");
+    memset(&filt, 0, sizeof(filt));
+    filt.trig_mode = (uint8_t)A2F_TRIG_PRE;
+    filt.trig_mask = A2F_FLAG_IRQ;
+    filt.trig_value = A2F_FLAG_IRQ;
+    filt.window = 1u;
+    CHECK(a2f_guest_set_filter(&g, &filt) == A2F_GUEST_OK, "pre filter");
+    CHECK(a2f_guest_arm(&g) == A2F_GUEST_OK, "pre arm");
+    CHECK(a2f_guest_status(&g, &st) == A2F_GUEST_OK, "pre status 0");
+    CHECK(st.triggered == 0u && st.frozen == 0u, "pre idle");
+    for (i = 0u; i < 2u; i++) {
+        a2f_tap_pins_t p = make_pins((uint16_t)(0x1000u + i), (uint8_t)i, 0);
+        (void)a2f_mmio_sample(&f.mmio, &p, 0u);
+    }
+    CHECK(a2f_guest_status(&g, &st) == A2F_GUEST_OK, "pre status 1");
+    CHECK(st.count == 2u && st.triggered == 0u && st.frozen == 0u,
+          "pre rolling");
+    {
+        a2f_tap_pins_t p = make_pins(0x1002u, 2u, 0);
+        p.irq = 1u;
+        (void)a2f_mmio_sample(&f.mmio, &p, 0u);
+    }
+    CHECK(a2f_guest_status(&g, &st) == A2F_GUEST_OK, "pre status 2");
+    CHECK(st.count == 3u && st.triggered == 1u && st.frozen == 0u,
+          "pre triggered, post window open");
+    {
+        a2f_tap_pins_t p = make_pins(0x1003u, 3u, 0);
+        (void)a2f_mmio_sample(&f.mmio, &p, 0u);
+    }
+    CHECK(a2f_guest_status(&g, &st) == A2F_GUEST_OK, "pre status 3");
+    CHECK(st.count == 4u && st.triggered == 1u && st.frozen == 1u,
+          "pre post window froze");
+    {
+        a2f_tap_pins_t p = make_pins(0x1004u, 4u, 0);
+        (void)a2f_mmio_sample(&f.mmio, &p, 0u);
+    }
+    CHECK(a2f_guest_status(&g, &st) == A2F_GUEST_OK, "pre status 4");
+    CHECK(st.count == 4u && st.filtered == 1u,
+          "pre frozen sample filtered");
 }
 
 static void test_filter_select(void)
@@ -436,6 +495,83 @@ static int emit_mmio_vectors(const char *path)
     }
     fprintf(fp, "R 1 1\n"); /* still armed, no overflow */
     /* Drain: expect 4 captured records x 8 bytes = 32 bytes. */
+    n = a2f_guest_drain(&g, drained, 16u);
+    fprintf(fp, "D %u\n", (unsigned)n);
+    for (i = 0; i < (size_t)n; i++) {
+        uint8_t b[8];
+        unsigned k;
+        b[0] = (uint8_t)(drained[i].cycle & 0xFFu);
+        b[1] = (uint8_t)((drained[i].cycle >> 8) & 0xFFu);
+        b[2] = (uint8_t)((drained[i].cycle >> 16) & 0xFFu);
+        b[3] = (uint8_t)((drained[i].cycle >> 24) & 0xFFu);
+        b[4] = (uint8_t)(drained[i].address & 0xFFu);
+        b[5] = (uint8_t)((drained[i].address >> 8) & 0xFFu);
+        b[6] = drained[i].data;
+        b[7] = drained[i].flags;
+        for (k = 0; k < 8u; k++) {
+            fprintf(fp, "B %u\n", (unsigned)b[k]);
+        }
+    }
+    /* A2-3799: PRE-mode golden scenario (rolling -> trigger -> post ->
+     * freeze). The RTL testbench replays the same writes/samples/reads
+     * and must match STATUS.TRIGGERED/FROZEN (0x10/0x20) and drain bytes. */
+    a2f_mmio_write(&f.mmio, A2F_MMIO_CTRL, A2F_MMIO_CTRL_RING_RESET);
+    fprintf(fp, "W 0 4\n"); /* RING_RESET */
+    a2f_mmio_write(&f.mmio, A2F_MMIO_FILT, 192u); /* trig_mode=PRE */
+    fprintf(fp, "W 6 192\n");
+    a2f_mmio_write(&f.mmio, A2F_MMIO_REQ_MASK, 0u);
+    fprintf(fp, "W 8 0\n");
+    a2f_mmio_write(&f.mmio, A2F_MMIO_REQ_VALUE, 0u);
+    fprintf(fp, "W 9 0\n");
+    a2f_mmio_write(&f.mmio, A2F_MMIO_TRIG_MASK, A2F_FLAG_IRQ);
+    fprintf(fp, "W 10 4\n");
+    a2f_mmio_write(&f.mmio, A2F_MMIO_TRIG_VALUE, A2F_FLAG_IRQ);
+    fprintf(fp, "W 11 4\n");
+    a2f_mmio_write(&f.mmio, A2F_MMIO_WINDOW_LO, 1u);
+    fprintf(fp, "W 12 1\n");
+    a2f_mmio_write(&f.mmio, A2F_MMIO_WINDOW_HI, 0u);
+    fprintf(fp, "W 13 0\n");
+    a2f_mmio_write(&f.mmio, A2F_MMIO_CTRL, A2F_MMIO_CTRL_ARM);
+    fprintf(fp, "W 0 1\n");
+    fprintf(fp, "R 1 1\n"); /* armed, not triggered */
+
+    {
+        static const uint16_t pre_addrs[2] = {0x1000u, 0x1001u};
+        for (i = 0; i < 2u; i++) {
+            a2f_tap_pins_t p = make_pins(pre_addrs[i], (uint8_t)(i + 1u), 0);
+            (void)a2f_mmio_sample(&f.mmio, &p, 0u);
+            fprintf(fp, "S %u %u %u %u %u %u %u %u\n",
+                    (unsigned)(100u + i), (unsigned)pre_addrs[i],
+                    (unsigned)(i + 1u), 1u, (unsigned)p.ioselect,
+                    (unsigned)p.devsel, (unsigned)p.irq, (unsigned)p.res);
+        }
+    }
+    fprintf(fp, "R 1 1\n"); /* rolling pre-history, not triggered */
+    {
+        a2f_tap_pins_t p = make_pins(0x1002u, 3u, 0);
+        p.irq = 1u;
+        (void)a2f_mmio_sample(&f.mmio, &p, 0u);
+        fprintf(fp, "S 102 %u 3 1 %u %u %u %u\n", (unsigned)p.addr,
+                (unsigned)p.ioselect, (unsigned)p.devsel, (unsigned)p.irq,
+                (unsigned)p.res);
+    }
+    fprintf(fp, "R 1 17\n"); /* ARMED | TRIGGERED */
+    {
+        a2f_tap_pins_t p = make_pins(0x1003u, 4u, 0);
+        (void)a2f_mmio_sample(&f.mmio, &p, 0u);
+        fprintf(fp, "S 103 %u 4 1 %u %u %u %u\n", (unsigned)p.addr,
+                (unsigned)p.ioselect, (unsigned)p.devsel, (unsigned)p.irq,
+                (unsigned)p.res);
+    }
+    fprintf(fp, "R 1 49\n"); /* ARMED | TRIGGERED | FROZEN */
+    {
+        a2f_tap_pins_t p = make_pins(0x1004u, 5u, 0);
+        (void)a2f_mmio_sample(&f.mmio, &p, 0u);
+        fprintf(fp, "S 104 %u 5 1 %u %u %u %u\n", (unsigned)p.addr,
+                (unsigned)p.ioselect, (unsigned)p.devsel, (unsigned)p.irq,
+                (unsigned)p.res);
+    }
+    fprintf(fp, "R 1 49\n"); /* still frozen */
     n = a2f_guest_drain(&g, drained, 16u);
     fprintf(fp, "D %u\n", (unsigned)n);
     for (i = 0; i < (size_t)n; i++) {
@@ -687,6 +823,7 @@ int main(int argc, char **argv)
     test_filter_arm();
     test_capture_drain();
     test_overflow();
+    test_pre_mode();
     test_filter_select();
     test_bounds();
 

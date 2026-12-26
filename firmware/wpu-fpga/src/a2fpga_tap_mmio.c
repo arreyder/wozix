@@ -34,7 +34,7 @@ static void build_filter(const a2f_mmio_t *m, a2f_tap_filter_t *f)
     f->slot = (m->slot_any || m->slot > 7u) ? 0xFFu : m->slot;
     f->required_mask = m->req_mask;
     f->required_value = m->req_value;
-    f->trigger_mode = (m->trig_mode <= (uint8_t)A2F_TRIG_WINDOW)
+    f->trigger_mode = (m->trig_mode <= (uint8_t)A2F_TRIG_PRE)
                           ? (a2f_trigger_mode_t)m->trig_mode
                           : A2F_TRIG_OFF;
     f->trigger_mask = m->trig_mask;
@@ -206,6 +206,12 @@ uint8_t a2f_mmio_read(a2f_mmio_t *m, uint8_t off)
         }
         if (a2f_tap_count(&m->tap) == m->capacity) {
             st |= A2F_MMIO_ST_RING_FULL;
+        }
+        if (a2f_tap_pre_triggered(&m->tap)) {
+            st |= A2F_MMIO_ST_TRIGGERED;
+        }
+        if (a2f_tap_pre_frozen(&m->tap)) {
+            st |= A2F_MMIO_ST_FROZEN;
         }
         return st;
     }

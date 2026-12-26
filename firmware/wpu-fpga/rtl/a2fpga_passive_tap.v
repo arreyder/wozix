@@ -63,7 +63,7 @@ module a2fpga_passive_tap #(
     input  wire        cfg_slot_any,  /* 1: any slot window */
     input  wire [7:0]  cfg_req_mask,
     input  wire [7:0]  cfg_req_value,
-    input  wire [1:0]  cfg_trig_mode, /* 0 off, 1 only, 2 window */
+    input  wire [1:0]  cfg_trig_mode, /* 0 off, 1 only, 2 window, 3 pre */
     input  wire [7:0]  cfg_trig_mask,
     input  wire [7:0]  cfg_trig_value,
     input  wire [15:0] cfg_window,
@@ -82,7 +82,11 @@ module a2fpga_passive_tap #(
     output reg                have_evicted,
     output wire [15:0]        stat_captured,
     output wire [15:0]        stat_filtered,
-    output wire [15:0]        stat_triggers
+    output wire [15:0]        stat_triggers,
+    output wire [15:0]        stat_seen,
+    /* A2F_TRIG_PRE status (0 in other trigger modes). */
+    output wire               triggered,
+    output wire               frozen
 );
 
     localparam integer RING_DEPTH = (1 << RING_AW);
@@ -92,6 +96,7 @@ module a2fpga_passive_tap #(
     wire [15:0] filtered_count = seen_count[15:0] - captured_count[15:0];
     assign stat_filtered = filtered_count;
     assign stat_triggers = trigger_count[15:0];
+    assign stat_seen = seen_count[15:0];
 
     /* Inferred block RAM: the 8-byte record is split into two 32-bit
      * memories so the Gowin flow can infer BSRAM (a single 64-bit-wide
@@ -153,27 +158,63 @@ module a2fpga_passive_tap #(
     reg [31:0] trigger_count;   /* filter-passing trigger matches */
     reg [15:0] window_remaining;
     reg        window_open;
-    /* In window mode the trigger event itself is captured (when the
-     * window is non-zero) and consumes one slot, matching the C model. */
+    reg        pre_triggered;   /* A2F_TRIG_PRE first trigger seen */
+    reg        pre_frozen;      /* A2F_TRIG_PRE post window closed */
+    reg [15:0] pre_remaining;   /* A2F_TRIG_PRE post events left */
+
+    assign triggered = pre_triggered;
+    assign frozen = pre_frozen;
+
+    /* Window mode: the trigger event itself is captured (when the window
+     * is non-zero) and consumes one slot, matching the C model.
+     * Pre mode: capture continuously until the first trigger, then capture
+     * the trigger plus cfg_window following filter-passing events, then
+     * freeze. Later samples are filtered and never overwrite the ring. */
     wire trig_pass = (cfg_trig_mode == 2'b00) ? 1'b1 :
                      (cfg_trig_mode == 2'b01) ? trig_hit :
-                     (trig_hit ? (cfg_window != 16'h0000) : window_open);
+                     (cfg_trig_mode == 2'b10)
+                         ? (trig_hit ? (cfg_window != 16'h0000) : window_open)
+                         : ~pre_frozen;
 
     always @(posedge clk) begin
         if (!reset_n) begin
             window_remaining <= 16'h0000;
             window_open      <= 1'b0;
+            pre_triggered    <= 1'b0;
+            pre_frozen       <= 1'b0;
+            pre_remaining    <= 16'h0000;
         end else if (a2_sample && filter_pass && trig_pass) begin
-            if (trig_hit && (cfg_trig_mode == 2'b10)) begin
-                window_remaining <= (cfg_window == 16'h0000)
-                                       ? 16'h0000 : (cfg_window - 16'h0001);
-                window_open      <= (cfg_window != 16'h0000);
-            end else if (window_open) begin
-                if (window_remaining <= 16'h0001) begin
-                    window_remaining <= 16'h0000;
-                    window_open      <= 1'b0;
-                end else begin
-                    window_remaining <= window_remaining - 16'h0001;
+            if (cfg_trig_mode == 2'b10) begin
+                if (trig_hit) begin
+                    window_remaining <= (cfg_window == 16'h0000)
+                                           ? 16'h0000 : (cfg_window - 16'h0001);
+                    window_open      <= (cfg_window != 16'h0000);
+                end else if (window_open) begin
+                    if (window_remaining <= 16'h0001) begin
+                        window_remaining <= 16'h0000;
+                        window_open      <= 1'b0;
+                    end else begin
+                        window_remaining <= window_remaining - 16'h0001;
+                    end
+                end
+            end else if (cfg_trig_mode == 2'b11) begin
+                if (!pre_triggered) begin
+                    if (trig_hit) begin
+                        pre_triggered <= 1'b1;
+                        if (cfg_window == 16'h0000) begin
+                            pre_remaining <= 16'h0000;
+                            pre_frozen    <= 1'b1;
+                        end else begin
+                            pre_remaining <= cfg_window;
+                        end
+                    end
+                end else if (!pre_frozen) begin
+                    if (pre_remaining <= 16'h0001) begin
+                        pre_remaining <= 16'h0000;
+                        pre_frozen    <= 1'b1;
+                    end else begin
+                        pre_remaining <= pre_remaining - 16'h0001;
+                    end
                 end
             end
         end

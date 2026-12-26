@@ -12,8 +12,11 @@ tap no longer fits the documented budget:
     tap register estimate; the measured default is 446).
 
 Usage:
-  check_synth_stat.py <stat.log>        # 0 pass, 1 budget fail, 2 parse error
+  check_synth_stat.py <stat.log> [--bsram-max N] [--lut-max N] [--dff-max N]
   check_synth_stat.py --selftest        # parser/verdict selftest, no yosys
+
+The optional bounds let a separate top (e.g. the A2-3799 flight recorder)
+use an explicitly justified budget; defaults remain the #18 tap budget.
 
 The gate is deliberately conservative: it proves the design did not
 regress past the measured baseline, not that it meets timing (that is
@@ -48,7 +51,7 @@ def parse_stat(text):
     return counts, None
 
 
-def check(counts):
+def check(counts, bsram_max=BSRAM_MAX, lut_max=LUT_MAX, dff_max=DFF_MAX):
     """Return (ok, failures, summary)."""
     failures = []
     lut = sum(counts.get("LUT%d" % n, 0) for n in (1, 2, 3, 4))
@@ -56,14 +59,14 @@ def check(counts):
     bsram = counts.get("DPX9B", 0)
     if bsram == 0:
         failures.append("BSRAM not inferred (DPX9B missing)")
-    elif bsram > BSRAM_MAX:
-        failures.append("BSRAM %d > %d" % (bsram, BSRAM_MAX))
-    if lut > LUT_MAX:
-        failures.append("LUT total %d > %d" % (lut, LUT_MAX))
-    if dff > DFF_MAX:
-        failures.append("DFF total %d > %d" % (dff, DFF_MAX))
+    elif bsram > bsram_max:
+        failures.append("BSRAM %d > %d" % (bsram, bsram_max))
+    if lut > lut_max:
+        failures.append("LUT total %d > %d" % (lut, lut_max))
+    if dff > dff_max:
+        failures.append("DFF total %d > %d" % (dff, dff_max))
     summary = "bsram=%d/%d lut=%d/%d dff=%d/%d" % (
-        bsram, BSRAM_MAX, lut, LUT_MAX, dff, DFF_MAX)
+        bsram, bsram_max, lut, lut_max, dff, dff_max)
     return (not failures), failures, summary
 
 
@@ -136,20 +139,52 @@ def selftest():
 def main(argv):
     if len(argv) == 2 and argv[1] == "--selftest":
         return selftest()
-    if len(argv) != 2:
-        sys.stderr.write("usage: check_synth_stat.py <stat.log> | --selftest\n")
+    args = argv[1:]
+    bsram_max = BSRAM_MAX
+    lut_max = LUT_MAX
+    dff_max = DFF_MAX
+    path = None
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("--bsram-max", "--lut-max", "--dff-max"):
+            if i + 1 >= len(args):
+                sys.stderr.write("check_synth_stat: %s needs a value\n" % a)
+                return 2
+            try:
+                v = int(args[i + 1])
+            except ValueError:
+                sys.stderr.write("check_synth_stat: bad %s value\n" % a)
+                return 2
+            if a == "--bsram-max":
+                bsram_max = v
+            elif a == "--lut-max":
+                lut_max = v
+            else:
+                dff_max = v
+            i += 2
+        elif path is None:
+            path = a
+            i += 1
+        else:
+            sys.stderr.write("usage: check_synth_stat.py <stat.log> "
+                             "[--bsram-max N] [--lut-max N] [--dff-max N] | --selftest\n")
+            return 2
+    if path is None:
+        sys.stderr.write("usage: check_synth_stat.py <stat.log> "
+                         "[--bsram-max N] [--lut-max N] [--dff-max N] | --selftest\n")
         return 2
     try:
-        with open(argv[1], "r", errors="replace") as f:
+        with open(path, "r", errors="replace") as f:
             text = f.read()
     except OSError as e:
-        sys.stderr.write("check_synth_stat: cannot read %s: %s\n" % (argv[1], e))
+        sys.stderr.write("check_synth_stat: cannot read %s: %s\n" % (path, e))
         return 2
     counts, err = parse_stat(text)
     if err is not None:
         sys.stderr.write("check_synth_stat: %s\n" % err)
         return 2
-    ok, reasons, summary = check(counts)
+    ok, reasons, summary = check(counts, bsram_max, lut_max, dff_max)
     if ok:
         print("synth-gate: PASS (%s)" % summary)
         return 0

@@ -65,7 +65,7 @@ int a2f_guest_set_filter(a2f_guest_t *g, const a2f_guest_filter_t *f)
     tap_page(g);
     if (f->rw_mode > (uint8_t)A2F_TAP_RW_WRITE_ONLY ||
         f->slot_mode > (uint8_t)A2F_TAP_SLOT_IO_OR_ROM ||
-        f->trig_mode > (uint8_t)A2F_TRIG_WINDOW) {
+        f->trig_mode > (uint8_t)A2F_TRIG_PRE) {
         return A2F_GUEST_ERR_FILTER;
     }
     if (!f->slot_any && f->slot > 7u) {
@@ -74,7 +74,9 @@ int a2f_guest_set_filter(a2f_guest_t *g, const a2f_guest_filter_t *f)
     if (f->addr_en && f->addr_lo > f->addr_hi) {
         return A2F_GUEST_ERR_FILTER;
     }
-    if (f->trig_mode == (uint8_t)A2F_TRIG_ONLY && f->trig_mask == 0u) {
+    if ((f->trig_mode == (uint8_t)A2F_TRIG_ONLY ||
+         f->trig_mode == (uint8_t)A2F_TRIG_PRE) &&
+        f->trig_mask == 0u) {
         return A2F_GUEST_ERR_FILTER;
     }
 
@@ -166,6 +168,8 @@ int a2f_guest_status(a2f_guest_t *g, a2f_guest_status_t *out)
     out->overflow_sticky = (uint8_t)((st & A2F_MMIO_ST_OVERFLOW) ? 1u : 0u);
     out->have_evicted = (uint8_t)((st & A2F_MMIO_ST_HAVE_EVICTED) ? 1u : 0u);
     out->ring_full = (uint8_t)((st & A2F_MMIO_ST_RING_FULL) ? 1u : 0u);
+    out->triggered = (uint8_t)((st & A2F_MMIO_ST_TRIGGERED) ? 1u : 0u);
+    out->frozen = (uint8_t)((st & A2F_MMIO_ST_FROZEN) ? 1u : 0u);
     vr_start(g, A2F_MMIO_VR_COUNT);
     out->count = vr_read16(g);
     vr_start(g, A2F_MMIO_VR_OVERFLOW);

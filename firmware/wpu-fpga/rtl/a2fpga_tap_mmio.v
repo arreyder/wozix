@@ -65,7 +65,8 @@ module a2fpga_tap_mmio #(
     localparam [7:0] CTRL_ARM = 8'h01, CTRL_STICKY_CLR = 8'h02,
                      CTRL_RING_RESET = 8'h04;
     localparam [7:0] ST_ARMED = 8'h01, ST_OVERFLOW = 8'h02,
-                     ST_HAVE_EVICTED = 8'h04, ST_RING_FULL = 8'h08;
+                     ST_HAVE_EVICTED = 8'h04, ST_RING_FULL = 8'h08,
+                     ST_TRIGGERED = 8'h10, ST_FROZEN = 8'h20;
     localparam [7:0] VR_MAX = 8'h10;
     localparam [15:0] A2F_SLOT_BASE = 16'hC080;
 
@@ -100,6 +101,7 @@ module a2fpga_tap_mmio #(
     wire [31:0] tap_cycle;
     wire [31:0] tap_evicted_cycle;
     wire        tap_have_evicted;
+    wire        tap_triggered, tap_frozen;
 
     a2fpga_passive_tap #(.RING_AW(RING_AW)) u_tap (
         .clk(clk),
@@ -123,7 +125,8 @@ module a2fpga_tap_mmio #(
         .ring_head(ring_head),
         .evicted_cycle(tap_evicted_cycle), .have_evicted(tap_have_evicted),
         .stat_captured(tap_captured), .stat_filtered(tap_filtered),
-        .stat_triggers(tap_triggers)
+        .stat_triggers(tap_triggers),
+        .triggered(tap_triggered), .frozen(tap_frozen)
     );
 
     /* ------------------------------------------------------------------ */
@@ -196,7 +199,9 @@ module a2fpga_tap_mmio #(
         R_STATUS: rdata = (armed ? ST_ARMED : 8'h00) |
                           (overflow_sticky ? ST_OVERFLOW : 8'h00) |
                           (tap_have_evicted ? ST_HAVE_EVICTED : 8'h00) |
-                          (ring_full ? ST_RING_FULL : 8'h00);
+                          (ring_full ? ST_RING_FULL : 8'h00) |
+                          (tap_triggered ? ST_TRIGGERED : 8'h00) |
+                          (tap_frozen ? ST_FROZEN : 8'h00);
         R_ID:     rdata = ID_VALUE;
         R_CAPS:   rdata = {VERSION[3:0], 4'b0} | {4'b0, RING_AW[3:0]};
         R_ADDR_LO: rdata = cfg_addr_lo[7:0];
