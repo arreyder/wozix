@@ -67,9 +67,10 @@ TOOL = "sha256sum"
 # a provenance pin, not the behavioral oracle.
 PINNED = {
     TOOL: (
-        # A2-3753: libmaux with both A2-3705 (PR #66) and A2-3525 (PR #71).
-        38815,
-        "8cb168298bcae39c50826aa61d07b2c7e2d11a51db78b9e3b63d600127608e9e",
+        # A2-3755: libmaux with PR #66 + PR #71 + PR #112 slot1 stream
+        # on merged main b9bb328e (owner_pid fork guard, 512 B chunks).
+        38092,
+        "4fe350e133deea051dfe49974c4cd44db4edf394623becc7e4e6b33524badfcb",
     ),
 }
 
