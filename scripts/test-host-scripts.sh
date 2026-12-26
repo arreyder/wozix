@@ -7,8 +7,10 @@
 # build artifacts are ordered together in one lane so parallel runs never
 # race each other; the pool fails the gate if any job fails.
 #
-# Usage: scripts/test-host-scripts.sh [-P [N]]   (run from anywhere; resolves
-# the repo root from its own path). Exit 0 iff every suite passes.
+# Usage: scripts/test-host-scripts.sh [-P [N]] [--keep-going]
+#   (run from anywhere; resolves the repo root from its own path).
+# Exit 0 iff every suite passes. --keep-going launches all jobs after a
+# failure (default: stop launching, drain running jobs).
 set -euo pipefail
 ulimit -c 0  # RLIMIT_CORE=0 (A2-2222): no core dumps from mandatory gates
 # A2-620: the go builds below run in a tree whose parent is an hg store, so
@@ -55,6 +57,12 @@ default_pool() {
 POOL=$(default_pool)
 ONLY_JOBS=""
 NO_FIRMWARE_PREAMBLE=0
+# A2-3758: --keep-going (or A2_HOST_SCRIPTS_KEEP_GOING=1) launches every job
+# even after a failure, so one red suite does not hide the rest (workers
+# previously re-ran the gate once per failure: A2-3692/A2-3695/A2-3738).
+# Default preserves the historical stop-launching behavior; the gate still
+# exits nonzero if any job (or the fail-fast preamble) fails.
+KEEP_GOING="${A2_HOST_SCRIPTS_KEEP_GOING:-0}"
 while [ $# -gt 0 ]; do
     case "$1" in
         -P)
@@ -77,13 +85,16 @@ while [ $# -gt 0 ]; do
         --no-firmware-preamble)
             NO_FIRMWARE_PREAMBLE=1
             ;;
+        --keep-going)
+            KEEP_GOING=1
+            ;;
         -h|--help)
-            echo "usage: $0 [-P [N]] [--only-jobs job1,job2,...] [--no-firmware-preamble]" >&2
+            echo "usage: $0 [-P [N]] [--only-jobs job1,job2,...] [--no-firmware-preamble] [--keep-going]" >&2
             exit 0
             ;;
         *)
             echo "test-host-scripts: unknown argument '$1'" >&2
-            echo "usage: $0 [-P [N]] [--only-jobs job1,job2,...] [--no-firmware-preamble]" >&2
+            echo "usage: $0 [-P [N]] [--only-jobs job1,job2,...] [--no-firmware-preamble] [--keep-going]" >&2
             exit 2
             ;;
     esac
@@ -95,6 +106,16 @@ case "$POOL" in
         exit 2
         ;;
 esac
+case "$KEEP_GOING" in
+    0|1) ;;
+    *)
+        echo "test-host-scripts: A2_HOST_SCRIPTS_KEEP_GOING must be 0 or 1 (got '$KEEP_GOING')" >&2
+        exit 2
+        ;;
+esac
+if [ "$KEEP_GOING" -eq 1 ]; then
+    export A2_FAIL_FAST=0
+fi
 
 A2_SERIAL_LOCK=$(mktemp "${TMPDIR:-/tmp}/a2-host-scripts-lock.XXXXXX")
 export A2_SERIAL_LOCK
@@ -1040,8 +1061,8 @@ launch_job() {
     JOB_START[$name]=$(date +%s)
 }
 
-while (( running > 0 || (failed == 0 && next < n_jobs) )); do
-    while (( failed == 0 && running < POOL && next < n_jobs )); do
+while (( running > 0 || ((failed == 0 || KEEP_GOING == 1) && next < n_jobs) )); do
+    while (( (failed == 0 || KEEP_GOING == 1) && running < POOL && next < n_jobs )); do
         launch_job "${JOB_NAMES[$next]}"
         running=$((running + 1))
         next=$((next + 1))
