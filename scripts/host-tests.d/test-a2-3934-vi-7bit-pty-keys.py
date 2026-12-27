@@ -39,10 +39,10 @@ def fail(msg: str) -> None:
     raise SystemExit(1)
 
 
-def run_cmd(argv, timeout=120, allow_fail=False):
+def run_cmd(argv, timeout=120, allow_fail=False, env=None, cwd=None):
     try:
         p = subprocess.run([str(a) for a in argv], capture_output=True,
-                           timeout=timeout)
+                           timeout=timeout, env=env, cwd=cwd)
     except subprocess.TimeoutExpired:
         fail("command timed out: %s" % " ".join(map(str, argv)))
     if p.returncode != 0 and not allow_fail:
@@ -66,7 +66,7 @@ def ensure_a2minix() -> Path:
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     a2m.parent.mkdir(parents=True, exist_ok=True)
     run_cmd([go, "build", "-o", str(a2m), "./cmd/a2minix"], env=env,
-            timeout=300)
+            cwd=ROOT, timeout=300)
     return a2m
 
 
@@ -127,6 +127,16 @@ def build_cases():
         add("7bit_arrow_%s" % label, ml, keys + b"iX\x1b:wq\r", want)
         add("8bit_arrow_%s" % label, ml,
             hb(keys) + hb(b"iX\x1b:wq\r"), want)
+    # Non-3-byte-aligned offsets force cmdsim's SC_READ to split ESC [ final,
+    # exercising the unframed CSI fallback instead of the framed-arrow path.
+    split_arrows = (
+        ("split_down", b"l\x1b[B", hb(b"abc\rdXef\rghi\r")),
+        ("split_left", b"l\x1b[D", hb(b"Xabc\rdef\rghi\r")),
+    )
+    for label, keys, want in split_arrows:
+        add("7bit_arrow_%s" % label, ml, keys + b"iX\x1b:wq\r", want)
+        add("8bit_arrow_%s" % label, ml,
+            hb(keys) + hb(b"iX\x1b:wq\r"), want)
 
     # Insert erase: 7-bit ^H/$7F and already-high-bit $88/$FF.
     for label, erase in (("bs7", b"\x08"), ("del7", b"\x7f")):
@@ -146,6 +156,14 @@ def build_cases():
         b"/Xdef\r" + b"iQ\x1b:wq\r", hb(b"abc\rQXdef\r"))
     add("8bit_search", hb(b"abc\rXdef\r"),
         hb(b"/Xdef\r") + hb(b"iQ\x1b:wq\r"), hb(b"abc\rQXdef\r"))
+    add("7bit_search_bs", hb(b"abc\rXdef\r"),
+        b"/Xdefx\x08\r" + b"iQ\x1b:wq\r", hb(b"abc\rQXdef\r"))
+    add("8bit_search_bs", hb(b"abc\rXdef\r"),
+        hb(b"/Xdefx\x08\r") + hb(b"iQ\x1b:wq\r"), hb(b"abc\rQXdef\r"))
+    add("7bit_search_del", hb(b"abc\rXdef\r"),
+        b"/Xdefx\x7f\r" + b"iQ\x1b:wq\r", hb(b"abc\rQXdef\r"))
+    add("8bit_search_del", hb(b"abc\rXdef\r"),
+        hb(b"/Xdefx\x7f\r") + hb(b"iQ\x1b:wq\r"), hb(b"abc\rQXdef\r"))
 
     # Control bytes: ^C command-mode ignore and ^F/^B/^D/^U paging.
     add("7bit_ctrl_c_ignored", base, b"iX\x1b\x03:wq\r", hb(b"Xabc\r"))
