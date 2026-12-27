@@ -71,7 +71,7 @@ ALL_BINS = TOOLS + ("pkg",)
 # (patch 0015 raw fd 0; crc32 includes A2-3755 512 B chunks/fork guard)
 # + A2-3796 (s1_exec FIFO page/counted rewrite; +96 B text each, 0 B BSS/data).
 # pkg carries the A2-3774 Slot-1 streaming SHA-256 verification integration
-# (512 B chunks) on the same base.
+# (2048 B chunks, A2-3869) on the same base.
 PINNED = {
     "sha256sum": (
         38266,
@@ -82,8 +82,8 @@ PINNED = {
         "70e830c3e25133140e77dc9f66168c3a08e3f6bd1a847e03885d4bb41cd3ac27",
     ),
     "pkg": (
-        45992,
-        "e70d62d9be00e2b14b0adace1c761228b45beeef24d366de2588b54560b4b4bc",
+        45993,
+        "6bfa3fde907ccd85e4e20067eb9b3f3db49951dc1bc5cc6f8ea348f9f04fc6f1",
     ),
 }
 
@@ -93,11 +93,11 @@ PINNED = {
 # an LC binary (the "MLC1" + 4-byte id words).  Exact SHA-256 therefore varies
 # between the local repaired HOST toolchain and the bench-b CI
 # /opt/apple2-toolchains compiler even for identical 65C02 code (observed in
-# ci #1224: same 45992 B size, different exact sha256).  Accept the
-# exact PINNED hash above or size 45992 plus SHA-256 with both 4-byte build-id
+# ci #1224: same 45993 B size, different exact sha256).  Accept the
+# exact PINNED hash above or size 45993 plus SHA-256 with both 4-byte build-id
 # words after MLC1 zeroed; every other byte stays pinned.
 MASKED_LC_PIN = {
-    "pkg": (45992, "72506bdcf837a482984affe117a58354d1e0de425c0050d4076004bbd1443424"),  # pin-ok: masks only the two 4-byte toolchain/libmaux-derived LC build-id words
+    "pkg": (45993, "c1d90f762843fb8f65b4c1d87458bc9362f102ead4978e15e8aba8a02631f96a"),  # pin-ok: masks only the two 4-byte toolchain/libmaux-derived LC build-id words
 }
 
 MAX_CYCLES = 40_000_000
@@ -684,7 +684,7 @@ def test_pkg_slot1_verify(g):
 
     A mismatched trusted digest stops install before ProDOS SETINFO/RENAME,
     so the full streaming SHA-256 verify path runs in the shipped 65C02 pkg:
-    Slot-1 hardware route (512 B UPDATEs, lease release, trace), software
+    Slot-1 hardware route (2048 B UPDATEs, lease release, trace), software
     fallback with no card, WOZIX_NO_OFFLOAD=1, and mid-stream
     ERR_NO_STREAM restart in SW.  The card/dest file bytes are checked by
     the host unit test apps/maux/pkg_slot1_host_test.c (same pkg.c + SDK)."""
@@ -707,14 +707,14 @@ def test_pkg_slot1_verify(g):
     check("wpu start op=5 len=0" in res.log, "pkg slot1 FINAL missing")
     check("wpu finish status=0x80 out=32" in res.log,
           "pkg slot1 digest not published")
-    eq("pkg slot1 512-B update count",
-       res.log.count("wpu start op=4 len=512"), 8)
+    eq("pkg slot1 2048-B update count",
+       res.log.count("wpu start op=4 len=2048"), 2)
     check("unlink name=WPU-STREAM.LCK result=ok" in res.log,
           "pkg slot1 lease not released")
     eq("pkg slot1 source opens",
        res.log.count("open name=HELLO.BIN fd="), 1)
-    eq("pkg slot1 single-pass 512-B reads",
-       res.log.count("read fd=3 req=512 trans="), 9)
+    eq("pkg slot1 single-pass 2048-B reads",
+       res.log.count("read fd=3 req=2048 trans="), 3)
 
     # 2) No card: same verification through the SW SHA-256, no lease/no WPU.
     res = g.run("pkg", args, files=files, wpu=0, extra=("--log-io",))

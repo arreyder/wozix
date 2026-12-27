@@ -5,7 +5,7 @@
  * digests computed with pkg.c's own software SHA-256 so HW and SW routes
  * are compared bit-for-bit).
  *
- * Covers: local install on the hardware route (one read pass, 512 B
+ * Covers: local install on the hardware route (one read pass, 2048 B
  * UPDATEs, exact bytes/digest, lease released), absent card SW fallback,
  * WOZIX_NO_OFFLOAD=1 SW fallback, live-lease contention SW fallback,
  * mid-stream ERR_NO_STREAM update fault restart in SW (RESET + lease
@@ -326,7 +326,7 @@ int main(void)
     for (i = 0; i < sizeof g_payload; i++)
         g_payload[i] = (unsigned char)((i * 37u + 11u) & 0xFFu);
 
-    /* 1) Hardware route: single read pass, 512 B WPU updates, exact bytes. */
+    /* 1) Hardware route: single read pass, 2048 B WPU updates, exact bytes. */
     remove_target();
     fake_reset_device();
     build_fixture(NULL, g_payload_len);
@@ -340,8 +340,8 @@ int main(void)
     check(access(g_lease, F_OK) != 0, "slot1 lease released");
     check(fake_init_n == 1 && fake_final_n == 1,
           "slot1 one INIT and one FINAL op");
-    check(fake_update_n == (int)(g_payload_len / 512u),
-          "slot1 512 B UPDATE op per chunk");
+    check(fake_update_n == (int)(g_payload_len / 2048u),
+          "slot1 2048 B UPDATE op per chunk");
     check(fake_reset_n == 0, "slot1 fresh lease needs no RESET");
     check(strcmp(trace, "pkg: tool: backend=slot1-wpu-stream\n") == 0,
           "slot1 WOZIX_OFFLOAD_TRACE line");
@@ -435,7 +435,7 @@ int main(void)
                   g_payload_len);
     check(run_install() != 0, "bad digest fails install");
     check(tmp_absent(), "bad digest removes pkg.tmp");
-    check(fake_init_n == 1 && fake_update_n == (int)(g_payload_len / 512u),
+    check(fake_init_n == 1 && fake_update_n == (int)(g_payload_len / 2048u),
           "bad digest hashes once on Slot-1 before rejecting");
     check(access(g_lease, F_OK) != 0, "bad digest releases lease");
     {

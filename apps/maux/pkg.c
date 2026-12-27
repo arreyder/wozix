@@ -147,7 +147,12 @@ static const char *pkg_db_file = DB_FILE_DEFAULT;
 static char pkg_line[MAX_LINE];       /* one text line (index/repos/db) */
 static char pkg_scratch[PATH_MAX_LOCAL]; /* ensure_dir working copy */
 static char pkg_tmpp[PATH_MAX_LOCAL];    /* "<path>.tmp" for atomic rewrites */
-static unsigned char pkg_chunk[512];     /* stream copy / HTTP read chunk */
+/* A2-3869 (Slice 5, gh#12): 2048 B stream chunk, matching cat/sha256sum/
+ * crc32 (A2-3859), so one read() syscall amortizes over four 512 B kernel
+ * blocks and the Slot-1 hash route issues one UPDATE per 2048 B instead
+ * of per 512 B. Only stream_copy (file) and fetch (socket) use it, one
+ * at a time; short socket reads still emit short writes. */
+static unsigned char pkg_chunk[2048];    /* stream copy / HTTP read chunk */
 
 /* A2-1406: the card HASH is one-shot and rides the owned async service,
  * whose frame (COGS_AQ_FRAME_MAX) is shorter than the card's 2,045-byte
