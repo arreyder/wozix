@@ -78,7 +78,6 @@ typedef struct {
     size_t len, cap;
     int is_dir;
     int present;
-    int blks_ovr;
 } File;
 static File files[MAXFILES];
 static int nfiles;
@@ -573,7 +572,11 @@ static void do_syscall(void)
                 return;
             }
         } else { /* kind 3: open fd; non-file/tty/pipe keeps legacy fallback */
-            if (a < 3 || a >= MAXFDS || !fds[a].open) {
+            if (a < 3) {
+                sys_err(22); /* N_EINVAL: stdio -> legacy fallback */
+                return;
+            }
+            if (a >= MAXFDS || !fds[a].open) {
                 sys_err(9); /* N_EBADF */
                 return;
             }
@@ -583,7 +586,7 @@ static void do_syscall(void)
             File *f = &files[idx];
             uint16_t mode = f->is_dir ? 0x41ED : 0x81A4;
             uint32_t size = f->is_dir ? 0 : (uint32_t)f->len;
-            uint16_t blocks = (uint16_t)(f->blks_ovr >= 0 ? f->blks_ovr : (size ? (uint16_t)((size + 511) >> 9) : 1));
+            uint16_t blocks = (uint16_t)(size ? (uint16_t)((size + 511) >> 9) : 1);
             if (b < 0x200 || b >= 0xC000 || b + 22 > 0xC000) {
                 sys_err(22);
                 return;
@@ -790,7 +793,6 @@ static void load_named(const char *spec, int writable, int is_dir)
     f->name[nl] = 0;
     upper_name(f->name);
     f->is_dir = is_dir;
-    f->blks_ovr = -1;
     f->present = 1;
     if (!is_dir) {
         if (writable) {

@@ -535,7 +535,7 @@ a guest-written volume now accept that one finding.
   less A2-3837's 67 B `PRC_FAILINVAL` factoring reclaim (patch 0052), which
   restores the >=1,024 B flat headroom A2-3765 had dropped to 988 B.
   A2-3860's native `PD_STAT` (`0xDE`) broker spends 28 B (above) and adds
-  1,179 B `--tmpfs` / 564 B plain in Bank 59: the merged `--tmpfs` image ends
+  1,220 B `--tmpfs` / 622 B plain in Bank 59: the merged `--tmpfs` image ends
   at `$BBBC`, 244 B below the fixed `$BCB0` page (the plain build ends at
   `$B8FA`, 950 B below; b59.bin 44,486 B `--tmpfs` / 43,816 B plain,
   bulkio.lc 253 B / 240 B, moving `pd`'s low byte to `$12` `--tmpfs` / `$50`

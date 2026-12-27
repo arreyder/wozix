@@ -406,6 +406,12 @@ static void root_checks(const char *b)
                st.st_dev == spf_dev, "sdk fstat spf");
         if (sfd >= 0)
             close(sfd);
+        memset(&st, 0, sizeof st);
+        errno = 0;
+        rc = fstat(0, &st);
+        report(rc == 0 && S_ISCHR(st.st_mode) && st.st_dev >= 0x80 &&
+               st.st_nlink == 1 && st.st_blksize == 512,
+               "sdk fstat stdio fd");
         errno = 0;
         rc = fstat(sfd, &st);
         report(rc == -1 && errno == EBADF, "sdk fstat closed EBADF");

@@ -319,6 +319,7 @@ static void do_syscall(void) {
         memset(&files[idx], 0, sizeof files[idx]);
         snprintf(files[idx].name, sizeof files[idx].name, "%s", name);
         files[idx].data = xrealloc(files[idx].data, 64); files[idx].cap = 64;
+        files[idx].blks_ovr = -1;
         sys_ok(); return;
     }
     case 35: { /* SYS_VLINK (A2-3201): parm block {pcount=2, old(2), new(2), pad};
@@ -474,7 +475,8 @@ static void do_syscall(void) {
                 sys_ok(); return;
             }
         } else { /* kind 3: open fd; non-file/tty/pipe keeps legacy fallback */
-            if (a < 3 || a >= MAXFDS || !fds[a].open) { sys_err(9); return; } /* N_EBADF */
+            if (a < 3) { sys_err(22); return; } /* N_EINVAL: stdio -> legacy fallback */
+            if (a >= MAXFDS || !fds[a].open) { sys_err(9); return; } /* N_EBADF */
             idx = fds[a].fileidx;
         }
         {
