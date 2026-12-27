@@ -73,6 +73,34 @@
 #define PD_GETDENTS 0xDC
 #define PD_GD_NO_TYPE 0x01
 #define PD_GD_WITH_STAT 0x02
+/* gh#35 P2 slice 1 (A2-3860): native PD_STAT, opcode 0xDE (0xDD is the
+ * legacy E_DIRTY reply and is never reused for a command). The parm block
+ * is 6 bytes, little-endian where multi-byte:
+ *   kind (u8), a (u16), b (u16), pad (u8)
+ * kind 2 = path stat: a = MLI-shaped path pointer, b = 22-byte out pointer.
+ * kind 3 = fd stat:   a = open maux fd (the kernel door resolves it through
+ *                     the open-file table to the pd ref; pdos itself accepts
+ *                     pd fds 1..PD_MAXFD), b = 22-byte out pointer.
+ * kind 4 = access:    a = MLI-shaped path pointer, b low byte = F/R/W/X mask.
+ * A reply is 22 bytes at b, explicit little-endian offsets:
+ *   +0  ino    u16   +2  mode   u16 (S_IFMT | 07777)
+ *   +4  uid    u16   +6  gid    u16
+ *   +8  nlink  u16   +10 size   u32
+ *   +14 blocks u16   +16 mtime  u32 (exact Unix seconds)
+ *   +20 dev    u16 (0 Minix/synthetic, 0x80 tmpfs)
+ * PD_STAT, PD_SETATTR, PD_LINK, PD_STATFS and PD_GETDENTS return direct
+ * POSIX errno values (kernel protocol canonical), not legacy ProDOS codes:
+ * 1 EPERM, 2 ENOENT, 5 EIO, 9 EBADF, 13 EACCES, 16 EBUSY, 17 EEXIST,
+ * 19 ENODEV, 20 ENOTDIR, 21 EISDIR, 22 EINVAL, 24 EMFILE, 28 ENOSPC,
+ * 30 EROFS, 38 ENOSYS, 39 ENOTEMPTY. Legacy MLI commands keep ProDOS
+ * codes. PD_GETDENTS revision 1 originally returned legacy ProDOS codes;
+ * the kernel now translates them at the Bank-59 boundary and the SDK
+ * accepts both forms for compatibility. */
+#define PD_STAT 0xDE
+#define PD_STAT_PATH 2
+#define PD_STAT_REF 3
+#define PD_STAT_ACCESS 4
+#define PD_STAT_LEN 22
 /* PD_SETATTR with this as its whole mask is not a file: it sets the clock to
  * mtime (root only; the path is not looked at), the kernel passing it on as it
  * does any other. PD_MOUNT answers E_DIRTY (0xDD) when the volume was not
@@ -138,7 +166,8 @@ void pd_init(mx_read_blk512_fn rfn, mx_write_blk512_fn wfn);
 void pd_who(uint8_t pid, uint16_t uid, uint8_t gid);
 
 /* One MLI call: parms is the Main address of the parameter list. Returns the
- * ProDOS error code, 0 for success. */
+ * command's error code, 0 for success: legacy ProDOS codes for legacy
+ * commands, POSIX errno values for the native opcodes (PD_STAT etc). */
 uint8_t pd_call(uint8_t cmd, uint16_t parms);
 
 #endif /* PDOS_H */

@@ -67,6 +67,24 @@ void maux_env_sync_cc65(void);
 #define GD_ERR_UNWIRE  0xE6
 #define GD_ERR_BADCMD  0x01
 
+/* PD_STAT (0xDE, gh#35/A2-3860): direct-boot native stat/access, reached
+ * through PRC_STAT (kernel patch 0061) and the Bank-59/Minix and Bank-58
+ * tmpfs backends. Parm (6 bytes): kind, a(2), b(2), pad.
+ *   kind 2 path stat (a = MLI-shaped path, b = 22-byte out)
+ *   kind 3 fd stat   (a = fd, b = 22-byte out)
+ *   kind 4 access    (a = MLI-shaped path, b low byte = F/R/W/X mask)
+ * Replies are direct POSIX errno values (not ProDOS codes) for kernels
+ * that implement 0xDE; unsupported codes fall back to the legacy MLI
+ * path. Out is 22 bytes LE: ino u16, mode u16, uid u16, gid u16,
+ * nlink u16, size u32, blocks u16, mtime u32, dev u16. */
+#define MLI_STAT       0xDE
+#define PD_STAT_PATH   2
+#define PD_STAT_REF    3
+#define PD_STAT_ACCESS 4
+#define PD_STAT_LEN    22
+int maux_native_fail(unsigned char e);
+int maux_native_unsupported(unsigned char e);
+
 /* SYS_XUNLINK (37, kernel patch 0047): atomic type-checked
  * DESTROY; parm [mode, pathname_lo, pathname_hi]. 37 is the
  * next free dispatch slot on current main (31-35 are the

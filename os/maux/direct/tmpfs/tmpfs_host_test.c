@@ -75,7 +75,7 @@ uint8_t __file_pages[0x10000] __attribute__((aligned(0x10000)));
 
 /* -- the MLI create parameter block -------------------------------------- */
 
-enum { ROOT_FS = 0x01, MISSING = 0x46, DUP = 0x47, ACCESS = 0x4e, PARAM = 0x53,
+enum { ROOT_FS = 0x01, BAD_REF = 0x43, MISSING = 0x46, DUP = 0x47, ACCESS = 0x4e, PARAM = 0x53,
        NOTDIR = 0xec, NOTEMPTY = 0xee };
 
 #define PARMS   0x2000u         /* where the parameter list lives in Main */
@@ -178,6 +178,41 @@ static int gd_tmp(uint8_t ref, uint16_t len, uint8_t flags)
     if (backend_call(0xdc))
         return -1;
     return p[7] | p[8] << 8;
+}
+
+/* A2-3860: PD_STAT (0xDE) path/access/handle into $4000. */
+static uint8_t st_path(uint8_t kind, const char *path, uint16_t out)
+{
+    uint16_t pp = put_path(path);
+    uint8_t *p = host_main + PARMS;
+
+    memset(p, 0, 6);
+    p[0] = kind;
+    p[1] = (uint8_t)pp; p[2] = (uint8_t)(pp >> 8);
+    p[3] = (uint8_t)out; p[4] = (uint8_t)(out >> 8);
+    host_main[0xf7] = (uint8_t)PARMS; host_main[0xf8] = (uint8_t)(PARMS >> 8);
+    return backend_call(0xde);
+}
+
+static uint8_t st_ref(uint8_t ref, uint16_t out)
+{
+    uint8_t *p = host_main + PARMS;
+
+    memset(p, 0, 6);
+    p[0] = 3; p[1] = ref; p[3] = (uint8_t)out; p[4] = (uint8_t)(out >> 8);
+    host_main[0xf7] = (uint8_t)PARMS; host_main[0xf8] = (uint8_t)(PARMS >> 8);
+    return backend_call(0xde);
+}
+
+static uint16_t le16_t(unsigned at) { return host_main[0x4000 + at] |
+                                     host_main[0x4000 + at + 1] << 8; }
+static uint32_t le32_t(unsigned at) { return le16_t(at) |
+                                      (uint32_t)le16_t(at + 2) << 16; }
+
+static void put_cred(uint16_t u, uint8_t g)
+{
+    host_main[0xbf15] = (uint8_t)u; host_main[0xbf16] = (uint8_t)(u >> 8);
+    host_main[0xbf17] = g;
 }
 
 static void boot(void)
@@ -375,6 +410,81 @@ int main(void)
                       "gdc: WITH_STAT metadata of b");
             }
         }
+    }
+
+    /* A2-3860: PD_STAT (0xDE) on tmpfs: path, access, handle, bounds. */
+    {
+        boot();
+        mli_create("/tmp/sd", 0xe3, 0x0f, 0, 0x0d);
+        CHECK(backend_call(0xc0) == 0, "stat: mkdir /tmp/sd");
+        mli_create("/tmp/sd/f", 0xe3, 0x04, 0, 0x01);
+        CHECK(backend_call(0xc0) == 0, "stat: create /tmp/sd/f");
+        mli_path(6, "/tmp/sd/f");
+        host_main[PARMS + 3] = 7;
+        host_main[PARMS + 4] = 0640 & 0xff;
+        host_main[PARMS + 5] = 0640 >> 8;
+        host_main[PARMS + 6] = 1000 & 0xff;
+        host_main[PARMS + 7] = 1000 >> 8;
+        host_main[PARMS + 8] = 100;
+        CHECK(backend_call(0xd8) == 0, "stat: chmod/chown /tmp/sd/f");
+        memset(host_main + 0x4000, 0xaa, 32);
+        CHECK(st_path(2, "/tmp/sd/f", 0x4000) == 0, "stat: path file -> 0");
+        CHECK(le16_t(0) > 0, "stat: ino nonzero");
+        CHECK(le16_t(2) == 0100640 && le16_t(4) == 1000 && le16_t(6) == 100 &&
+              le16_t(8) == 1 && le32_t(10) == 0 && le16_t(14) == 1 &&
+              le16_t(20) == 0x80, "stat: file layout mode %o uid %u gid %u",
+              le16_t(2), le16_t(4), le16_t(6));
+        uint16_t file_ino = le16_t(0);
+        memset(host_main + 0x4000, 0xaa, 32);
+        CHECK(st_path(2, "/tmp/sd", 0x4000) == 0, "stat: path dir -> 0");
+        CHECK(le16_t(2) == (0040000 | 0755) && le16_t(8) == 2 &&
+              le32_t(10) == 0 && le16_t(14) == 1 && le16_t(20) == 0x80,
+              "stat: dir mode %o nlink %u", le16_t(2), le16_t(8));
+        CHECK(st_path(2, "/tmp", 0x4000) == 0 &&
+              le16_t(2) == (0040000 | 01777) && le16_t(8) == 2,
+              "stat: /tmp root mode %o", le16_t(2));
+        CHECK(st_path(2, "/tmp/nope", 0x4000) == MISSING, "stat: missing -> MISSING");
+        CHECK(st_path(2, "/usr/x", 0x4000) == ROOT_FS, "stat: outside -> ROOT_FS");
+        CHECK(st_path(2, "/tmp/sd/f", 0x1ff) == PARAM &&
+              st_path(2, "/tmp/sd/f", 0xbff0) == PARAM, "stat: out bounds -> PARAM");
+
+        /* access: owner 1000, group 100, then other 1002/200, then root */
+        put_cred(1000, 100);
+        CHECK(st_path(4, "/tmp/sd/f", 0) == 0, "access: owner F_OK");
+        CHECK(st_path(4, "/tmp/sd/f", 4) == 0, "access: owner R_OK");
+        CHECK(st_path(4, "/tmp/sd/f", 2) == 0, "access: owner W_OK");
+        CHECK(st_path(4, "/tmp/sd/f", 1) == ACCESS, "access: X no bits -> ACCESS");
+        CHECK(st_path(4, "/tmp/sd/f", 8) == PARAM, "access: mask 8 -> PARAM");
+        CHECK(st_path(4, "/tmp/sd/f", 0x100) == PARAM, "access: mask high byte -> PARAM");
+        put_cred(1001, 100);
+        CHECK(st_path(4, "/tmp/sd/f", 4) == 0, "access: group R_OK");
+        CHECK(st_path(4, "/tmp/sd/f", 2) == ACCESS, "access: group W -> ACCESS");
+        put_cred(1002, 200);
+        CHECK(st_path(4, "/tmp/sd/f", 4) == ACCESS, "access: other R -> ACCESS");
+        CHECK(st_path(4, "/tmp/sd/f", 0) == 0, "access: other F_OK still 0");
+        CHECK(st_path(4, "/tmp/nope", 4) == MISSING, "access: missing -> MISSING");
+        put_cred(0, 0);
+        CHECK(st_path(4, "/tmp/sd/f", 1) == ACCESS,
+              "access: root X on plain file -> ACCESS");
+        CHECK(st_path(4, "/tmp/sd/f", 2) == 0, "access: root W_OK");
+
+        /* handle stat matches the path reply */
+        put_cred(1000, 100);
+        mli_path(3, "/tmp/sd/f");
+        CHECK(backend_call(0xc8) == 0, "stat: open handle");
+        uint8_t ref = host_main[PARMS + 5];
+        memset(host_main + 0x4000, 0, 22);
+        CHECK(ref >= 0x10 && st_ref(ref, 0x4000) == 0, "stat: handle -> 0");
+        CHECK(le16_t(0) == file_ino && le16_t(2) == 0100640 &&
+              le16_t(4) == 1000 && le16_t(6) == 100 && le16_t(8) == 1,
+              "stat: handle reply matches path");
+        CHECK(st_ref(0x10 + 7, 0x4000) == BAD_REF, "stat: bad handle -> BAD_REF");
+        CHECK(st_ref(ref, 0x100) == PARAM, "stat: handle out bounds -> PARAM");
+        memset(host_main + PARMS, 0, 2);
+        host_main[PARMS] = 1; host_main[PARMS + 1] = ref;
+        CHECK(backend_call(0xcc) == 0, "stat: close");
+        CHECK(st_ref(ref, 0x4000) == BAD_REF, "stat: closed handle -> BAD_REF");
+        put_cred(0, 0);
     }
 
     printf("tmpfs-host-test: %d checks, %d failed\n", checks, failed);

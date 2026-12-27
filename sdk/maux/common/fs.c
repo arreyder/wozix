@@ -150,7 +150,21 @@ char *getcwd(char *buf, size_t size)
 
 int access(const char *name, int mode)
 {
+    unsigned char ap[6], e;
     struct stat st;
+    if ((e = maux_mkpath(maux_path, name)) != 0)
+        return maux_fail(e);
+    ap[0] = PD_STAT_ACCESS;
+    ap[1] = (unsigned char)(unsigned)maux_path;
+    ap[2] = (unsigned)maux_path >> 8;
+    ap[3] = (unsigned char)mode;
+    ap[4] = (unsigned char)((unsigned)mode >> 8);
+    ap[5] = 0;
+    e = maux_syscall(MLI_STAT, ap);
+    if (e == 0)
+        return 0;
+    if (!maux_native_unsupported(e))
+        return maux_native_fail(e);
     if (stat(name, &st) < 0)
         return -1;
     if (((mode & R_OK) && !(st.st_mode & 0400)) || ((mode & W_OK) && !(st.st_mode & 0200))

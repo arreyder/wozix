@@ -30,6 +30,24 @@
 #define E_DIRTY     0xDD        /* PD_MOUNT: mounted, but not clean */
 #define E_BUSY      0x50        /* a mount in use (A2-1391, osmaperrno -> EBUSY) */
 
+/* Direct POSIX errno values returned by the native opcodes (A2-3860). */
+#define N_EPERM     1
+#define N_ENOENT    2
+#define N_EIO       5
+#define N_EBADF     9
+#define N_EACCES    13
+#define N_EBUSY     16
+#define N_EEXIST    17
+#define N_ENODEV    19
+#define N_ENOTDIR   20
+#define N_EISDIR    21
+#define N_EINVAL    22
+#define N_EMFILE    24
+#define N_ENOSPC    28
+#define N_EROFS     30
+#define N_ENOSYS    38
+#define N_ENOTEMPTY 39
+
 /* A2-1391: where the SmartPort upcall (Main vfsp1_asm.s:up_args) reads the
  * unit. The VFS bank sets it before every (re)mount. Pinned by
  * scripts/check-direct-mount.py against build/direct/obj/direct.map. */
@@ -170,6 +188,34 @@ static NOINLINE uint8_t errmap(int e)
     case MX_EPERM:
     case MX_EACCES:    return E_ACCESS;
     default:           return E_IO;
+    }
+}
+
+/* Legacy ProDOS/VFS codes to the direct POSIX errno space (A2-3860). */
+static NOINLINE uint8_t native_err(uint8_t e)
+{
+    switch (e) {
+    case 0:           return 0;
+    case E_CALL:      return N_ENOSYS;
+    case E_PCOUNT:    return N_EINVAL;
+    case E_IO:        return N_EIO;
+    case E_NODEV:     return N_ENODEV;
+    case E_PATH:      return N_ENOENT;
+    case E_TOOMANY:   return N_EMFILE;
+    case E_REFNUM:    return N_EBADF;
+    case E_NOTFOUND:  return N_ENOENT;
+    case E_DUPLICATE: return N_EEXIST;
+    case E_FULL:      return N_ENOSPC;
+    case E_EOF:       return N_EIO;
+    case E_ACCESS:    return N_EACCES;
+    case E_NOTMINIX:  return N_EINVAL;
+    case E_PARAM:     return N_EINVAL;
+    case E_NOTDIR:    return N_ENOTDIR;
+    case E_ISDIR:     return N_EISDIR;
+    case E_NOTEMPTY:  return N_ENOTEMPTY;
+    case E_ROFS:      return N_EROFS;
+    case E_BUSY:      return N_EBUSY;
+    default:          return N_EIO;
     }
 }
 
@@ -1445,6 +1491,64 @@ static uint8_t do_statfs(void)
     return pd_cout(rd16(arg + 3), &s, PD_STATFS_LEN) ? E_PARAM : 0;
 }
 
+/* gh#35 P2 slice 1: PD_STAT (0xDE), explicit little-endian wire fields from
+ * pdos.h. stage is free here: the 22-byte reply never overlaps a directory
+ * block or a data transfer. */
+static NOINLINE uint8_t stat_reply(uint16_t src_ino, const mx_inode_t *in,
+                                   uint16_t out)
+{
+    uint8_t *p = stage;
+
+    wr16(p, src_ino);                              p += 2;
+    wr16(p, in->mode);                             p += 2;
+    wr16(p, in->uid);                              p += 2;
+    wr16(p, in->gid);                              p += 2;
+    wr16(p, in->nlinks);                           p += 2;
+    wr16(p, (uint16_t)in->size);                   p += 2;
+    wr16(p, (uint16_t)(in->size >> 16));           p += 2;
+    wr16(p, (uint16_t)blocks_of(in->size));        p += 2;
+    wr16(p, (uint16_t)in->mtime);                  p += 2;
+    wr16(p, (uint16_t)(in->mtime >> 16));          p += 2;
+    wr16(p, 0);                                    /* dev: Minix is 0 */
+    return pd_cout(out, stage, PD_STAT_LEN) ? N_EINVAL : 0;
+}
+
+static uint8_t do_stat(void)
+{
+    uint8_t e, kind, want;
+
+    if (pd_cin(arg, parms, 6))
+        return N_EINVAL;
+    kind = arg[0];
+    if (kind != PD_STAT_PATH && kind != PD_STAT_REF && kind != PD_STAT_ACCESS)
+        return N_EINVAL;
+    if (kind == PD_STAT_ACCESS && (arg[3] & (uint8_t)~7 || arg[4]))
+        return N_EINVAL;
+#ifdef A2_TMPFS
+    e = tmpfs_route(PD_STAT);
+    if (e != E_CALL)
+        return native_err(e);
+#endif
+    if (kind == PD_STAT_REF) {
+        e = ref_node(0);
+        if (e)
+            return native_err(e);
+        return stat_reply(file->ino, &node, rd16(arg + 3));
+    }
+    e = find(1);
+    if (e)
+        return native_err(e);
+    if (kind == PD_STAT_ACCESS) {
+        want = arg[3];
+        if ((want & 2) && !MXM_RW)
+            return N_EROFS;
+        if ((want & 1) && !mx_is_dir(&node) && !(node.mode & 0111))
+            return N_EACCES;
+        return mx_perm(&node, want) ? N_EACCES : 0;
+    }
+    return stat_reply(ino, &node, rd16(arg + 3));
+}
+
 /* gh#33 PD_GETDENTS (0xDC): native records from the stage buffer; see
  * pdos.h for the wire contract. DT_*: 1 fifo, 2 chr, 4 dir, 6 blk, 8 reg. */
 static NOINLINE uint8_t do_getdents(void)
@@ -1711,6 +1815,10 @@ static NOINLINE uint8_t tmpfs_route(uint8_t cmd)
 {
     if (TMPFS_BANK == TMPFS_NONE)
         return E_CALL;
+    if (cmd == PD_STAT)
+        return arg[0] == PD_STAT_REF
+             ? ((uint8_t)(arg[1] - 0x10) < 8 ? tmpfs_execute(cmd) : E_CALL)
+             : tmpfs_execute(cmd);
     if ((cmd >= 0xCA && cmd <= 0xD1) || cmd == PD_GETDENTS)
         return (uint8_t)(arg[1] - 0x10) < 8 ? tmpfs_execute(cmd) : E_CALL;
     if (cmd == 0xC5 || cmd == 0xC7 || cmd == 0xC9)   /* A2-1820: $C6 too */
@@ -1741,10 +1849,10 @@ uint8_t pd_call(uint8_t cmd, uint16_t list)
         return cmd == PD_MMOUNT ? do_mmount()
              : cmd == PD_UMOUNT ? do_umount() : do_mntlst();
     }
-    if (cmd == PD_GETDENTS) {                   /* gh#33: no clock stamp */
+    if (cmd == PD_GETDENTS || cmd == PD_STAT) { /* native: no clock stamp */
         if (!pd.mounted)
-            return E_IO;
-        return do_getdents();
+            return N_EIO;
+        return cmd == PD_STAT ? do_stat() : native_err(do_getdents());
     }
     if (cmd != 0xCA)                            /* all but READ may stamp */
         clock_now();
@@ -1756,9 +1864,9 @@ uint8_t pd_call(uint8_t cmd, uint16_t list)
 
     if (cmd == PD_SETATTR || cmd == PD_LINK || cmd == PD_STATFS) {
         if (!pd.mounted)
-            return E_IO;
-        return cmd == PD_LINK ? do_pair(cmd)
-               : cmd == PD_STATFS ? do_statfs() : do_setattr();
+            return N_EIO;
+        return native_err(cmd == PD_LINK ? do_pair(cmd)
+               : cmd == PD_STATFS ? do_statfs() : do_setattr());
     }
     if (cmd == 0x80 || cmd == 0x81)             /* READ/WRITE_BLOCK */
         return E_NODEV;

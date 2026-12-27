@@ -22,6 +22,63 @@
  * no $FF at +17 (tmpfs, "/dev", an older kernel, ProDOS) the mode stays
  * fill()'s access-byte synthesis. */
 static unsigned char gfi[20];
+static unsigned char st_parm[6];
+static unsigned char st_buf[PD_STAT_LEN];
+
+static unsigned st16(const unsigned char *p)
+{
+    return p[0] | ((unsigned)p[1] << 8);
+}
+
+static unsigned long st32(const unsigned char *p)
+{
+    return (unsigned long)p[0] | ((unsigned long)p[1] << 8) |
+           ((unsigned long)p[2] << 16) | ((unsigned long)p[3] << 24);
+}
+
+static void native_fill(struct stat *st, const unsigned char *b)
+{
+    memset(st, 0, sizeof *st);
+    st->st_ino = st16(b);
+    st->st_mode = st16(b + 2);
+    st->st_uid = st16(b + 4);
+    st->st_gid = st16(b + 6);
+    st->st_nlink = st16(b + 8);
+    st->st_size = (off_t)st32(b + 10);
+    st->st_blocks = st16(b + 14);
+    st->st_mtime = st->st_atime = st->st_ctime = (time_t)st32(b + 16);
+    st->st_dev = st16(b + 20);
+    st->st_blksize = 512;
+    if (S_ISDIR(st->st_mode)) {
+        st->st_ptype = 0x0F;
+        st->st_storage = 0x0D;
+    } else if (S_ISCHR(st->st_mode)) {
+        st->st_storage = 0x0A;
+    } else if (S_ISBLK(st->st_mode)) {
+        st->st_storage = 0x0B;
+    } else if (!S_ISFIFO(st->st_mode)) {
+        st->st_ptype = (st->st_mode & 0111) ? 0x06 : 0x04;
+        st->st_storage = st->st_size <= 512 ? 1 :
+                         st->st_size <= 131072ul ? 2 : 3;
+    }
+    st->st_access = (st->st_mode & 0200) ? 0xE3 : 0x21;
+    st->st_auxtype = st->st_gid;
+}
+
+static unsigned char native_stat(unsigned char kind, unsigned a, struct stat *st)
+{
+    unsigned char e;
+    st_parm[0] = kind;
+    st_parm[1] = (unsigned char)a;
+    st_parm[2] = (unsigned char)(a >> 8);
+    st_parm[3] = (unsigned char)(unsigned)st_buf;
+    st_parm[4] = (unsigned)st_buf >> 8;
+    st_parm[5] = 0;
+    e = maux_syscall(MLI_STAT, st_parm);
+    if (!e && st)
+        native_fill(st, st_buf);
+    return e;
+}
 
 static void fill(struct stat *st, unsigned char access, unsigned char type,
                  unsigned char storage)
@@ -48,12 +105,9 @@ static unsigned long eof3(const unsigned char *p)
     return p[0] | ((unsigned)p[1] << 8) | ((unsigned long)p[2] << 16);
 }
 
-int stat(const char *path, struct stat *st)
+static int legacy_stat(struct stat *st)
 {
     unsigned char e;
-    memset(st, 0, sizeof *st);
-    if ((e = maux_mkpath(maux_path, path)) != 0)
-        return maux_fail(e);
     gfi[0] = 12;
     gfi[1] = (unsigned char)(unsigned)maux_path;
     gfi[2] = (unsigned)maux_path >> 8;
@@ -111,6 +165,20 @@ int stat(const char *path, struct stat *st)
     return 0;
 }
 
+int stat(const char *path, struct stat *st)
+{
+    unsigned char e;
+    memset(st, 0, sizeof *st);
+    if ((e = maux_mkpath(maux_path, path)) != 0)
+        return maux_fail(e);
+    e = native_stat(PD_STAT_PATH, (unsigned)maux_path, st);
+    if (e == 0)
+        return 0;
+    if (!maux_native_unsupported(e))
+        return maux_native_fail(e);
+    return legacy_stat(st);
+}
+
 int lstat(const char *path, struct stat *st)
 {
     return stat(path, st);          /* ProDOS has no links */
@@ -141,7 +209,7 @@ int maux_lstat_type(const char *path, struct stat *st)
 }
 #endif
 
-int fstat(int fd, struct stat *st)
+static int legacy_fstat(int fd, struct stat *st)
 {
     int t = maux_fdstat(fd);
     unsigned char ep[5];
@@ -166,4 +234,20 @@ int fstat(int fd, struct stat *st)
         st->st_blocks = (st->st_size + 511) / 512;
     }
     return 0;
+}
+
+int fstat(int fd, struct stat *st)
+{
+    unsigned char e;
+    memset(st, 0, sizeof *st);
+    if (fd >= 0 && fd <= 255) {
+        e = native_stat(PD_STAT_REF, (unsigned)fd, st);
+        if (e == 0)
+            return 0;
+        if (e == 22)
+            return legacy_fstat(fd, st);        /* tty/pipe/block fd */
+        if (!maux_native_unsupported(e))
+            return maux_native_fail(e);
+    }
+    return legacy_fstat(fd, st);
 }

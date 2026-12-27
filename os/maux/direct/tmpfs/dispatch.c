@@ -121,6 +121,40 @@ static void put24(uint8_t *p, uint32_t value)
     p[2] = value >> 16;
 }
 
+static uint16_t entry_ino(const struct entry *entry)
+{
+    if (entry == &roots[0])
+        return 1;
+    if (entry == &roots[1])
+        return 2;
+    return (uint16_t)(entry - files + 3);
+}
+
+/* A2-3860: 22-byte little-endian stat record, pdos.h PD_STAT layout. */
+static void fill_stat(const struct entry *entry, uint8_t *out)
+{
+    unsigned mode = (entry->mode & 07777) |
+                    (is_dir(entry) ? 0040000 : 0100000);
+    unsigned size = is_dir(entry) ? 0 : entry->size;
+    unsigned blocks = size ? (size + 511) >> 9 : 1;
+    uint16_t ino = entry_ino(entry);
+
+    memset(out, 0, 22);
+    out[0] = ino;
+    out[1] = ino >> 8;
+    out[2] = mode;
+    out[3] = mode >> 8;
+    out[4] = entry->uid;
+    out[5] = entry->uid >> 8;
+    out[6] = entry->gid;
+    out[8] = is_dir(entry) ? 2 : 1;
+    out[10] = size;
+    out[11] = size >> 8;
+    out[14] = blocks;
+    out[15] = blocks >> 8;
+    out[20] = 0x80;                 /* dev: tmpfs mount marker */
+}
+
 static uint8_t directory_entry(uint8_t *item, const char *name, uint8_t type)
 {
     uint8_t length = 0;
@@ -329,6 +363,28 @@ static uint8_t names(uint8_t cmd, uint16_t list)
     }
     if (!entry)
         return MISSING;
+    if (cmd == 0xde) {                  /* A2-3860 PD_STAT path/access */
+        if (!allowed(parent, 1))
+            return ACCESS;
+        if (b59_copy_in(0, args, list, 6))
+            return PARAM;
+        if (args[0] == 4) {
+            if (args[4] || (args[3] & (uint8_t)~7))
+                return PARAM;
+            if ((args[3] & 1) && !is_dir(entry) && !(entry->mode & 0111))
+                return ACCESS;
+            return allowed(entry, args[3]) ? 0 : ACCESS;
+        }
+        {
+            uint16_t out = get16(args + 3);
+            if (args[0] != 2)
+                return PARAM;
+            if (out < 0x200 || out >= 0xc000 || 22 > 0xc000 - out)
+                return PARAM;
+            fill_stat(entry, dir_block);
+            return b59_copy_out(0, out, dir_block, 22) ? PARAM : 0;
+        }
+    }
     if (cmd == 0xc6) {                  /* A2-1820: SET_PREFIX (cd) */
         if (!dir)
             return NOTDIR;
@@ -492,6 +548,13 @@ static uint8_t by_handle(uint8_t cmd, uint16_t list)
             h->pos = value;
         return 0;
     }
+    if (cmd == 0xde) {                  /* A2-3860 PD_STAT handle/ref */
+        uint16_t out = get16(args + 3);
+        if (out < 0x200 || out >= 0xc000 || 22 > 0xc000 - out)
+            return PARAM;
+        fill_stat(entry, dir_block);
+        return b59_copy_out(0, out, dir_block, 22) ? PARAM : 0;
+    }
     if (cmd == 0xdc) {                  /* gh#33 PD_GETDENTS: see pdos.h */
         uint16_t buf = get16(args + 2), max = get16(args + 4), off = 0;
         uint8_t flags = args[6], hdr = flags & 2 ? 21 : 4;
@@ -612,8 +675,16 @@ uint8_t backend_call(uint8_t cmd)
     gid = args[7];
     if (cmd < 0xca || cmd == 0xd8 || cmd == 0xda)
         return names(cmd, list);
+    if (cmd == 0xde) {
+        uint8_t kind;
+        if (b59_copy_in(0, &kind, list, 1))
+            return PARAM;
+        if (kind != 3)
+            return names(cmd, list);
+    }
 
-    unsigned len = cmd == 0xdc ? 7 : cmd <= 0xcb ? 6 : cmd <= 0xcd ? 2 : 5;
+    unsigned len = cmd == 0xdc ? 7 : cmd == 0xde ? 6 :
+                   cmd <= 0xcb ? 6 : cmd <= 0xcd ? 2 : 5;
     if (b59_copy_in(0, args, list, len))
         return PARAM;
     return by_handle(cmd, list);

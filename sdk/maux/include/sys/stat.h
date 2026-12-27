@@ -32,10 +32,10 @@
 #define S_IRWXO 0007
 
 struct stat {
-    /* Zero except as set below: stat() never assigns st_dev (directories
-     * and regular files read as device 0); only fstat() sets it, for
-     * character devices. Do not use stat().st_dev to identify a mounted
-     * root/boot unit -- it is always 0 there (A2-1299). */
+    /* Native PD_STAT (0xDE) fills st_dev (0 for Minix/synthetic, $80 for
+     * tmpfs); the legacy MLI fallback leaves it 0 for directories/regular
+     * files and fstat() sets it for character devices. Do not use
+     * stat().st_dev to identify a mounted root/boot unit (A2-1299). */
     dev_t st_dev;
     ino_t st_ino;
     mode_t st_mode;

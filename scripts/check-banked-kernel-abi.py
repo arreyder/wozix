@@ -154,7 +154,9 @@ def b1call(sym, flat):
 
 BANK1_VECTORS = ('B1_DUP2_SET', 'B1_DUP2', 'B1_FDSTAT', 'B1_PSTAT',
                  'B1_SIGNAL', 'B1_SIGPEND', 'B1_POOL_INIT', 'B1_SIG_TST',
-                 'B1_SIG_ZRO', 'B1_SIG_INH', 'B1_SIG_DSP')
+                 'B1_SIG_ZRO', 'B1_SIG_INH', 'B1_SIG_DSP',
+                 'B1_PTY_OPEN', 'B1_PTY_WRMS', 'B1_PTY_SYNC',
+                 'B1_NICE', 'B1_STAT')
 
 
 def bank1_code_offset(vectors=BANK1_VECTORS):
@@ -316,7 +318,7 @@ def self_test_synthetic():
             return
         raise SystemExit('banked ABI: self-test %s did not fail' % label)
 
-    require(bank1_code_offset() == 33, 'default vector offset')
+    require(bank1_code_offset() == 48, 'default vector offset')
     require(bank1_code_offset(('A', 'B', 'C')) == 9, '3-vector offset')
     # A2-1526: a bare worktree must get an actionable build hint, not a
     # FileNotFoundError traceback.
@@ -328,7 +330,7 @@ def self_test_synthetic():
     code_off = bank1_code_offset()
     body = bytes.fromhex('A9 00') + bytes(3) + bytes.fromhex('D0 05')
     image = b''.join(b'\x4c\x21\xd0' for _ in BANK1_VECTORS) + body
-    # The 11 vector jmps appear in the VEC segment; CODE rows then use the
+    # The vector jmps appear in the VEC segment; CODE rows then use the
     # derived offset. `.res 3` reserves the 3 zero bytes; `bne@L1` is the
     # ca65 attached-label mnemonic form.
     listing = '\n'.join(

@@ -52,6 +52,7 @@ b1_vec:
         jmp     b1_pty_wrms            ; $D024 = B1_PTY_WRMS (A2-1381)
         jmp     b1_pty_sync            ; $D027 = B1_PTY_SYNC (A2-1381)
         jmp     b1_nice                ; $D02A = B1_NICE (A2-1619)
+        jmp     b1_stat                ; $D02D = B1_STAT (A2-3860)
 
         .segment "CODE"
         .export b1_dup2_set, b1_dup2, b1_fdstat
@@ -60,12 +61,14 @@ b1_vec:
         .export b1_pool_addbank, b1_pool_release, b1_pool_syscall
         .export b1_pty_open, b1_pty_wrms, b1_pty_sync
         .export b1_nice
+        .export b1_stat
 
         .include "bank1_pool.inc"
         .include "bank1_sig.inc"
         .include "bank1_pstat.inc"
         .include "bank1_pty.inc"
         .include "bank1_nice.inc"
+        .include "bank1_stat.inc"
 
 ; PRC_DUP2_SET -- point one fd slot at an already-open object.
 ; IN: K_P_PID / K_P_FD = the destination, K_P_OBJ = the OFT object.

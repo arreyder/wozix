@@ -700,16 +700,16 @@ static void check_perms(void)
 
     /* chmod, chown, set file info */
     who(BOB);
-    CHECK(setattr("/pub/f", 1, 0666, 0, 0) == 0x4E, "perm: bob cannot chmod alice's");
+    CHECK(setattr("/pub/f", 1, 0666, 0, 0) == 13, "perm: bob cannot chmod alice's");
     CHECK(mli_path(0xC3, 7, "/pub/f") == 0x4E, "perm: bob cannot set its info");
     who(ALICE);
     CHECK(setattr("/pub/f", 1, 0660, 0, 0) == 0, "perm: alice chmods her own");
-    CHECK(setattr("/pub/f", 2, 0, 1001, 0) == 0x4E, "perm: alice cannot give it away");
+    CHECK(setattr("/pub/f", 2, 0, 1001, 0) == 13, "perm: alice cannot give it away");
     CHECK(setattr("/pub/f", 4, 0, 0, 100) == 0 && owner_is("/pub/f", 1000, 100),
           "perm: but a gid (the aux type) is its owner's to set");
-    CHECK(setattr("/pub/f", 6, 0, 1000, 100) == 0x4E, "perm: with a uid, root's");
+    CHECK(setattr("/pub/f", 6, 0, 1000, 100) == 13, "perm: with a uid, root's");
     who(BOB);
-    CHECK(setattr("/pub/f", 4, 0, 0, 100) == 0x4E, "perm: and not another's");
+    CHECK(setattr("/pub/f", 4, 0, 0, 100) == 13, "perm: and not another's");
     who(ALICE);
     who(ROOT);
     CHECK(setattr("/pub/f", 2, 0, 1001, 0) == 0 && owner_is("/pub/f", 1001, 100),
@@ -819,7 +819,7 @@ static void check_clock(void)
 
     as(5, 1000, 100);
     who(5);
-    CHECK(set_clock(T) == 0x4E, "an ordinary user may not set the clock");
+    CHECK(set_clock(T) == 13, "an ordinary user may not set the clock");
     who(0);
     CHECK(set_clock(T) == 0, "root sets it");
     CHECK(create("/tmp/c1", 0x04, 0, 1) == 0, "create after the clock");
@@ -965,7 +965,7 @@ static void check_rename_link_aliases(void)
     CHECK(gfi("/tmp/rl_lsrc") == 0 && gfi("/etc/rl_ldst") == 0 &&
           text_is("/etc/rl_ldst", "linked"),
           "rename aliases: LINK destination reads source content");
-    CHECK(link2("/tmp/rl_lsrc", "/etc/rl_ldst") == 0x47,
+    CHECK(link2("/tmp/rl_lsrc", "/etc/rl_ldst") == 17,
           "rename aliases: LINK over existing name refused");
     CHECK(rename2("/etc/rl_ldst", "/tmp/rl_lren") == 0,
           "rename aliases: rename linked name across directories");
@@ -1456,7 +1456,7 @@ static void check_getdents(void)
 
     ref = op("/wide");
     CHECK(ref >= 1, "gd: open /wide: %d", ref);
-    CHECK(gd(ref, 4, 0, &done) == 0x53, "gd: 4-byte buffer E_PARAM");
+    CHECK(gd(ref, 4, 0, &done) == 22, "gd: 4-byte buffer EINVAL");
     /* drain in dirent mode with a small (64 B) buffer */
     for (;;) {
         uint16_t off = 0;
@@ -1521,7 +1521,7 @@ static void check_getdents(void)
     CHECK(byref(0xCC, 1, ref) == 0, "gd+: close");
     ref = op("/etc/motd");
     CHECK(ref >= 1, "gd: open file");
-    CHECK(gd(ref, 64, 0, &done) == 0xEC, "gd: file is NOTDIR");
+    CHECK(gd(ref, 64, 0, &done) == 20, "gd: file is ENOTDIR");
     CHECK(byref(0xCC, 1, ref) == 0, "gd: close file");
 }
 
@@ -1587,7 +1587,7 @@ static void check_getdents_errors(void)
     evict_zones();
     fail_read_block = zone * 2;
     got[0] = 0;
-    CHECK(gd_names(ref, BUF, 512, 0, got, &n) == 0x27, "gderr: partial -> E_IO");
+    CHECK(gd_names(ref, BUF, 512, 0, got, &n) == 5, "gderr: partial -> EIO");
     CHECK(cursor_of(ref) == 0, "gderr: partial restores cursor");
 
     /* fault on the first record of a call: E_IO, not a 0-byte EOF */
@@ -1599,7 +1599,7 @@ static void check_getdents_errors(void)
     evict_zones();
     fail_read_block = zone * 2;
     memset(mainm + PARMS + 7, 0xAA, 2);
-    CHECK(gd_names(ref, BUF, 512, 0, got, &n) == 0x27, "gderr: not EOF");
+    CHECK(gd_names(ref, BUF, 512, 0, got, &n) == 5, "gderr: not EOF");
     CHECK(cursor_of(ref) == at, "gderr: cursor unmoved");
     fail_read_block = UINT32_MAX;
     CHECK(gd_names(ref, BUF, 512, 0, got, &n) == 0 && !strcmp(got, want),
@@ -1612,13 +1612,13 @@ static void check_getdents_errors(void)
     fail_read_block = (pd.fs.inode_tab_zone +
                        (uint32_t)((first_ino - 1) / MX_INODES_PER_ZONE + 1)) * 2;
     got[0] = 0;
-    CHECK(gd_names(ref, BUF, 512, PD_GD_WITH_STAT, got, &n) == 0x27,
-          "gderr: dir_inode error -> E_IO");
+    CHECK(gd_names(ref, BUF, 512, PD_GD_WITH_STAT, got, &n) == 5,
+          "gderr: dir_inode error -> EIO");
     CHECK(cursor_of(ref) == 0, "gderr: dir_inode error restores cursor");
     fail_read_block = UINT32_MAX;
 
     /* copy-out to a bad user buffer: E_PARAM, then the retry skips nothing */
-    CHECK(gd_names(ref, 0xBFF0, 512, 0, got, &n) == 0x53, "gderr: bad buffer");
+    CHECK(gd_names(ref, 0xBFF0, 512, 0, got, &n) == 22, "gderr: bad buffer");
     CHECK(cursor_of(ref) == 0, "gderr: bad buffer restores cursor");
     got[0] = 0;
     CHECK(gd_names(ref, BUF, 512, 0, got, &n) == 0 && !strcmp(got, want),
@@ -1630,6 +1630,106 @@ static void check_getdents_errors(void)
         CHECK(mli_path(0xC1, 1, path) == 0, "gderr: rm %s", path);
     }
     CHECK(mli_path(0xC1, 1, "/gdbig") == 0, "gderr: rmdir");
+}
+
+/* gh#35 A2-3860: native PD_STAT ($DE): path/fd/access replies. */
+static uint8_t stat_req(uint8_t kind, uint16_t a, uint16_t b)
+{
+    memset(mainm + PARMS, 0, 8);
+    mainm[PARMS] = kind;
+    p16(PARMS + 1, a);
+    p16(PARMS + 3, b);
+    return pd_call(PD_STAT, PARMS);
+}
+
+static uint8_t stat_path(const char *path, uint16_t out)
+{
+    pstr(PATH1, path);
+    return stat_req(PD_STAT_PATH, PATH1, out);
+}
+
+static uint8_t stat_ref(int ref, uint16_t out)
+{
+    return stat_req(PD_STAT_REF, (uint16_t)ref, out);
+}
+
+static uint8_t stat_access(const char *path, uint8_t mask)
+{
+    pstr(PATH1, path);
+    return stat_req(PD_STAT_ACCESS, PATH1, mask);
+}
+
+static uint32_t g32(uint16_t at)
+{
+    return (uint32_t)g16(at) | (uint32_t)g16(at + 2) << 16;
+}
+
+static void check_stat(void)
+{
+    mx_inode_t in;
+    uint16_t ino;
+    int ref;
+
+    CHECK(create("/etc/stfile", 0x04, 0, 1) == 0, "stat: create");
+    CHECK(mx_setattr(&pd.fs, "/etc/stfile", MX_SA_MODE | MX_SA_UID | MX_SA_GID,
+                     0640, 1000, 100, 0) == MX_OK, "stat: chmod");
+    CHECK(mx_lookup(&pd.fs, "/etc/stfile", &ino, &in) == MX_OK, "stat: lookup");
+    /* caches refreshed by mx_setattr below through lookup */
+    memset(mainm + BUF, 0xAA, 32);
+    CHECK(stat_path("/etc/stfile", BUF) == 0, "stat: path");
+    CHECK(g16(BUF) == ino, "stat: ino %u", g16(BUF));
+    CHECK(g16(BUF + 2) == in.mode, "stat: mode %o", g16(BUF + 2));
+    CHECK(g16(BUF + 4) == 1000 && g16(BUF + 6) == 100, "stat: uid/gid");
+    CHECK(g16(BUF + 8) == 1, "stat: nlink");
+    CHECK(g32(BUF + 10) == 0 && g16(BUF + 14) == 1, "stat: size/blocks");
+    CHECK(g16(BUF + 20) == 0, "stat: dev");
+
+    CHECK(stat_path("/etc/dated", BUF) == 0, "stat: dated");
+    CHECK(g32(BUF + 16) == 1796999400ul && g32(BUF + 10) == 0 &&
+          g16(BUF + 14) == 1, "stat: exact u32 mtime and size 0 blocks 1");
+    CHECK(mainm[BUF + 2] == 0xA4 && mainm[BUF + 3] == 0x81,
+          "stat: mode bytes LE %02x %02x", mainm[BUF + 2], mainm[BUF + 3]);
+
+    CHECK(stat_path("/nope/stat", BUF) == 2, "stat: ENOENT");
+    CHECK(stat_path("/etc/motd/x", BUF) == 20, "stat: ENOTDIR");
+    CHECK(stat_path("/etc/motd", 0xBFF0) == 22, "stat: EINVAL out range");
+    memset(mainm + PARMS, 0, 8);
+    mainm[PARMS] = 9;
+    CHECK(pd_call(PD_STAT, PARMS) == 22, "stat: EINVAL kind");
+    mainm[PARMS] = PD_STAT_PATH;
+    CHECK(pd_call(PD_STAT, PARMS) == 2, "stat: bad path ptr -> ENOENT/EINVAL");
+
+    ref = op("/etc/stfile");
+    CHECK(ref >= 1, "stat: open fd %d", ref);
+    memset(mainm + BUF, 0xAA, 32);
+    CHECK(stat_ref(ref, BUF) == 0 && g16(BUF) == ino &&
+          g16(BUF + 2) == in.mode && g16(BUF + 4) == 1000 &&
+          g16(BUF + 6) == 100 && g16(BUF + 8) == 1,
+          "stat: fd reply matches path");
+    CHECK(byref(0xCC, 1, ref) == 0, "stat: close");
+    CHECK(stat_ref(ref, BUF) == 9, "stat: closed fd EBADF");
+    CHECK(stat_ref(0, BUF) == 9 && stat_ref(9, BUF) == 9, "stat: bad fd EBADF");
+
+    pd_who(1, 1000, 100);
+    CHECK(stat_access("/etc/stfile", 0) == 0, "access: F_OK");
+    CHECK(stat_access("/etc/stfile", 4) == 0, "access: owner R_OK");
+    CHECK(stat_access("/etc/stfile", 2) == 0, "access: owner W_OK");
+    CHECK(stat_access("/etc/stfile", 1) == 13, "access: no X bits EACCES");
+    CHECK(stat_access("/etc/stfile", 8) == 22, "access: bad mask EINVAL");
+    pstr(PATH1, "/etc/stfile");
+    CHECK(stat_req(PD_STAT_ACCESS, PATH1, 0x0100) == 22, "access: high mask byte EINVAL");
+    pd_who(2, 1001, 100);
+    CHECK(stat_access("/etc/stfile", 2) == 13, "access: group W denied");
+    CHECK(stat_access("/etc/stfile", 4) == 0, "access: group R allowed");
+    pd_who(3, 1002, 200);
+    CHECK(stat_access("/etc/stfile", 4) == 13, "access: other denied");
+    CHECK(stat_access("/nope/stat", 4) == 2, "access: ENOENT");
+    pd_who(1, 0, 0);
+    CHECK(stat_access("/etc", 1) == 0, "access: dir X");
+    CHECK(stat_access("/etc/stfile", 1) == 13, "access: root X without bits");
+    CHECK(mli_path(0xC1, 1, "/etc/stfile") == 0, "stat: unlink");
+    CHECK(stat_path("/etc/stfile", BUF) == 2, "stat: unlinked ENOENT");
+    CHECK(stat_access("/etc/stfile", 0) == 2, "access: unlinked ENOENT");
 }
 
 int main(int argc, char **argv)
@@ -1702,6 +1802,7 @@ int main(int argc, char **argv)
     CHECK(create("/etc/dated", 0x04, 0, 1) == 0, "create /etc/dated");
     CHECK(mx_setattr(&pd.fs, "/etc/dated", MX_SA_MTIME, 0, 0, 0,
                      1796999400ul) == MX_OK, "date it");   /* 2026-12-11 14:30 */
+    check_stat();
 
     /* open, read, marks */
     ref = op("/etc/motd");
@@ -1897,9 +1998,9 @@ int main(int argc, char **argv)
               "mode %o uid %u gid %u", st.mode & 07777, st.uid, st.gid);
     }
     pstr(PATH1, "/nope");
-    CHECK(pd_call(PD_SETATTR, PARMS) == 0x46, "SETATTR on a missing file");
+    CHECK(pd_call(PD_SETATTR, PARMS) == 2, "SETATTR on a missing file");
     mainm[PARMS] = 5;
-    CHECK(pd_call(PD_SETATTR, PARMS) == 0x04, "SETATTR parameter count");
+    CHECK(pd_call(PD_SETATTR, PARMS) == 22, "SETATTR parameter count");
 
     /* hard link and statfs by path */
     memset(mainm + PARMS, 0, 8);
@@ -1909,7 +2010,7 @@ int main(int argc, char **argv)
     pstr(PATH1, "/etc/motd");
     pstr(PATH2, "/tmp/motd2");
     CHECK(pd_call(PD_LINK, PARMS) == 0, "LINK");
-    CHECK(pd_call(PD_LINK, PARMS) == 0x47, "LINK over an existing name");
+    CHECK(pd_call(PD_LINK, PARMS) == 17, "LINK over an existing name");
     {
         uint16_t i1 = 0, i2 = 0;
         mx_inode_t st;
@@ -1937,7 +2038,7 @@ int main(int argc, char **argv)
           g16(BUF), g16(BUF + 4), g16(BUF + 16),
           mainm[BUF + 24], mainm[BUF + 25]);
     pstr(PATH1, "/nope");
-    CHECK(pd_call(PD_STATFS, PARMS) == 0x46, "STATFS of a missing path");
+    CHECK(pd_call(PD_STATFS, PARMS) == 2, "STATFS of a missing path");
 
     /* directories */
     n = listdir("/etc", names, &blocks);

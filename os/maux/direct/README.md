@@ -61,7 +61,7 @@ by `__init`'s driver loader (see "Micro-drivers" below).
 | `b59_direct.c` | the bank-59 entry |
 | `direct.s` | `$BF00` glue, reboot, interrupt gap; run-once `__init`, the micro-driver loader and boot messages |
 | `drv/` | boot-time micro-drivers (`drv.inc`, `drv.cfg`, `nsc.s`: the No-Slot Clock) loaded from `/lib/drv` into the card's free RAM at boot (A2-929) |
-| `kernel/` | maux patches, applied to a private copy of the patched tree: `0001` boot without ProDOS, `0002` `SYS_POLL` on the console keyboard, `0003` a killed process closes its pipes, `0004` `^C` stops a program that is still loading, `0005` `COPYOUT_ENTRY` copies four bytes a round, `0006` a uid and gid for every process, `SYS_CRED`, and `kill` between users only for root, `0007` a session id for every process, and the x bit asked of a warm spawn, `0008` banks and file slots kept for root, and a console wake at the front of the run queue, `0009` preserves block I/O status across LC bank selection, `0010` `COPYIN_ENTRY` runs in the Language Card, `0011` and `0012` pace the serial line and add the idle receive mode, `0013` a read or write with bit 15 of its count set fails `EAGAIN` instead of waiting (`O_NONBLOCK`), `SYS_POLL` reports a pipe's room and hang-ups, and a drained pipe wakes pollers `0014` LSEG2, where the cold code of `0012`, `0013` and `SER_DETECT` live (`NB_CALLPARM`/`NB_BLCK` stay in LSEG, main RAM, so the bank 1 island can jump to them; the boot image now has the loader's maximum of 8 segments), `0015` socket descriptors on a driver's hook, `0056` a forced `SYS_KILL` closes all the victim's fds before the parent reaps, `0057` `SCH_TICK` makes at most one switch per tick (A2-775), `0058` loader 1 KiB chunks (A2-2932), `0059` type-checked unlink/rmdir in the flat kernel (A2-3678), `0060` quota-aware direct socket listeners (`ksockctl.s`, A2-3525) |
+| `kernel/` | maux patches, applied to a private copy of the patched tree: `0001` boot without ProDOS, `0002` `SYS_POLL` on the console keyboard, `0003` a killed process closes its pipes, `0004` `^C` stops a program that is still loading, `0005` `COPYOUT_ENTRY` copies four bytes a round, `0006` a uid and gid for every process, `SYS_CRED`, and `kill` between users only for root, `0007` a session id for every process, and the x bit asked of a warm spawn, `0008` banks and file slots kept for root, and a console wake at the front of the run queue, `0009` preserves block I/O status across LC bank selection, `0010` `COPYIN_ENTRY` runs in the Language Card, `0011` and `0012` pace the serial line and add the idle receive mode, `0013` a read or write with bit 15 of its count set fails `EAGAIN` instead of waiting (`O_NONBLOCK`), `SYS_POLL` reports a pipe's room and hang-ups, and a drained pipe wakes pollers `0014` LSEG2, where the cold code of `0012`, `0013` and `SER_DETECT` live (`NB_CALLPARM`/`NB_BLCK` stay in LSEG, main RAM, so the bank 1 island can jump to them; the boot image now has the loader's maximum of 8 segments), `0015` socket descriptors on a driver's hook, `0056` a forced `SYS_KILL` closes all the victim's fds before the parent reaps, `0057` `SCH_TICK` makes at most one switch per tick (A2-775), `0058` loader 1 KiB chunks (A2-2932), `0059` type-checked unlink/rmdir in the flat kernel (A2-3678), `0060` quota-aware direct socket listeners (`ksockctl.s`, A2-3525), `0061` native `PD_STAT` (`0xDE`) broker in the LC Bank-1 island (A2-3860) |
 | `vfs/` | direct-only fixes and speedups to the pinned Minix VFS: `0003` free counts a byte at a time, `0004` 128-byte bank copies, `0005` `mx_copy` in assembly, `0006` `mx_read` once a zone, `0007` directories walked in the cached zone, `0008` a write counter for `pdos.c`'s remembered path, `0009` the free count, directory scan and name copy in assembly, `0010` `mx_perm`: rwx, search, sticky and the owner of what is created, `0011` a clock for the inodes and a volume that stays dirty once mounted |
 
 Both builds use the [shared series](../vfs/b59-patches/README.md) for
@@ -116,7 +116,7 @@ overruns); `--ppp` remains open.
 |---|---|
 | main `$1000-$12FC` | resident glue (768 B reserved, 3 B spare) |
 | main `$1300-$1AFF` | LSEG: 156 B free (the ABI floor is 67 B) |
-| main `$2000-$A3C9` | flat kernel (33,737 B, the direct kernel build); **1055 B free** below `$A7E8` (floor **512**) |
+| main `$2000-$A3E5` | flat kernel (33,765 B, the direct kernel build); **1027 B free** below `$A7E8` (floor **512**) |
 | main `$0A00-$0ABF` | `COPYIN_LC` as the image stages it (a segment of its own, A2-933): copied to the card first thing, free after |
 | main `$A800-$B3FF` | `__init` (code and strings to `$B3E2`: **29 bytes free**, 3 B ABI floor); the io_buffer pool afterwards |
 | main `$B400-$B7FF` | KSEG staging until `kseg` has copied it; then `__init`'s BSS (`bi`, the boot log buffer, the driver log: to `$B7C8`) until `bootmsg` has written `/var/log/dmesg` |
@@ -128,9 +128,9 @@ overruns); `--ppp` remains open.
 | LC `$E000-$E0FF` | `COPYIN_LC` (A2-909): 189 bytes of code (192 B staged, `LC_LEN`), which patches its own operands, in the card's common half. `__init` copies the whole page, staged zero-padded, so `$E0C0-$E0FF` is clear at every boot: the [socket driver ABI's page](drv/sock-abi.md) (A2-982) |
 | LC `$E100-$E1FF` | Main IRQ entry (`$FFFE` → `BULK_IRQ`) and the shared VFS/file bulk copy (A2-1003). The copies run with IRQs enabled in bounded windows and service the SSC/timer ISR inside them; task switches wait for the syscall boundary, W5100 indirect-pointer access is serialized, and SmartPort firmware still runs IRQs masked with SSC flow held |
 | LC `$E200-$FEFF` | the **driver arena** (7,424 B): `/lib/drv/*.drv` images, below; nothing stays there unless a driver says it is resident. `$FF00-$FFFF` is the vectors and the `RTS` at `$FF58` |
-| LC bank 1 `$D000-$DFFF` | the **LC bank 1 island** (A2-1085 + A2-1090): 2,272 B at `$D000-$D8E0` (procmli2, procpool, procsig2 + the IRQ-clean procsig subset, PSTAT), staged by a2boot's `lcb1:` record (A2K1 v2/v3); the rest free (**1,824 B** to `$E000`). Reached by `B1_CALL`, the `jmp (cell)` stubs and the SYS_PSTAT/SYS_SIGNAL/SYS_SIGPEND/SYS_DUP2/SYS_FDSTAT table slots, not `KSEG_CALL` |
+| LC bank 1 `$D000-$DFFF` | the **LC bank 1 island** (A2-1085 + A2-1090 + A2-3860): 2,700 B at `$D000-$DA8C` (procmli2, procpool, procsig2 + the IRQ-clean procsig subset, PSTAT, `PRC_STAT` broker; 1,107 instructions), staged by a2boot's `lcb1:` record (A2K1 v2/v3); the rest free (**1,396 B** to `$E000`). Reached by `B1_CALL`, the `jmp (cell)` stubs and the SYS_PSTAT/SYS_SIGNAL/SYS_SIGPEND/SYS_DUP2/SYS_FDSTAT table slots, not `KSEG_CALL` |
 | main ZP `$52`-`$54` | A2-1108 placement plane, written by a2boot's `jump_kernel`: `$52` the live bulk bank (swapped to the tmpfs for a Bank-58 call), `$53` the tmpfs bank (`$FF` = none), `$54` the VFS bank. The kernel probe, the page-1 windows and `pdos.c` read them |
-| aux bank N-1 (the VFS) | Minix library and `pdos.c` (own link script, `b59.ld`); the merged `-DA2_TMPFS=1` build ends at `$B6F8` (`.bss` + `.noinit`), 1464 B below the fixed page at `$BCB0` (the plain build ends at `$B68C`, 1572 B below; A2-3816's direct 512 B read fastpath adds +138 B loaded image and A2-3826's 16-bit vfs_copy window adds 29 B on both variants, b59.bin 43,266 B `--tmpfs` / 43,194 B plain, bulkio.lc 253 B / 240 B, moving `pd`'s low byte to `$4E` `--tmpfs` / `$E2` plain; both variants include the 64 B / 70 B `SYS_XUNLINK` type check, which moves `pd`'s low byte to `$21` `--tmpfs` / `$3B` plain; A2-3624/A2-3637/A2-3638/A2-3648/A2-3649/A2-3660/A2-3676/A2-3699/A2-3727 headroom reclaim, with `b59.ld` ASSERTs and the build's `llvm-nm` check guarding the `pdos` pool aliases; A2-3676 moved the fixed ABI page from `$BBD0-$BBFF` to `$BCB0-$BCDF` below the gate floor, changing only fixed-page address operands, no instruction-size/BSS-layout change; A2-3699 reclaimed 520 B on both variants by compiling out the host-only cache counters and specializing the 2-slot LRU (patch 0023), looping `mnt_attach`'s superblock copy and sharing/looping `mx_zone_slot_dbl` helpers in `b59asm.s`, and pinning the pdos aliases relative to `pd`, with the `.bss` pad trimmed 19 B so `pd.fs.cache` keeps its pre-reclaim page offset; A2-3727 reclaimed 771 B more on both variants by scanning `mx_lookup` components in place, narrowing the writer split/write-span types (patch 0024), and sharing `mx_zero`/`mx_copy` for dirent/zero-extend buffers, trimming the `.bss` pad 11 B so `pd.fs.cache` keeps its low-byte page offsets); the gated soft stack is `$BCE0-$BFFF` (top `$C000`), 800 B by `scripts/check-b59-stack.py` |
+| aux bank N-1 (the VFS) | Minix library and `pdos.c` (own link script, `b59.ld`); the merged `-DA2_TMPFS=1` build ends at `$BC1A` (`.bss` + `.noinit`), 150 B below the fixed page at `$BCB0` (the plain build ends at `$B95E`, 850 B below; A2-3860's native `PD_STAT` (`0xDE`) broker adds +1,314 B `--tmpfs` / +722 B plain, b59.bin 44,580 B `--tmpfs` / 43,916 B plain, bulkio.lc 253 B / 240 B, moving `pd`'s low byte to `$70` `--tmpfs` / `$B4` plain; A2-3816's direct 512 B read fastpath adds +138 B loaded image and A2-3826's 16-bit vfs_copy window adds 29 B on both variants, b59.bin 43,266 B `--tmpfs` / 43,194 B plain, bulkio.lc 253 B / 240 B, moving `pd`'s low byte to `$4E` `--tmpfs` / `$E2` plain; both variants include the 64 B / 70 B `SYS_XUNLINK` type check, which moves `pd`'s low byte to `$21` `--tmpfs` / `$3B` plain; A2-3624/A2-3637/A2-3638/A2-3648/A2-3649/A2-3660/A2-3676/A2-3699/A2-3727 headroom reclaim, with `b59.ld` ASSERTs and the build's `llvm-nm` check guarding the `pdos` pool aliases; A2-3676 moved the fixed ABI page from `$BBD0-$BBFF` to `$BCB0-$BCDF` below the gate floor, changing only fixed-page address operands, no instruction-size/BSS-layout change; A2-3699 reclaimed 520 B on both variants by compiling out the host-only cache counters and specializing the 2-slot LRU (patch 0023), looping `mnt_attach`'s superblock copy and sharing/looping `mx_zone_slot_dbl` helpers in `b59asm.s`, and pinning the pdos aliases relative to `pd`, with the `.bss` pad trimmed 19 B so `pd.fs.cache` keeps its pre-reclaim page offset; A2-3727 reclaimed 771 B more on both variants by scanning `mx_lookup` components in place, narrowing the writer split/write-span types (patch 0024), and sharing `mx_zero`/`mx_copy` for dirent/zero-extend buffers, trimming the `.bss` pad 11 B so `pd.fs.cache` keeps its low-byte page offsets); the gated soft stack is `$BCE0-$BFFF` (top `$C000`), 800 B by `scripts/check-b59-stack.py` |
 | aux bank N-3 (the tmpfs) | the workstation `tmpfs` backend (A2-1042): a flat 64 KiB bank holding the 32-file table and 256-byte pages for `/tmp` and `/var/run`, reached from the VFS bank through the page-one gateway; the plain direct build omits it |
 
 The consolidated gate-measured ledger is
@@ -141,11 +141,12 @@ The consolidated gate-measured ledger is
 
 The direct build's relocated cold clusters live in Apple bank 1
 (`$D000-$DFFF`, `$C08B`, `$C011` bit 7 clear). `os/maux/direct/bank1.s`
-(ca65, `bank1.cfg`, 2,117 B) holds the A2-1077 T1 clusters: `procmli2.s`
+(ca65, `bank1.cfg`, 2,700 B) holds the A2-1077 T1 clusters: `procmli2.s`
 (`PRC_DUP2_SET`, `PRC_DUP2`, `PRC_FDSTAT`), `procpool.s` (the pool code;
 its data stays flat) and `procsig2.s` + the IRQ-clean `procsig.s`
-`PRC_SIG_TST`/`PRC_SIG_ZRO`/`PRC_SIG_INH` subset, and `PRC_PSTAT`
-(`bank1_pool.inc`, `bank1_sig.inc`, `bank1_pstat.inc`). a2boot stages the
+`PRC_SIG_TST`/`PRC_SIG_ZRO`/`PRC_SIG_INH` subset, `PRC_PSTAT`, and
+A2-3860's `PRC_STAT` broker (`bank1_pool.inc`, `bank1_sig.inc`,
+`bank1_pstat.inc`, `bank1_stat.inc`). a2boot stages the
 image with the `lcb1:` record after the `has_lc` probe (A2K1 v2/v3; v3
 only changes the aux bank bytes) and restores `$C082` before the jump. A
 version-1 image has no LC records, and an old stage 2 rejects the LC
@@ -167,14 +168,14 @@ record, so `/boot/maux.old` rollback stays clean. The kernel reaches the island 
   `da <island entry>` saves RDLCBNK2, selects $C08B, calls, restores the
   entry bank and returns past the inline pointer.
 
-`inc/direct.equ` pins all eleven vectors (B1_DUP2_SET/B1_DUP2/B1_FDSTAT
-= $D000/$D003/$D006 through B1_SIG_DSP = $D01E); the island must not
+`inc/direct.equ` pins all sixteen vectors (B1_DUP2_SET/B1_DUP2/B1_FDSTAT
+= $D000/$D003/$D006 through B1_STAT = $D02D, after B1_SIG_DSP $D01E); the island must not
 select an LC bank of its own ($C08B stays in B1_CALL/the stubs), so
 `KSEG_CALL` from it composes. The IRQ-reachable `procsig.s` helpers
 (PRC_SIGROW/PRC_SIGBIT/PRC_SIG_RD/PRC_SIGWRB/PRC_SIG_SND) stay flat, and
 PSTAT's annex bank select and PRC_SIG_ZRO's write-bracket close go through
 the flat `PCB_BANK0`/`PCB_ANX_OFF` helpers so the island carries no $C0xx
-operand. `check-bank1-map.py` checks the extent, the eleven vectors, the
+operand. `check-bank1-map.py` checks the extent, the sixteen vectors, the
 `jmp (cell)` stubs, the A2K1 record, the callers and the probe order (with
 negative controls); `check-banked-kernel-abi.py` checks `B1_CALL`'s bytes
 and audits the island (no $C0xx operand, no $DFF0-$DFFF, no IRQ opcodes,
@@ -527,18 +528,21 @@ a guest-written volume now accept that one finding.
 - `touch`, `date` and `ls -l` have the minute the Global Page has; the library
   stamps whole seconds (`a2minix stat` shows them). Times before 1970-07-14 are
   taken to mean "no clock".
-- The kernel is no longer full: 1055 B spare under `$A7E8` with the
+- The kernel is no longer full: 1027 B spare under `$A7E8` with the
   P2.3 + P2.4 folds (2,190 B at `8af099c`; the gate floor is 512 B) less
   A2-3473's 8 B force-kill fd close and A2-775's 2 B SCH_TICK fix, plus
   A2-2932's net 5 B loader change and A2-3765's net 39 B `SYS_GETDENTS` cost,
   less A2-3837's 67 B `PRC_FAILINVAL` factoring reclaim (patch 0052), which
   restores the >=1,024 B flat headroom A2-3765 had dropped to 988 B.
-  Bank 59's merged `--tmpfs` image ends at `$B6F8`, 1464 B below the fixed
-  `$BCB0` page (the plain build ends at `$B68C`, 1572 B below; A2-3816's direct
-  512 B read fastpath adds +138 B loaded image over A2-3697 and A2-3826's
-  16-bit vfs_copy window adds 29 B on both variants, b59.bin 43,266 B
-  `--tmpfs` / 43,194 B plain, bulkio.lc 253 B / 240 B, moving `pd`'s low
-  byte to `$4E` `--tmpfs` / `$E2` plain; A2-3697's
+  A2-3860's native `PD_STAT` (`0xDE`) broker spends 28 B (above) and adds
+  1,314 B `--tmpfs` / 722 B plain in Bank 59: the merged `--tmpfs` image ends
+  at `$BC1A`, 150 B below the fixed `$BCB0` page (the plain build ends at
+  `$B95E`, 850 B below; b59.bin 44,580 B `--tmpfs` / 43,916 B plain,
+  bulkio.lc 253 B / 240 B, moving `pd`'s low byte to `$70` `--tmpfs` / `$B4`
+  plain). Before it, A2-3816's direct 512 B read fastpath adds +138 B loaded
+  image over A2-3697 and A2-3826's 16-bit vfs_copy window adds 29 B on both
+  variants, b59.bin 43,266 B `--tmpfs` / 43,194 B plain, bulkio.lc 253 B /
+  240 B, moving `pd`'s low byte to `$4E` `--tmpfs` / `$E2` plain; A2-3697's
   PD_GETDENTS accounts for +1927 / +1790 B. Before it, both variants include the 64 B / 70 B `SYS_XUNLINK` type check, which moves `pd`'s low byte to `$21` `--tmpfs` / `$3B` plain; A2-3699
   reclaimed 520 B on both variants by compiling the host-only cache
   counters out and specializing the 2-slot LRU (patch 0023), looping

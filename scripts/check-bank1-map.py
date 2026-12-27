@@ -96,7 +96,8 @@ VECTORS = [('B1_DUP2_SET', 'b1_dup2_set'), ('B1_DUP2', 'b1_dup2'),
            ('B1_SIG_ZRO', 'b1_sig_zro'), ('B1_SIG_INH', 'b1_sig_inh'),
            ('B1_SIG_DSP', 'b1_sig_dsp'),
            ('B1_PTY_OPEN', 'b1_pty_open'), ('B1_PTY_WRMS', 'b1_pty_wrms'),
-           ('B1_PTY_SYNC', 'b1_pty_sync'), ('B1_NICE', 'b1_nice')]
+           ('B1_PTY_SYNC', 'b1_pty_sync'), ('B1_NICE', 'b1_nice'),
+           ('B1_STAT', 'b1_stat')]
 
 
 def check_vectors(isl, labels, syms):

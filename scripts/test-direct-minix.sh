@@ -223,6 +223,15 @@ else
         timeout 1800 python3 -I -B scripts/check-direct-getdents.py "$W/sim" \
             "$W/sp.bin" "$W" "$W/getdents.hdv" "$ROOT" $t
     done
+    # A2-3860: PD_STAT ($DE) executed by the real bank-1 broker + Bank-59/
+    # Bank-58 backends: stat/fstat/access, open/unlinked and 3 credential
+    # children. Tmpfs first so build/direct ends on the plain variant.
+    for t in --tmpfs ""; do
+        scripts/build-direct-minix-image.sh --out "$W/stat.hdv" $t \
+            >>"$W/build.log" 2>&1
+        timeout 1800 python3 -I -B scripts/check-direct-stat.py "$W/sim" \
+            "$W/sp.bin" "$W" "$W/stat.hdv" "$ROOT" $t
+    done
     # A2-3837 ABI-02: the native classic READDIR door latches legacy on the
     # first call and preserves nonzero RD_MDATE/RD_MTIME (not the $DC path).
     timeout 600 python3 -I -B scripts/check-direct-classic-readdir.py \
