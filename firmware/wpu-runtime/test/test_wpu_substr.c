@@ -366,6 +366,47 @@ static void test_edge_patterns(void)
     CHECK(res.result == oracle_count(zero1, 1u, data, 4096u),
           "L1 sparse oracle");
 
+    /* L=1 SWAR borrow regression (WPU-01): a matching byte must not leak
+     * a false positive into an adjacent (p0^1) byte in the same word. */
+    {
+        static const uint8_t lit0[1] = {'0'};
+        static const uint8_t litb[1] = {'B'};
+        static const uint8_t in0123[8] = {'0', '1', '2', '3',
+                                         '0', '1', '2', '3'};
+        static const uint8_t inbccc[8] = {'B', 'C', 'C', 'C',
+                                          'B', 'C', 'C', 'C'};
+        static const uint8_t in0011[8] = {0x00, 0x01, 0x01, 0x01,
+                                          0x00, 0x01, 0x01, 0x01};
+        memset(data, 0, sizeof(data));
+        memcpy(data, in0123, sizeof(in0123));
+        for (size_t ci = 0u; ci < 4u; ci++) {
+            uint32_t c = sweep[ci];
+            CHECK(run_stream(lit0, 1u, data, 4u, &c, 1u, &res) == 0,
+                  "L1 borrow '0' in 0123 c=%u", c);
+            CHECK(res.result == 1u, "L1 borrow '0' 0123 c=%u got=%u", c,
+                  res.result);
+            CHECK(run_stream(lit0, 1u, data, 8u, &c, 1u, &res) == 0,
+                  "L1 borrow '0' 01230123 c=%u", c);
+            CHECK(res.result == 2u, "L1 borrow '0' x2 c=%u got=%u", c,
+                  res.result);
+        }
+        memcpy(data, inbccc, sizeof(inbccc));
+        chunk = 512u;
+        CHECK(run_stream(litb, 1u, data, 8u, &chunk, 1u, &res) == 0,
+              "L1 borrow 'B' in BCCC");
+        CHECK(res.result == 2u, "L1 borrow 'B' BCCCBCCC got=%u", res.result);
+        memcpy(data, in0011, sizeof(in0011));
+        CHECK(run_stream(zero1, 1u, data, 8u, &chunk, 1u, &res) == 0,
+              "L1 borrow 0x00 in 00 01 01 01");
+        CHECK(res.result == 2u, "L1 borrow 0x00 x2 got=%u", res.result);
+        /* Chained p0^1 bytes after a match must not cascade. */
+        memset(data, 0x01, 64u);
+        data[0] = 0x00;
+        CHECK(run_stream(zero1, 1u, data, 64u, &chunk, 1u, &res) == 0,
+              "L1 borrow chain");
+        CHECK(res.result == 1u, "L1 borrow chain got=%u", res.result);
+    }
+
     /* L=2 overlapping "AA": 16 KiB dense fits fuel; 64 KiB exceeds the
      * frozen 1,000,000 cap and MUST fail RT_ERR_FUEL honestly. */
     memset(data, 'A', sizeof(data));

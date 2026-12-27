@@ -559,15 +559,23 @@ static inline void sb_emit_l1(wpu_substr_em_t *e, uint8_t p0)
     sb_op(e, WPU_OP_LOAD32);
     sb_push(e, rep);
     sb_op(e, WPU_OP_XOR);
+    /* Borrow-free zero-byte detector (WPU-01): Mycroft's
+     * (x-0x01010101)&~x&0x80808080 leaks borrows into the next lane, so a
+     * match followed by (p0^1) false-positives. Instead
+     * m = ~(((x&0x7f7f7f7f)+0x7f7f7f7f)|x|0x7f7f7f7f) has bit7 set iff a
+     * lane is 0x00; 0x7f+0x7f=0xfe never carries across lanes, and the
+     * |0x7f7f7f7f term forces bits 0..6 of m to zero. */
     sb_op(e, WPU_OP_DUP);
-    sb_push(e, 0x01010101u);
-    sb_op(e, WPU_OP_SUB);
+    sb_push(e, 0x7f7f7f7fu);
+    sb_op(e, WPU_OP_AND);
+    sb_push(e, 0x7f7f7f7fu);
+    sb_op(e, WPU_OP_ADD);
     sb_op(e, WPU_OP_SWAP);
+    sb_op(e, WPU_OP_OR);
+    sb_push(e, 0x7f7f7f7fu);
+    sb_op(e, WPU_OP_OR);
     sb_push(e, 0xffffffffu);
     sb_op(e, WPU_OP_XOR);
-    sb_op(e, WPU_OP_AND);
-    sb_push(e, 0x80808080u);
-    sb_op(e, WPU_OP_AND);
     sb_push(e, 7u);
     sb_op(e, WPU_OP_SHR);
     sb_push(e, 0x01010101u);

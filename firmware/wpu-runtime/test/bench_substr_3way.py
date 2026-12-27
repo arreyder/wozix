@@ -31,7 +31,10 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[3]
 RUNTIME = ROOT / 'firmware/wpu-runtime'
-BASE_SHA = '8f6238cea9b6bb0938d9a6d1bcb6a25ad2d3c5bb'
+# Fallback only (A2-3868): the live base is derived at runtime below via
+# `git merge-base HEAD <main-ref>`; this constant was stale (8f6238ce...,
+# an ancestor predating the PR #140 base 47b1eae4...).
+BASE_SHA = '47b1eae42c4745d9b7e293cc81a96970f2487786'
 PRIMARY = b'WPU-RT1'
 PRIMARY_HEX = PRIMARY.hex()
 AA_HEX = b'AA'.hex()
@@ -422,6 +425,15 @@ def main():
         head_sha = run_cmd(['git', 'rev-parse', 'HEAD'], cwd=ROOT).strip()
     except SystemExit:
         pass
+    base_sha = BASE_SHA
+    for main_ref in ('git-host/main', 'origin/main', 'main'):
+        try:
+            base_sha = run_cmd(
+                ['git', 'merge-base', 'HEAD', main_ref],
+                cwd=ROOT).strip()
+            break
+        except SystemExit:
+            continue
 
     model_files = [
         'firmware/wpu-runtime/test/bench_substr_host.c',
@@ -581,7 +593,7 @@ def main():
         'task': 'A2-3803',
         'track': 'P1-HW-WPU-RUNTIME-SUBSTR-DEMO',
         'refs': 'gh#17',
-        'base_sha': BASE_SHA,
+        'base_sha': base_sha,
         'head_sha': head_sha,
         'tier': 'HOST',
         'created_utc': datetime.datetime.now(
@@ -644,7 +656,7 @@ def main():
     # Concise table with min/median/max; raw arrays live in the JSON and in
     # the raw-markdown sidecar printed below.
     print('A2-3803 3-way substring-count benchmark (HOST; native-65c02 via a2emu65)')
-    print(f'head={head_sha} base={BASE_SHA} reps={args.reps} json={json_path}')
+    print(f'head={head_sha} base={base_sha} reps={args.reps} json={json_path}')
     print(f'{"suite":8} {"case":34} {"N":>6} {"cs":>4} {"oracle":>6} '
           f'| {"vm_exec_us min/med/max":>23} {"steps":>8} {"fuel":>8} '
           f'| {"rp2350_us min/med/max":>22} '

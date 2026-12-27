@@ -180,7 +180,7 @@ static int cmd_run_vm(const char *lit_hex, const char *module_path,
     size_t image_len = 0u, n = 0u;
     if (parse_literal(lit_hex, lit, &L) != 0 || reps < 1 ||
         chunk < 1u || chunk > WPU_RT_MAX_STREAM_CHUNK_BYTES ||
-        max_out > WPU_RT_MAX_OUTPUT_BYTES)
+        max_out > 4u)
         return 2;
     if (read_file(module_path, g_image, sizeof(g_image), &image_len) != 0)
         return 2;
@@ -235,7 +235,7 @@ static int cmd_run_vm(const char *lit_hex, const char *module_path,
             out_len = ctx.out_len;
             memcpy(out, ctx.out_buf, sizeof(out));
         } else if (ctx.result != result || ctx.out_len != out_len ||
-                   memcmp(out, ctx.out_buf, (size_t)out_len) != 0) {
+                   memcmp(out, ctx.out_buf, (size_t)(out_len < sizeof(out) ? out_len : sizeof(out))) != 0 || out_len > sizeof(out)) {
             fprintf(stderr, "non-deterministic VM result\n");
             return 2;
         }
@@ -261,7 +261,7 @@ static int cmd_run_vm(const char *lit_hex, const char *module_path,
     for (int r = 0; r < reps; r++)
         printf("%s%u", r ? "," : "", fuel_used[r]);
     printf("],\"result\":%u,\"out_len\":%u,\"out_hex\":\"", result, out_len);
-    print_hex(out, out_len);
+    print_hex(out, out_len < sizeof(out) ? out_len : sizeof(out));
     printf("\",\"chunks\":%u,\"verify_rc\":%d}\n", chunks, vrc);
     return 0;
 }
@@ -274,7 +274,7 @@ static int cmd_run_native(const char *lit_hex, const char *input_path,
     size_t n = 0u;
     if (parse_literal(lit_hex, lit, &L) != 0 || reps < 1 || chunk < 1u ||
         chunk > WPU_RT_MAX_STREAM_CHUNK_BYTES ||
-        max_out > WPU_RT_MAX_OUTPUT_BYTES)
+        max_out > 4u)
         return 2;
     if (read_file(input_path, g_input, sizeof(g_input), &n) != 0)
         return 2;
@@ -324,7 +324,7 @@ static int cmd_run_native(const char *lit_hex, const char *input_path,
     printf("],\"steps\":[],\"fuel_used\":[],\"result\":%u,"
            "\"out_len\":%u,\"out_hex\":\"",
            result, out_len);
-    print_hex(out, out_len);
+    print_hex(out, out_len < sizeof(out) ? out_len : sizeof(out));
     printf("\",\"chunks\":%u,\"verify_rc\":0,"
            "\"load_note\":\"compile-time embedded\"}\n", chunks);
     return 0;
@@ -405,7 +405,7 @@ static int cmd_fuel_limit(const char *lit_hex, const char *input_path,
     uint32_t L = 0u;
     size_t n = 0u;
     if (parse_literal(lit_hex, lit, &L) != 0 || chunk < 1u ||
-        chunk > WPU_RT_MAX_STREAM_CHUNK_BYTES)
+        chunk > WPU_RT_MAX_STREAM_CHUNK_BYTES || max_out > 4u)
         return 2;
     if (read_file(input_path, g_input, sizeof(g_input), &n) != 0)
         return 2;

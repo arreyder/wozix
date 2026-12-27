@@ -1016,7 +1016,7 @@ firmware image hash and owner authorization.
   streaming BEGIN/CHUNK/END, FIFO, CANCEL, UNLOAD, reset generation, fuel
   carry, input-window zeroing, and the fixed-output `OUT_LEN` rule).
 - **HOST tests:** `test/test_wpu_substr.c` (Makefile `test` and `test-asan`,
-  also run by `scripts/test-wpuctl-host.sh`) reports `checks=3499 failures=0`
+  also run by `scripts/test-wpuctl-host.sh`) reports `checks=3631 failures=0`
   including 240 randomized differential cases and ASan/UBSan clean. It covers
   the builder/verifier, all matrix sizes/chunkings, boundary/edge patterns
   (`00` dense 64 KiB, `AA` 16 KiB complete + 64 KiB honest fuel failure,
@@ -1038,13 +1038,20 @@ firmware image hash and owner authorization.
   N=65536 731,496 / 728,194. Boundary N=4096: chunk 1 → 571,038 / 546,435;
   chunk 7 → 219,430 / 206,959; chunk 512 → 45,336 / 45,154; chunk 4096 →
   41,766 / 41,766. N=64 fuel at chunks 1/7/512/4096: 9,578 / 4,285 / 808 /
-  808. Edge N=4096/512 fuel: `00` 32,056; `AA` dense 66,969; `ABAB` 42,390;
+  808. Edge N=4096/512 fuel: `00` 34,104; `AA` dense 66,969; `ABAB` 42,390;
   absent `NOTHERE!` 43,332; 16-byte dense 52,208. Honest 64 KiB fuel limit:
-  primary/zero1/absent/L16 complete (`731,496`/`512,776`/`696,372`/`843,008`
+  primary/zero1/absent/L16 complete (`731,496`/`545,544`/`696,372`/`843,008`
   fuel); dense `AA` exceeds the frozen 1,000,000 fuel cap at 64 KiB, completing
   prefixes through 61,059 B and returning `WPU_RT_ERR_FUEL (11)` on the next
   byte, while the 16 KiB dense `AA` case completes with 268,209 fuel / 268,147
-  steps and result 16,383. No ABI cap was raised.
+  steps and result 16,383. No ABI cap was raised. (A2-3868 judge rework: the
+  L=1 SWAR scanner `sb_emit_l1` now uses a borrow-free zero-byte detector
+  (`~(((x&0x7f7f7f7f)+0x7f7f7f7f)|x|0x7f7f7f7f)`); Mycroft's borrow-propagating
+  test false-positived on a `(p0^1)` byte after a match. Regression cases
+  (`'0'` in `"0123"`, `'B'` in `"BCCC"`, `0x00` in `[00 01 01 01]`) cover this;
+  the +2-instruction-per-word cost moves zero1 64 KiB fuel from `512,776` to
+  `545,544`. Bench helper now rejects `max_out>4` and derives `base_sha` via
+  `git merge-base` instead of a stale constant.)
 - **Cross-build and controls:** `src/wpu_substr_native.c` compiles for
   Cortex-M33 with `arm-none-eabi-gcc 14.2.1 -mcpu=cortex-m33 -mthumb -Os
   -DWPU_RT_BENCH_NATIVE=1` to 296 B text / 0 B data / 0 B bss. Controls verify
