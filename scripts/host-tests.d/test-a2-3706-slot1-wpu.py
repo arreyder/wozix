@@ -87,6 +87,19 @@ PINNED = {
     ),
 }
 
+# Toolchain-independent provenance for the LC /bin/pkg binary (same pattern
+# as scripts/test-a2-3189-cmd-opt.py's awk invariant): lc-build-id.py hashes
+# the compiler binary and libmaux.a into __maux_lc_build_id, stamped twice in
+# an LC binary (the "MLC1" + 4-byte id words).  Exact SHA-256 therefore varies
+# between the local repaired HOST toolchain and the bench-b CI
+# /opt/apple2-toolchains compiler even for identical 65C02 code (observed in
+# ci #1224: same 45992 B size, different exact sha256).  Accept the
+# exact PINNED hash above or size 45992 plus SHA-256 with both 4-byte build-id
+# words after MLC1 zeroed; every other byte stays pinned.
+MASKED_LC_PIN = {
+    "pkg": (45992, "72506bdcf837a482984affe117a58354d1e0de425c0050d4076004bbd1443424"),  # pin-ok: masks only the two 4-byte toolchain/libmaux-derived LC build-id words
+}
+
 MAX_CYCLES = 40_000_000
 BIG_LEN = 70_016
 MAX_CYCLES_BIG_SW = 400_000_000
@@ -822,13 +835,42 @@ def extract_bins(card, work):
     return bins
 
 
+def masked_lc_sha256(raw):
+    """SHA-256 with both 4-byte __maux_lc_build_id words after MLC1 zeroed."""
+    data = bytearray(raw)
+    sites = 0
+    pos = 0
+    while True:
+        i = data.find(b"MLC1", pos)
+        if i < 0:
+            break
+        if i + 8 > len(data):
+            return None
+        data[i + 4:i + 8] = b"\0\0\0\0"
+        sites += 1
+        pos = i + 4
+    if sites != 2:
+        return None
+    return hashlib.sha256(bytes(data)).hexdigest()
+
+
 def verify_bins(bins, source):
     for tool in ALL_BINS:
         raw = bins[tool].read_bytes()
         sha = hashlib.sha256(raw).hexdigest()
         n, h = PINNED[tool]
-        check(len(raw) == n and sha == h,
-              "%s /bin/%s provenance mismatch: size=%d sha256=%s" %
+        if len(raw) == n and sha == h:
+            continue
+        masked = MASKED_LC_PIN.get(tool)
+        if masked is not None:
+            want_len, want_msha = masked
+            msha = masked_lc_sha256(raw)
+            check(len(raw) == want_len and msha == want_msha,
+                  "%s /bin/%s provenance mismatch: size=%d sha256=%s "
+                  "lc-masked-sha256=%s (want size=%d lc-masked-sha256=%s)" %
+                  (source, tool, len(raw), sha, msha, want_len, want_msha))
+            continue
+        check(False, "%s /bin/%s provenance mismatch: size=%d sha256=%s" %
               (source, tool, len(raw), sha))
 
 
