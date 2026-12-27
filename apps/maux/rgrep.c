@@ -37,6 +37,13 @@ static unsigned long matches;
 static char obuf[512];
 static unsigned olen;
 
+/* A2-3921 (P0-FS-THROUGHPUT-OPT slice 7): pattern loading and scanning never
+ * overlap; one shared 2048 B static read buffer gives both the 2048 B chunks
+ * (kernel read loop serves <=512 B XFER blocks internally, so one read()
+ * amortizes over four) while keeping the soft stack unchanged and leaving
+ * enough guest heap for regex compilation on current main (A2-1766). */
+static char inbuf[2048];
+
 static void oflush(void)
 {
     if (olen) {
@@ -224,7 +231,7 @@ static int add_pattern(const char *pat, int flags)
 
 static int load_patfile(const char *path, int flags)
 {
-    static char in[128], line[128];
+    static char line[128];
     int fd = open(path, O_RDONLY);
     unsigned len = 0;
     int n, i, r;
@@ -237,7 +244,7 @@ static int load_patfile(const char *path, int flags)
         return 2;
     }
     for (;;) {
-        n = read(fd, in, sizeof in);
+        n = read(fd, inbuf, sizeof inbuf);
         if (n < 0) {
             close(fd);
             return 2;
@@ -249,7 +256,7 @@ static int load_patfile(const char *path, int flags)
                 if (!len) goto done;
                 ch = '\n';
             } else {
-                ch = in[i] & 0x7F;
+                ch = inbuf[i] & 0x7F;
             }
             if (ch == '\r') ch = '\n';
             if (ch != '\n' && len < sizeof line - 1) {
@@ -333,14 +340,14 @@ static void out_colored(const char *line, unsigned len)
 
 static int scan(int fd, const char *name)
 {
-    static char in[1024], line[256];   /* A2-1766: 4x read-ahead blocks */
+    static char line[256];
     unsigned len = 0;
     unsigned long lineno = 0, c = 0;
     int n, i;
     int show_name = force_H ? 1 : force_h ? 0 : multi;
 
     for (;;) {
-        n = read(fd, in, sizeof in);
+        n = read(fd, inbuf, sizeof inbuf);
         if (n < 0) {
             oflush();
             return -1;
@@ -354,7 +361,7 @@ static int scan(int fd, const char *name)
                     goto done;
                 ch = '\n';          /* last line without a newline */
             } else
-                ch = in[i] & 0x7F;
+                ch = inbuf[i] & 0x7F;
             if (ch == '\r')
                 ch = '\n';
             if (ch != '\n' && len < sizeof line - 1) {
