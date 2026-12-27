@@ -531,7 +531,7 @@ a guest-written volume now accept that one finding.
   P2.3 + P2.4 folds (2,190 B at `8af099c`; the gate floor is 512 B) less
   A2-3473's 8 B force-kill fd close and A2-775's 2 B SCH_TICK fix, plus
   A2-2932's net 5 B loader change and A2-3765's net 39 B `SYS_GETDENTS` cost,
-  less A2-3837's 67 B `PRC_FAIL_INVAL` factoring reclaim (patch 0052), which
+  less A2-3837's 67 B `PRC_FAILINVAL` factoring reclaim (patch 0052), which
   restores the >=1,024 B flat headroom A2-3765 had dropped to 988 B.
   Bank 59's merged `--tmpfs` image ends at `$B6F8`, 1464 B below the fixed
   `$BCB0` page (the plain build ends at `$B68C`, 1572 B below; A2-3816's direct

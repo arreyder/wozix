@@ -160,7 +160,7 @@ index 74dd74f..e1db296 100644
              jmp   PRC_FAIL_A
 +:noperm     lda   #ERR_PERM
 +            jmp   PRC_FAIL_A
- :roottier   jmp   PRC_FAIL_INVAL
+ :roottier   jmp   PRC_FAILINVAL
  *-- kill(self) is exit(STATUS_INTR): PRC_EXIT's own tail,
  *-- verbatim (process2.s:200), with the status forced -- its
 @@ -994,3 +1007,100 @@ PRC_KILL

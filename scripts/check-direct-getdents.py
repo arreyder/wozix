@@ -152,13 +152,16 @@ len256 = re.search(r'(?m)^LEN256 err=(\d+) trans=(\d+) canary=(\d)$', ltext)
 len0 = re.search(r'(?m)^LEN0 err=(\d+) trans=(\d+) canary=(\d)$', ltext)
 len0full = re.search(r'(?m)^LEN0FULL err=\d+ trans=\d+ aa=(\d)$', ltext)
 len512 = re.search(r'(?m)^LEN512 err=(\d+) trans=(\d+) canary=(\d)$', ltext)
-check(len256 and int(len256[2]) <= 256 and len256[3] == '1',
-      'kernel $DC len=256 transfers at most 256', ltext.splitlines()[:2])
+check(len256 and len256[1] == '0' and 0 < int(len256[2]) <= 256 and
+      len256[3] == '1',
+      'kernel $DC len=256 succeeds, transfers 1..256', ltext.splitlines()[:2])
 check(len0 and len0full and len0full[1] == '1' and
       (int(len0[2]) == 0 or int(len0[1]) != 0),
       'kernel $DC len=0 transfers nothing, writes nothing (E_PARAM ok)',
       ltext.splitlines()[2:4])
-check(len512 and int(len512[2]) > 0, 'kernel $DC len=512 transfers a batch',
+check(len512 and len512[1] == '0' and 256 < int(len512[2]) <= 512 and
+      len512[3] == '1',
+      'kernel $DC len=512 succeeds, transfers 257..512',
       ltext.splitlines()[4:6])
 print('check-direct-getdents%s: %s (%d checks, %d $DC calls, %d failed)'
       % (' --tmpfs' if TMPFS else '', 'FAIL' if fails else 'PASS', checks,

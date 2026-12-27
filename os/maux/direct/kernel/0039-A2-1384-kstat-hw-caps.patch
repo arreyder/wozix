@@ -314,7 +314,7 @@ index f8c9d9c..394824b 100644
 +            plp                        ;image is the capability.
 +            lda   #16                  ;16 bytes staged in KST_OUT,
 +            jmp   KST_COPYOUT          ;copied out by the shared tail
- :inval      jmp   PRC_FAIL_INVAL
+ :inval      jmp   PRC_FAILINVAL
  
  :opsys      ; Atomic snapshot of ticks + measured counters
 diff --git a/src/test/playtest.s b/src/test/playtest.s

@@ -385,7 +385,7 @@ index 3f56a05..36efce5 100644
 -SF_LK_FAIL  jmp   PRC_FAIL_A
 -SF_LK_BADVFS lda  #MLIE_NOVOL       ;no VFS mount serves it
 -            jmp   PRC_FAIL_A
--SF_LK_BADPC jmp   PRC_FAIL_INVAL
+-SF_LK_BADPC jmp   PRC_FAILINVAL
 -SF_LK_PROBE ldy   #VH_GFI
 -            jsr   VFS_PROBE
 -            bcs   SF_LK_BADVFS

@@ -40,7 +40,7 @@ index f816df8..a635bf8 100644
              bcs   :perr4            ;(LP_OP45, loopseg.s)
              jmp   LP_OP45
  :perr4      rts
- :bad        jmp   PRC_FAIL_INVAL
+ :bad        jmp   PRC_FAILINVAL
 -:mount      stz   MC_CN             ;name cache flush (A2-819:
 -                                  ;inlined MC_FLUSH here)
 -            ldx   RD_DEVCNT

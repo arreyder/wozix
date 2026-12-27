@@ -84,7 +84,7 @@ index a49301b..a86f259 100644
 @@ -605,8 +601,7 @@ PRC_SETMARK
              cmp   #OFT_BLK
              beq   :isblk
-             jmp   PRC_FAIL_INVAL
+             jmp   PRC_FAILINVAL
 -:isblk      jsr   PRC_BLK_SM_G
 -            rts
 +:isblk      jmp   PRC_BLK_SM_G
@@ -94,7 +94,7 @@ index a49301b..a86f259 100644
 @@ -662,8 +657,7 @@ PRC_GETMARK
              cmp   #OFT_BLK
              beq   :isblk
-             jmp   PRC_FAIL_INVAL
+             jmp   PRC_FAILINVAL
 -:isblk      jsr   PRC_BLK_GM_G
 -            rts
 +:isblk      jmp   PRC_BLK_GM_G
@@ -114,7 +114,7 @@ index a49301b..a86f259 100644
 @@ -741,8 +734,7 @@ PRC_GETEOF
              cmp   #OFT_VFS
              beq   :isvfs
-             jmp   PRC_FAIL_INVAL
+             jmp   PRC_FAILINVAL
 -:isblk      jsr   PRC_BLK_GE_G
 -            rts
 +:isblk      jmp   PRC_BLK_GE_G
@@ -173,7 +173,7 @@ index 95c381a..94c6d84 100644
 --- a/src/kernel/procmli3.s
 +++ b/src/kernel/procmli3.s
 @@ -67,8 +67,7 @@ PRC_WRITE
-             jmp   PRC_FAIL_INVAL
+             jmp   PRC_FAILINVAL
  :issock     sec
              jmp   SK_IO
 -:isblk      jsr   PRC_BLK_WR_G

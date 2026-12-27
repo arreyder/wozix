@@ -23,7 +23,7 @@ index 7c8741f..2286f30 100644
 +            ldx   #2              ;main disk buffer -> caller's bank
 +            jsr   PRC_FILE_BULK
 +            bcc   :copied
-+            jmp   PRC_FAIL_INVAL
++            jmp   PRC_FAILINVAL
 +:copied     jsr   PADV_FL_PTRS
  * -- K1: TRANS (trans_count) vs CHUNK (the request just issued)
  * -- is now a real 16-bit compare -- CHUNK can be up to 512, so
@@ -62,7 +62,7 @@ index 7c8741f..2286f30 100644
 +            ldx   #0              ;caller's bank -> main disk buffer
 +            jsr   PRC_FILE_BULK
 +            bcc   :copied
-             jmp   PRC_FAIL_INVAL
+             jmp   PRC_FAILINVAL
  :copied     lda   #<PMLI_XFER_BUF
              sta   PMLI_WR_PARMS+MLI_BUFLO
 @@ -284,6 +263,30 @@ PRC_FILE_WR

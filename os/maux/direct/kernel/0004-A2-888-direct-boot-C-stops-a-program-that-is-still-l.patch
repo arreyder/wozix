@@ -70,7 +70,7 @@ index d532c75..fd2287c 100644
 +            beq   :loadfail              ;A = ERR_INTR
              lda   K_RESULT_ERR
              bne   :loadfail
-             jmp   PRC_FAIL_INVAL
+             jmp   PRC_FAILINVAL
 diff --git a/src/kernel/procspawn2.s b/src/kernel/procspawn2.s
 index 9088b0a..74dd74f 100644
 --- a/src/kernel/procspawn2.s

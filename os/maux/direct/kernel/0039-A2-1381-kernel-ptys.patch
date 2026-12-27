@@ -647,7 +647,7 @@ index bfa0af0..b91675f 100644
 +            jmp   :eof            ;:eof already reports 0 read
 +:notnull    cmp   #FD_SER0
              beq   :isser
-             jmp   PRC_FAIL_INVAL
+             jmp   PRC_FAILINVAL
  :isser      jmp   SER_READ
 @@ -297,6 +298,15 @@ PRC_READ
              jmp   TTY_READ     ;one it was
@@ -666,7 +666,7 @@ index bfa0af0..b91675f 100644
              beq   :ispipe
              cmp   #OFT_FILE
 @@ -310,6 +320,20 @@ PRC_READ
-             jmp   PRC_FAIL_INVAL
+             jmp   PRC_FAILINVAL
  :issock     clc
              jmp   SK_IO
 +:ptymr      lda   PRC_PARM+MLI_REQLO
@@ -973,7 +973,7 @@ index 48df0ef..f44d0ca 100644
 +            lda   PRC_PARM+1
 +            sta   PTY_FG,x
 +            jmp   PRC_RET_OK0
- :inval      jmp   PRC_FAIL_INVAL
+ :inval      jmp   PRC_FAILINVAL
  
  PRC_FG_SET   ds VC_FGJ_STRIDE
  PRC_FG_DEPTH ds 1

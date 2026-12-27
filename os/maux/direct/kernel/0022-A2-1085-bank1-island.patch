@@ -253,7 +253,7 @@ index 56a6d9a..e4d014f 100644
 -:done       lda   PRC_PARM+1             ;dup2 returns newfd
 -            jsr   PRC_RET_OK_A
 -:fail       rts
--:badfd      jmp   PRC_FAIL_INVAL
+-:badfd      jmp   PRC_FAILINVAL
 -
 -*---------------------------------------------------------------
 -* PRC_FDSTAT -- SYS_FDSTAT (11): what kind of object does one of

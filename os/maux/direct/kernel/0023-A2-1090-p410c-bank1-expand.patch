@@ -169,7 +169,7 @@ index 429e536..bf01171 100644
 -            lda   #PSTAT_LEN
 -            sta   K_BC_LEN
 -            bra   :go
--:bad        jmp   PRC_FAIL_INVAL
+-:bad        jmp   PRC_FAILINVAL
 -:other      ldx   K_PCB_SCRATCH+1 ;STATE
 -            beq   :bad            ;unused slot
 -            cmp   #$40
@@ -294,7 +294,7 @@ index f0734e2..155b1e4 100644
 -:n4         cmp   #POOL_STAT
 -            bne   :inval
 -            jmp   POOL_STATOP
--:inval      jmp   PRC_FAIL_INVAL
+-:inval      jmp   PRC_FAILINVAL
 -:alloc      ldx   #0
 -:al         cpx   POOL_N
 -            bcs   :nomem
@@ -410,7 +410,7 @@ index f0734e2..155b1e4 100644
 -            sta   K_BC_SRCBANK
 -            bra   POOL_GO
 -
--POOL_INV    jmp   PRC_FAIL_INVAL
+-POOL_INV    jmp   PRC_FAILINVAL
 -
 -* bank to bank: source address at PRC_PARM+X, dest at +Y
 -POOL_GO     ldx   #2
@@ -707,7 +707,7 @@ index a743b05..2f4e8f1 100644
 -            jsr   PRC_SIGWRB
 -:pendok     lda   PSG_OLD
 -            jmp   PRC_RET_OK_A
--:inval      jmp   PRC_FAIL_INVAL
+-:inval      jmp   PRC_FAILINVAL
 -
 -*---------------------------------------------------------------
 -* PRC_SIGPEND -- SYS_SIGPEND(), syscall context. Pop the lowest

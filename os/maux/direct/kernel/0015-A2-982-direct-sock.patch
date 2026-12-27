@@ -401,7 +401,7 @@ index 4f54ac7..bfa0af0 100644
              beq   :isfile         ;itself goes to VFS_HOOK
 +            cmp   #OFT_SOCK       ;A2-982
 +            beq   :issock
-             jmp   PRC_FAIL_INVAL
+             jmp   PRC_FAILINVAL
 +:issock     clc
 +            jmp   SK_IO
  :isblk      jsr   PRC_BLK_RD_G
@@ -417,7 +417,7 @@ index 52445c5..8bffb1f 100644
              beq   :isfile          ;read-write (0018 said $2B)
 +            cmp   #OFT_SOCK       ;A2-982
 +            beq   :issock
-             jmp   PRC_FAIL_INVAL
+             jmp   PRC_FAILINVAL
 +:issock     sec
 +            jmp   SK_IO
  :isblk      jsr   PRC_BLK_WR_G

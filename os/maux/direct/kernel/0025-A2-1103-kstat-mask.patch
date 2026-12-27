@@ -178,7 +178,7 @@ index ec1358a..f8c9d9c 100644
 +            jmp   KST_COPYOUT      ;8 bytes staged in KST_OUT,
 +                                   ;the copyout is shared with
 +                                   ;op 0/1
- :inval      jmp   PRC_FAIL_INVAL
+ :inval      jmp   PRC_FAILINVAL
  
  :opsys      ; Atomic snapshot of ticks + measured counters
 diff --git a/src/test/playtest.s b/src/test/playtest.s

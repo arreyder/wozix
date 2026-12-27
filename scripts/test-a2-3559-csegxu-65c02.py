@@ -108,7 +108,7 @@ PRC_RET_OK_A lda #0
 PRC_FAIL_A sta RESA
  sec
  rts
-PRC_FAIL_INVAL lda #ERR_INVAL
+PRC_FAILINVAL lda #ERR_INVAL
  sta RESA
  sec
  rts

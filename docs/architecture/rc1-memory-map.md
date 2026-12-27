@@ -70,7 +70,7 @@ A2-3729 added the SYS_XUNLINK change (PR #66); A2-3743 remeasured it on
 below `$BCB0`) and `$AEC7` `--tmpfs` (+64 B over `$AE87`, 3561 B below). The
 same growth moves `pd`'s low byte from main's `$F5`/`$E1` to `$3B` plain /
 `$21` `--tmpfs`. The
-direct flat kernel ended at `$A3E5` (1027 B free on both at 85ae8ab0); A2-3765's SYS_GETDENTS net +39 B moves it to `$A40C` (988 B free on both); A2-3837 reclaims 67 B by factoring the duplicated `lda #ERR_INVAL / jmp PRC_FAIL_A` tails into `PRC_FAIL_INVAL` (maux patch 0052), restoring `$A3C9` (1055 B free on both, above the 1,024 B floor).
+direct flat kernel ended at `$A3E5` (1027 B free on both at 85ae8ab0); A2-3765's SYS_GETDENTS net +39 B moves it to `$A40C` (988 B free on both); A2-3837 reclaims 67 B by factoring the duplicated `lda #ERR_INVAL / jmp PRC_FAIL_A` tails into `PRC_FAILINVAL` (maux patch 0052), restoring `$A3C9` (1055 B free on both, above the 1,024 B floor).
 
 The A2-3525 build adds kernel patch 0060 (`ksockctl.s` in KSEG for the
 quota-aware socket control ops). A2-3695 measured it rebased onto trunk
