@@ -999,3 +999,75 @@ func TestCloseDrainsQueuedOutput(t *testing.T) {
 		t.Fatalf("close discarded queued output: got %d bytes, want %d", len(got), len(tail))
 	}
 }
+
+// NETGW-01: draining queued output on close must be bounded. Against a
+// peer that never reads, rc must close within closeDrainTimeout (not the
+// 30s WriteTimeout or TCP retransmission time), the writer goroutine must
+// exit (wrActive false), and the peer must see EOF with no bytes delivered
+// past the stall. Both entry orders are covered: writer already blocked in
+// Write when close lands, and close already recorded when serveConn starts.
+func TestCloseDrainStalledPeer(t *testing.T) {
+	for _, entry := range []string{"blocked-writer", "closed-on-entry"} {
+		t.Run(entry, func(t *testing.T) {
+			g := newGW(t, Config{Policy: local})
+			gwEnd, peer := net.Pipe()
+			defer peer.Close()
+			c := &conn{id: 7, pid: 2, tcp: true}
+			c.cond = sync.NewCond(&c.mu)
+			g.conns[7] = c
+			c.mu.Lock()
+			c.out = append(c.out, bytes.Repeat([]byte("x"), 64)...)
+			c.mu.Unlock()
+			start := time.Now()
+			if entry == "blocked-writer" {
+				go g.serveConn(c, gwEnd)
+				time.Sleep(50 * time.Millisecond) // writer blocks on the unread pipe
+			}
+			g.mu.Lock()
+			g.closeLocked(c)
+			g.mu.Unlock()
+			if entry == "closed-on-entry" {
+				go g.serveConn(c, gwEnd)
+			}
+			// Never read: the writer must time out on its own. (Reading here
+			// would unblock the pipe Write and deliver the bytes, which is
+			// the draining-peer case TestCloseDrainsQueuedOutput covers.)
+			// Wait for the writer to become active first (the closed-on-entry
+			// case starts serveConn after closeLocked), then for its exit.
+			for until := time.Now().Add(2 * time.Second); ; {
+				c.mu.Lock()
+				active := c.wrActive
+				c.mu.Unlock()
+				if active {
+					break
+				}
+				if time.Now().After(until) {
+					t.Fatal("writer never became active")
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			deadline := start.Add(2*closeDrainTimeout + 2*time.Second)
+			for {
+				c.mu.Lock()
+				active := c.wrActive
+				c.mu.Unlock()
+				if !active {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("writer goroutine still active after close-drain deadline")
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			if elapsed := time.Since(start); elapsed < closeDrainTimeout-500*time.Millisecond || elapsed > 2*closeDrainTimeout+2*time.Second {
+				t.Fatalf("close drain took %v, want about the %v deadline", elapsed, closeDrainTimeout)
+			}
+			// rc is closed by now: the peer sees EOF and no delivered bytes.
+			peer.SetReadDeadline(time.Now().Add(2 * time.Second))
+			buf := make([]byte, 1)
+			if n, err := peer.Read(buf); n != 0 || err != io.EOF {
+				t.Fatalf("peer read after drain timeout: n=%d err=%v, want 0/EOF", n, err)
+			}
+		})
+	}
+}

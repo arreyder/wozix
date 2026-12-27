@@ -124,6 +124,12 @@ const (
 	PollNval = 1 << 7
 )
 
+// closeDrainTimeout bounds how long a closing connection's writer may
+// spend draining queued output to a peer that has stopped reading
+// (NETGW-01): without it the deferred rc.Close() could hang until TCP
+// retransmission timeout and leak the serveConn/pump goroutines and FD.
+const closeDrainTimeout = 3 * time.Second
+
 // Connection states reported by STATUS.
 const (
 	StateConnecting = 0
@@ -239,7 +245,7 @@ type conn struct {
 	last       time.Time
 	closed     bool
 	closing    bool // closeLocked asked the writer to drain c.out, then close rc
-	wrDone     bool // serveConn's writer goroutine has exited
+	wrActive   bool // serveConn's writer goroutine currently owns rc
 }
 
 // Gateway serves the serial network protocol.
@@ -421,14 +427,23 @@ func (g *Gateway) closeLocked(c *conn) {
 	c.shutWr = true
 	c.closing = true
 	rc := c.remote
-	ready := rc != nil && c.wrDone
+	// NETGW-01: with a live writer, bound the drain: arm a short write
+	// deadline now (also unblocks a Write already in flight); the writer
+	// uses closeDrainTimeout for writes while closing and closes rc when
+	// done or failed, which also ends pump's Read. With no live writer
+	// owning rc, nothing will close it later, so close here.
+	active := rc != nil && c.wrActive
 	c.cond.Broadcast()
 	c.mu.Unlock()
 	if c.cancel != nil {
 		c.cancel()
 	}
-	if ready {
-		rc.Close()
+	if rc != nil {
+		if active {
+			rc.SetWriteDeadline(time.Now().Add(closeDrainTimeout))
+		} else {
+			rc.Close()
+		}
 	}
 }
 
@@ -991,17 +1006,18 @@ func (g *Gateway) serveConn(c *conn, rc net.Conn) {
 		return
 	}
 	c.remote = rc
+	c.wrActive = true
 	if !c.closed {
 		c.state = StateOpen
 	}
 	c.mu.Unlock()
 	defer func() {
 		c.mu.Lock()
-		c.wrDone = true
+		c.wrActive = false
 		closing := c.closing
 		c.cond.Broadcast()
 		c.mu.Unlock()
-		// closeLocked may have seen wrDone=false just before this exit
+		// closeLocked may have seen wrActive=true just before this exit
 		// and left rc to us; it is drained (or failed) by now.
 		if closing {
 			rc.Close()
@@ -1044,8 +1060,16 @@ func (g *Gateway) serveConn(c *conn, rc net.Conn) {
 		// Keep in-flight bytes in the queue until the socket accepts
 		// them so a blocked writer still counts toward the limit.
 		data := c.out
+		closing := c.closing
 		c.mu.Unlock()
-		rc.SetWriteDeadline(time.Now().Add(g.cfg.WriteTimeout))
+		// NETGW-01: a closing drain is bounded by closeDrainTimeout, not
+		// the normal stall timeout, so a peer that never reads cannot
+		// hold this goroutine (and rc, and pump's Read) indefinitely.
+		timeout := g.cfg.WriteTimeout
+		if closing {
+			timeout = closeDrainTimeout
+		}
+		rc.SetWriteDeadline(time.Now().Add(timeout))
 		n, err := rc.Write(data)
 		if err != nil {
 			c.fail(errCode(err))
