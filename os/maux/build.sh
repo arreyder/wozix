@@ -97,6 +97,20 @@ PY
 
 mk() { PATH="$TOOLS/bin:$PATH" make -C "$MAUX" "$@"; }
 
+# gh#47/A2-3933: offline CI vendor cache. Seed locked ProDOS/VALIDATE.PO
+# artifacts from ${A2_VENDOR_CACHE:-/cache/vendor} before make runs its
+# vendor-* targets (vendor-prodos fetches BOTH 2.5 and 2.4, so never set
+# PRODOS_SRC_IMG globally here). The helper verifies every cached file's
+# locked sha256 before an atomic copy and skips a missing cache cleanly.
+seed_vendor_cache() {
+  local dir="$1"
+  [[ -f $dir/dependencies.lock.json ]] || return 0
+  if ! python3 -I -B "$ROOT/scripts/seed-vendor-cache.py" \
+      --maux-tree "$dir" --cache "${A2_VENDOR_CACHE:-/cache/vendor}"; then
+    log "vendor-cache rejected a locked artifact; continuing with upstream vendor fetch"
+  fi
+}
+
 # Local (not upstreamed) patches: third_party/patches/maux/*.patch, applied
 # with `git am` in a separate worktree so the pristine clone keeps
 # reproducing the release. Output: build/disks/maux-patched.po (play image).
@@ -112,17 +126,21 @@ patched() {
     am -q "$ROOT"/third_party/patches/maux/*.patch
   local m=(make -C "$PATCHED")
   link_cached_deps "$PATCHED"
+  seed_vendor_cache "$PATCHED"
   [[ -f $PATCHED/.deps/dependencies.mk ]] || PATH="$TOOLS/bin:$PATH" "${m[@]}" bootstrap-deps TIER=build
   PATH="$TOOLS/bin:$PATH" "${m[@]}" vendor-prodos vendor-merlin image play-image
   # The boot harness uses PT_HOLD below the first ProDOS I/O buffer.
   python3 -I "$ROOT/scripts/check-kernel-budget.py" "$PATCHED"
   mkdir -p "$ROOT/build/disks"
   cp "$PATCHED/build/play.po" "$ROOT/build/disks/maux-patched.po"
+  python3 -I -B "$ROOT/scripts/patched-build-freshness.py" \
+    --root "$ROOT" --patched "$PATCHED" --base-commit "$MAUX_COMMIT" --write-stamp
   log "patched play image: build/disks/maux-patched.po ($(git -C "$PATCHED" log --oneline "$MAUX_COMMIT"..HEAD | wc -l) local patches)"
 }
 
 build() {
   link_cached_deps "$MAUX"
+  seed_vendor_cache "$MAUX"
   [[ -f $MAUX/.deps/dependencies.mk ]] || mk bootstrap-deps TIER=build
   mk check-deps
   mk vendor-prodos vendor-merlin

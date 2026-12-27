@@ -34,6 +34,16 @@ done
 . "$ROOT/scripts/lib/card-summary.sh"
 stage_preflight_env "$ROOT" || exit 1
 
+# A2-3933/A2-3927 feedback: fail closed when third_party/src/maux-patched was
+# seeded from another checkout and its build outputs no longer match this
+# worktree's patch stack. Already-fresh builds only read a tiny stamp file.
+MAUX_TREE="$ROOT/third_party/src/maux-patched"
+if ! python3 -I -B "$ROOT/scripts/patched-build-freshness.py" \
+    --root "$ROOT" --patched "$MAUX_TREE" --check; then
+    echo "workstation: stale third_party/src/maux-patched build; run os/maux/build.sh patched first" >&2
+    exit 1
+fi
+
 # --- required-caller check (extracted by test-harness-failfast-host.sh) ---
 # A2-1441 (A2-1429 feedback): a tool-list edit must not silently drop a
 # required /bin caller.  REQUIRED_CALLERS are always required in the
@@ -219,7 +229,6 @@ done
 # build, sha256, bytes, toolchain, recorded on the card itself.  The
 # post-build check below proves the bytes in /bin are exactly the
 # patched maux-patched build outputs named here.
-MAUX_TREE="$ROOT/third_party/src/maux-patched"
 MAUX_NPATCH=$(ls "$ROOT"/third_party/patches/maux/*.patch | wc -l)
 for t in echo printf; do
     [ -s "$MAUX_TREE/build/$t.bin" ] || {
