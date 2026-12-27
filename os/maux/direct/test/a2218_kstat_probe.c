@@ -30,6 +30,9 @@ static void snap(struct snap *s)
     s->kern = ks.kern_ticks; s->psum = p; s->n = m.count;
 }
 
+/* lsbin/dubin repeat counts: the test needs >= 500 ticks per run and
+ * stable tick-vs-cycle ratios. Raise them if the walks get faster
+ * (GETDENTS took 6 passes under the floor, A2-3857). */
 static int walk_dir(const char *path, int recurse, int do_lstat, unsigned long *files)
 {
     DIR *d = opendir(path);
@@ -77,10 +80,10 @@ int main(int argc, char **argv)
     } else if (!strcmp(mode, "idle")) {
         sleep(30);
     } else if (!strcmp(mode, "lsbin")) {
-        for (i = 0; i < 6; ++i) walk_dir("/bin", 0, 0, &files);
+        for (i = 0; i < 24; ++i) walk_dir("/bin", 0, 0, &files);
     } else if (!strcmp(mode, "dubin")) {
         struct stat st;
-        for (i = 0; i < 6; ++i) {
+        for (i = 0; i < 24; ++i) {
             if (lstat("/bin", &st) == 0) (void)st.st_size;
             walk_dir("/bin", 1, 0, &files);
         }
