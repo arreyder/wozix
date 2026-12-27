@@ -30,8 +30,10 @@ static int wrap = 76;
  * static buffer flushed by write(); each group is decomposed with
  * byte-sized shifts/masks only.  A2-1696 measured buffering alone at
  * −2.2% (rejected); the win here is removing both the per-char stdio
- * call and the 32-bit shift skeleton from the hot loop. */
-static unsigned char ebuf[512];
+ * call and the 32-bit shift skeleton from the hot loop.
+ * A2-3939 (P0-FS-THROUGHPUT-OPT slice 8): encode output buffer
+ * 512 -> 2048 B so one write() covers four kernel blocks. */
+static unsigned char ebuf[2048];
 static unsigned elen;
 static int eerr;
 
@@ -72,7 +74,9 @@ static void emit3(unsigned a, unsigned b, unsigned c)
 
 static int do_encode(int fd)
 {
-    static unsigned char in[1024];
+    /* A2-3939: 2048 B read chunks; kernel serves <=512 B XFER blocks
+     * internally, so one read() amortizes over four blocks. */
+    static unsigned char in[2048];
     unsigned char rem[3];
     int rlen = 0;
     int n, i;
@@ -190,7 +194,11 @@ static void b64dec_build(void)
 
 static int do_decode(int fd, int ignore_garbage)
 {
-    static unsigned char in[512], out[256];
+    /* A2-3939: 2048 B reads.  Output stays 256 B with the 252 B flush:
+     * the flushed-batch size is observable on invalid-input errors
+     * (already-flushed prefix remains, buffered tail is dropped), so
+     * enlarging it would change error-path output. */
+    static unsigned char in[2048], out[256];
     b64dec_build();
     unsigned char q[4];
     int qn = 0, pad = 0, outn = 0;
