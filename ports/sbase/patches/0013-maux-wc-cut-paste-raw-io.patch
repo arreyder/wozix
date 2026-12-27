@@ -55,7 +55,7 @@ card (65C02 Port & Command Promotion Standard):
 +static struct result res[MAXF];
 +static int nres = 0;
 +
-+static unsigned char ibuf[1024];
++static unsigned char ibuf[2048]; /* A2-3895: 1 KiB -> 2 KiB read chunk */
 +static unsigned char obuf[1024];
 +static size_t olen = 0;
 +

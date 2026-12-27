@@ -301,10 +301,11 @@ struct reader {
     int idx;
     int fd;
     int err;
-    /* A2-1763: 256-byte read-ahead.  The old reader issued one read()
+    /* A2-1763: buffered read-ahead.  The old reader issued one read()
      * per 16-byte row (and short reads could split rows further); rows
-     * are now sliced out of one buffered read. */
-    unsigned char buf[256];
+     * are now sliced out of one buffered read.  A2-3895
+     * (P0-FS-THROUGHPUT-OPT Slice 6): 256 B -> 2048 B read-ahead. */
+    unsigned char buf[2048];
     int bpos, blen;
 };
 
@@ -377,7 +378,7 @@ int main(int argc, char *argv[])
         return 0;
     }
     int c;
-    static struct reader r;   /* static: the 256-byte lookahead stays off the soft stack */
+    static struct reader r;   /* static: the 2048-byte lookahead stays off the soft stack */
     unsigned char row[16], prev[16];
     int have_prev = 0, starred = 0;
     unsigned long off = 0, rem_skip;

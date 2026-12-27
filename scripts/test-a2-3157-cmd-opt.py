@@ -91,7 +91,7 @@ EXPECTED = {
     ),
     "wc": (
         16377,
-        "4c2ffc59b7e851f49a786dd29c70318a6d37fd278ad7fd81f3596b7721ec1fb2",
+        "4f5eae0bde6b157079f62beed93fd920f54598b7c6b342fa7782536354d2408c",  # pin-ok: A2-3895 wc ibuf 1024->2048 B (P0-FS-THROUGHPUT-OPT Slice 6)
     ),
 }
 
