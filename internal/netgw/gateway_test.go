@@ -13,6 +13,7 @@ import (
 	"net/netip"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -964,4 +965,37 @@ func TestServeWindowEightLargeReply(t *testing.T) {
 		}
 	}
 	t.Fatalf("stream timed out after %d bytes", len(out))
+}
+
+// A2-3852: CmdWrite acks when bytes queue in c.out, and serveConn's writer
+// drains them asynchronously. A CmdClose that lands before the drain (the
+// guest's DRAINING poll timing out under host load, then net_close) used to
+// close rc at once and discard the queued tail (the 8128/8192 httpd loss).
+// closeLocked must hand rc to the writer, which drains c.out first.
+func TestCloseDrainsQueuedOutput(t *testing.T) {
+	g := newGW(t, Config{Policy: local})
+	gwEnd, peer := net.Pipe()
+	defer peer.Close()
+	c := &conn{id: 7, pid: 2, tcp: true}
+	c.cond = sync.NewCond(&c.mu)
+	g.conns[7] = c
+	tail := bytes.Repeat([]byte("x"), 64) // the lost final frame of an 8 KiB file
+	c.mu.Lock()
+	c.out = append(c.out, tail...)
+	c.mu.Unlock()
+	go g.serveConn(c, gwEnd)
+	// Let the writer take the queue and block on the pipe (nobody reads yet),
+	// then close exactly as CmdClose does, with bytes still queued/in flight.
+	time.Sleep(50 * time.Millisecond)
+	g.mu.Lock()
+	g.closeLocked(c)
+	g.mu.Unlock()
+	peer.SetReadDeadline(time.Now().Add(3 * time.Second))
+	got, err := io.ReadAll(peer)
+	if err != nil {
+		t.Fatalf("reading drained tail: %v (got %d bytes)", err, len(got))
+	}
+	if !bytes.Equal(got, tail) {
+		t.Fatalf("close discarded queued output: got %d bytes, want %d", len(got), len(tail))
+	}
 }

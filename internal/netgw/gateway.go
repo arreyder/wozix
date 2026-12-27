@@ -238,6 +238,8 @@ type conn struct {
 	cancel     context.CancelFunc
 	last       time.Time
 	closed     bool
+	closing    bool // closeLocked asked the writer to drain c.out, then close rc
+	wrDone     bool // serveConn's writer goroutine has exited
 }
 
 // Gateway serves the serial network protocol.
@@ -410,13 +412,22 @@ func (g *Gateway) closeLocked(c *conn) {
 	c.mu.Lock()
 	c.closed = true
 	c.state = StateClosed
+	// A2-3852: CmdWrite acks as soon as bytes queue in c.out, so a close
+	// that lands before serveConn's writer drains the queue (e.g. the
+	// guest's DRAINING poll timing out under host load, then net_close)
+	// must not discard the queued tail. Hand rc to the writer: it writes
+	// c.out, half-closes, then closes rc (see serveConn). If no writer
+	// owns rc (none started, or it already exited after FIN), close here.
+	c.shutWr = true
+	c.closing = true
 	rc := c.remote
+	ready := rc != nil && c.wrDone
 	c.cond.Broadcast()
 	c.mu.Unlock()
 	if c.cancel != nil {
 		c.cancel()
 	}
-	if rc != nil {
+	if ready {
 		rc.Close()
 	}
 }
@@ -974,21 +985,36 @@ func (g *Gateway) runTCP(ctx context.Context, c *conn, addr string) {
 // accepted by a listener) through the shared read/write/poll machinery.
 func (g *Gateway) serveConn(c *conn, rc net.Conn) {
 	c.mu.Lock()
-	if c.closed {
+	if c.closed && len(c.out) == 0 {
 		c.mu.Unlock()
 		rc.Close()
 		return
 	}
-	c.remote, c.state = rc, StateOpen
+	c.remote = rc
+	if !c.closed {
+		c.state = StateOpen
+	}
 	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		c.wrDone = true
+		closing := c.closing
+		c.cond.Broadcast()
+		c.mu.Unlock()
+		// closeLocked may have seen wrDone=false just before this exit
+		// and left rc to us; it is drained (or failed) by now.
+		if closing {
+			rc.Close()
+		}
+	}()
 	go g.pump(c, rc)
 	// writer: drain c.out to the remote; half-close after shutdown
 	for {
 		c.mu.Lock()
-		for len(c.out) == 0 && !c.shutWr && !c.closed && c.errCode == 0 {
+		for len(c.out) == 0 && !c.shutWr && c.errCode == 0 {
 			c.cond.Wait()
 		}
-		if c.closed || c.errCode != 0 {
+		if c.errCode != 0 {
 			c.mu.Unlock()
 			return
 		}
@@ -1005,7 +1031,14 @@ func (g *Gateway) serveConn(c *conn, rc net.Conn) {
 			}
 			c.mu.Lock()
 			c.fin = true
+			closing := c.closing
 			c.mu.Unlock()
+			// A2-3852: closeLocked handed rc to this writer; c.out is
+			// drained and FIN sent, so now close rc itself. Without a
+			// close (plain shutdown) rc stays open for CmdClose to end.
+			if closing {
+				rc.Close()
+			}
 			return
 		}
 		// Keep in-flight bytes in the queue until the socket accepts
