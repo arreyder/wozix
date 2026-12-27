@@ -14,8 +14,9 @@
  * SYS_SIGPEND(15), SYS_FDSTAT(11), SYS_CRED(36), MLI CREAT($C0),
  * GFI($C4), SETPFX($C6)/GETPFX($C7), OPEN($C8), READ($CA), WRITE($CB),
  * CLOSE($CC), FLUSH($CD), SETMARK($CE)/GETMARK($CF),
- * SETEOF($D0)/GETEOF($D1).  Anything else returns carry + $45 and is logged
- * to stderr as "unimplemented syscall".
+ * SETEOF($D0)/GETEOF($D1), native PD_STAT($DE) path/fd/access (22-byte LE
+ * reply, direct POSIX errno).  Anything else returns carry + $45 and is
+ * logged to stderr as "unimplemented syscall".
  *
  * Deterministic fixture hooks (guest paths are normalized absolute,
  * ProDOS-uppercase, slash-collapsed; relative MLI paths resolve against the
@@ -508,6 +509,68 @@ static void do_syscall(void)
         }
         sys_ok();
         return;
+    }
+    case 0xDE: { /* SYS PD_STAT: kind 2 path, 3 fd, 4 access; 22-byte LE out */
+        uint8_t kind = ram[parm];
+        uint16_t a = rdw((uint16_t)(parm + 1));
+        uint16_t b = rdw((uint16_t)(parm + 3));
+        int idx = -1;
+        if (kind != 2 && kind != 3 && kind != 4) {
+            sys_err(22); /* N_EINVAL */
+            return;
+        }
+        if (kind == 2 || kind == 4) {
+            char name[256];
+            if (kind == 4 && (ram[parm + 4] || (ram[parm + 3] & 0xF8))) {
+                sys_err(22);
+                return;
+            }
+            mli_path(a, name, sizeof name);
+            idx = find_file(name);
+            if (idx < 0) {
+                sys_err(2); /* N_ENOENT */
+                return;
+            }
+            if (kind == 4) {
+                uint8_t want = ram[parm + 3] & 7;
+                if ((want & 1) && !files[idx].is_dir) {
+                    sys_err(13); /* N_EACCES: fixture files are non-exec */
+                    return;
+                }
+                sys_ok();
+                return;
+            }
+        } else { /* kind 3: open fd; non-file/tty/pipe keeps legacy fallback */
+            if (a < 3 || a >= MAXFDS || !fds[a].open) {
+                sys_err(22);
+                return;
+            }
+            idx = fds[a].fileidx;
+        }
+        {
+            File *f = &files[idx];
+            uint16_t mode = f->is_dir ? 0x41ED : 0x81A4;
+            uint32_t size = f->is_dir ? 0 : (uint32_t)f->len;
+            uint16_t blocks = size ? (uint16_t)((size + 511) >> 9) : 1;
+            if (b < 0x200 || b >= 0xC000 || b + 22 > 0xC000) {
+                sys_err(22);
+                return;
+            }
+            memset(ram + b, 0, 22);
+            wrw(b, (uint16_t)(idx + 1));
+            wrw((uint16_t)(b + 2), mode);
+            wrw((uint16_t)(b + 4), cred_uid);
+            wrw((uint16_t)(b + 6), cred_gid);
+            wrw((uint16_t)(b + 8), f->is_dir ? 2 : 1);
+            ram[b + 10] = (uint8_t)size;
+            ram[b + 11] = (uint8_t)(size >> 8);
+            ram[b + 12] = (uint8_t)(size >> 16);
+            ram[b + 13] = (uint8_t)(size >> 24);
+            wrw((uint16_t)(b + 14), blocks);
+            wrw((uint16_t)(b + 20), 0); /* Minix dev = 0 */
+            sys_ok();
+            return;
+        }
     }
     case 0xCA: { /* SYS_READ */
         uint8_t fd = ram[parm + 1];

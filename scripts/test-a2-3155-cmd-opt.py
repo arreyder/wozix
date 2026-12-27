@@ -60,7 +60,8 @@ EXPECTED = {
     "dirname": (1463, "fb20d64bf3d5b92dc8def2495b522ba6db8b559184d377dbc6eeefde6b705ccc"),
     "basename": (1533, "822df43ed26c4334dd2d1837dbb26990146ec2f13e2ad99d98fac1e1488393cc"),
     "realpath": (2471, "93de3c58ac263ac7c333e1ae9547f3cc5e957b6788ff22f9f6177dcec9fa43b2"),
-    "readlink": (6379, "bca4f004152441491eff17a64c98aa0a6a2342f4387cdc1bac98d7f71ccd5dea"),
+    # pin-ok: A2-3894 stat.c directory-size fix rebuilt readlink (A2-3907); behavior model unchanged.
+    "readlink": (6496, "82e99784a6ac1d1d6df641bc0cba68d422415a2fcfc74072e6fcd4764f5dcda0"),  # pin-ok: A2-3907 exact-head provenance refresh
 }
 BUILD_PATHS = {
     "dirname": ROOT / "third_party" / "src" / "maux-patched" / "build" / "dirname.bin",

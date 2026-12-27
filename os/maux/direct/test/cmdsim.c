@@ -17,8 +17,9 @@
  * SYS_CREAT($C0), SYS_GFI($C4, access/file_type/blocks fields),
  * SYS_SETPFX($C6)/GETPFX($C7), SYS_OPEN($C8), SYS_READ($CA),
  * SYS_WRITE($CB), SYS_CLOSE($CC), SYS_FLUSH($CD), SYS_SETMARK($CE),
- * SYS_GETMARK($CF), SYS_SETEOF($D0), SYS_GETEOF($D1). Anything else returns
- * carry + $45 and is logged to stderr.
+ * SYS_GETMARK($CF), SYS_SETEOF($D0), SYS_GETEOF($D1), native
+ * PD_STAT($DE) path/fd/access (22-byte LE reply, direct POSIX errno).
+ * Anything else returns carry + $45 and is logged to stderr.
  *
  * Usage: cmdsim BIN STDINFILE|- STDOUTFILE STDERRFILE MAXCYCLES \
  *              --arg A1 [--arg A2 ...] \
@@ -352,6 +353,47 @@ static void do_syscall(void) {
         else if (y == 0xD0) { size_t n = rd24(parm + 2); file_reserve(f, 0); if (n > f->cap) { f->cap = n + 64; f->data = xrealloc(f->data, f->cap); } if (n > f->len) memset(f->data + f->len, 0, n - f->len); f->len = n; }
         else { wr24(parm + 2, (uint32_t)f->len); if (getenv("CMDSIM_TRACE")) fprintf(stderr, "GETEOF fd=%u len=%zu -> %02X %02X %02X\n", fd, f->len, ram[parm+2], ram[parm+3], ram[parm+4]); }
         sys_ok(); return;
+    }
+    case 0xDE: { /* SYS PD_STAT: kind 2 path, 3 fd, 4 access; 22-byte LE out */
+        uint8_t kind = ram[parm];
+        uint16_t a = rdw(parm + 1);
+        uint16_t b = rdw(parm + 3);
+        int idx = -1;
+        if (kind != 2 && kind != 3 && kind != 4) { sys_err(22); return; }
+        if (kind == 2 || kind == 4) {
+            char name[64];
+            if (kind == 4 && (ram[parm + 4] || (ram[parm + 3] & 0xF8))) { sys_err(22); return; }
+            mli_path(a, name, sizeof name);
+            idx = find_file(name);
+            if (idx < 0) { sys_err(2); return; } /* N_ENOENT */
+            if (kind == 4) {
+                uint8_t want = ram[parm + 3] & 7;
+                if ((want & 1) && !files[idx].is_dir) { sys_err(13); return; }
+                sys_ok(); return;
+            }
+        } else { /* kind 3: open fd; non-file/tty/pipe keeps legacy fallback */
+            if (a < 3 || a >= MAXFDS || !fds[a].open) { sys_err(22); return; }
+            idx = fds[a].fileidx;
+        }
+        {
+            File *f = &files[idx];
+            uint16_t mode = f->is_dir ? 0x41ED : 0x81A4;
+            uint32_t size = f->is_dir ? 0 : (uint32_t)f->len;
+            uint16_t blocks = size ? (uint16_t)((size + 511) >> 9)
+                                   : (uint16_t)(f->blks_ovr >= 0 ? f->blks_ovr : 1);
+            if (b < 0x200 || b >= 0xC000 || b + 22 > 0xC000) { sys_err(22); return; }
+            memset(ram + b, 0, 22);
+            wrw(b, (uint16_t)(idx + 1));
+            wrw((uint16_t)(b + 2), mode);
+            wrw((uint16_t)(b + 8), f->is_dir ? 2 : 1);
+            ram[b + 10] = (uint8_t)size;
+            ram[b + 11] = (uint8_t)(size >> 8);
+            ram[b + 12] = (uint8_t)(size >> 16);
+            ram[b + 13] = (uint8_t)(size >> 24);
+            wrw((uint16_t)(b + 14), blocks);
+            wrw((uint16_t)(b + 20), 0); /* Minix dev = 0 */
+            sys_ok(); return;
+        }
     }
     case 0xCA: { /* SYS_READ */
         uint8_t fd = ram[parm + 1];

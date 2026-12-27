@@ -82,8 +82,8 @@ EXPECTED = {
         "37bc7784222c16fe291960b1a8054f0bb2c83f2e91d6a8663116c7e34449e887",
     ),
     "tail": (
-        18159,
-        "6a3a8c9eb036ab50b7b983479cfb7b35f032253168006f9ba8017236895fdb96",  # pin-ok: deterministic SOURCE_DATE_EPOCH card build; sbase tail promoted by A2-3093/A2-3356/A2-3452
+        19493,
+        "0286f03a72e269ef9638dd5995734293a2301780ad8e7aca8d7a4244bd112a07",  # pin-ok: A2-3907 follow-up PD_STAT stat.c/layout pin; deterministic SOURCE_DATE_EPOCH card build; sbase tail promoted by A2-3093/A2-3356/A2-3452
     ),
     "nl": (
         6493,
