@@ -170,8 +170,12 @@ $(MAUX_SDK)/maux.lib: $(MAUX_SDK_SRC) Makefile
 	$(TC)/cc65/bin/ar65 d $@.tmp chdir.o getcwd.o mkdir.o rmdir.o rename.o unlink.o signal.o raise.o strerror.o system.o creat.o
 	for s in crt0 mainargs maux; do \
 	  $(TC)/cc65/bin/ca65 -g --cpu 65SC02 -I $(TC)/cc65/share/cc65/asminc -o $(MAUX_SDK)/obj/$$s.o sdk/maux/cc65/$$s.s || exit 1; done
+	# A2-3850: dir.c carries the $DC reader; cc65 -Oi inlining pushed the
+	# tight cposix2 image 2072 B over MAIN. Compile dir.c with -O only;
+	# all other SDK modules keep the existing -Oirs flags.
 	for c in $(MAUX_SDK_C); do \
-	  $(TC)/cc65/bin/cc65 -t none --cpu 65SC02 -Oirs $(MAUX_CC65_INC) -o $(MAUX_SDK)/obj/$$c.s sdk/maux/common/$$c.c || exit 1; \
+	  opt="-Oirs"; [ "$$c" = dir ] && opt="-O"; \
+	  $(TC)/cc65/bin/cc65 -t none --cpu 65SC02 $$opt $(MAUX_CC65_INC) -o $(MAUX_SDK)/obj/$$c.s sdk/maux/common/$$c.c || exit 1; \
 	  $(TC)/cc65/bin/ca65 -g --cpu 65SC02 -o $(MAUX_SDK)/obj/$$c.o $(MAUX_SDK)/obj/$$c.s || exit 1; done
 	cd $(MAUX_SDK)/obj && $(TC)/cc65/bin/ar65 r $@.tmp crt0.o mainargs.o maux.o $(addsuffix .o,$(MAUX_SDK_C))
 	mv $@.tmp $@
