@@ -12,6 +12,8 @@ BULK_MODE for the IRQ handler, so the longer window is not a masked run
 (the A2-1003 128-byte chunk limit applies to the ROM COPYIN/COPYOUT
 fallback, which still chunks at RW_CHUNK and passes A=0).  Zero-length
 gap calls now pass A=0 explicitly.
+The copied length's high byte is held in the ignored ctx low byte
+(rc2, caller-saved), not a callee-saved imaginary register.
 
 --- a/os/maux/vfs/b59stub.s
 +++ b/os/maux/vfs/b59stub.s
@@ -28,6 +30,35 @@ gap calls now pass A=0 explicitly.
  ;
  ; llvm-mos C ABI (vfs_disp.h, A2-557/A2-563):
  ;   int b59_copy_in (void *ctx, void *dst_b59, uint16_t guest_src, uint16_t len);
+@@ -16,9 +18,9 @@
+ ;   int b59_write_blk512(void *ctx, uint32_t blk, const uint8_t *buf);
+ ;       ctx rc2:rc3 (ignored), blk A (lo), X, rc4, rc5 (hi), buf rc6:rc7
+ ;   return A:X = 0 ok, 1 fault/error (nothing copied on a range fault).
+-; Clobbers A, X, Y and rc4..rc19 (caller-saved in the llvm-mos ABI; the
+-; copy hooks leave rc4..rc7 intact, the block hooks reuse them).
+-; Preserves rc0/rc1, rc2/rc3, rc20..rc31, K_CPY_PROC..K_CPY_ERR ($F7-$FC),
++; Clobbers A, X, Y, rc2 and rc4..rc19 (caller-saved in the llvm-mos ABI;
++; the copy hooks leave rc4..rc7 intact, the block hooks reuse them).
++; Preserves rc0/rc1, rc3, rc20..rc31, K_CPY_PROC..K_CPY_ERR ($F7-$FC),
+ ; I and D, and leaves $C073=59 with RAMRD=RAMWRT=aux.
+ ; Ranges: guest and Bank-59 pointers must satisfy $0200 <= p and
+ ; p + len <= $C000 (no wrap); block numbers must fit 24 bits.
+@@ -27,6 +29,7 @@
+         .set ZR5, 0x05
+         .set ZR6, 0x06
+         .set ZR7, 0x07
++        .set ZR2, 0x02          ; scratch (ignored ctx low byte)
+         .set ZR8, 0x08          ; Main pointer / block lo (read by up_sp_*)
+         .set ZR9, 0x09          ;              / block mid
+         .set ZR10, 0x0a         ; Bank-59 ptr  / block hi
+@@ -35,7 +38,6 @@
+         .set ZR13, 0x0d
+         .set ZR14, 0x0e         ; P1 vector index
+         .set ZR15, 0x0f         ; bytes in this chunk
+-        .set ZR16, 0x10         ; scratch
+         .set ZR17, 0x11         ; saved block (write path)
+         .set ZR18, 0x12
+         .set ZR19, 0x13
 @@ -73,6 +75,7 @@
          lda     K_CPY_ERR
          pha
@@ -57,13 +88,13 @@ gap calls now pass A=0 explicitly.
 +5:      sta     K_CPY_LEN
          sta     ZR15
 -        lda     ZR8
-+        stz     ZR16
++        stz     ZR2
 +        bra     6f
 +2:      lda     ZR12            ; full remaining length: low in K_CPY_LEN/ZR15,
-+        sta     K_CPY_LEN       ; high in A at the call and ZR16 here
++        sta     K_CPY_LEN       ; high in A at the call and ZR2 here
 +        sta     ZR15
 +        lda     ZR13
-+        sta     ZR16
++        sta     ZR2
 +6:      lda     ZR8
          sta     K_CPY_MAIN
          lda     ZR9
@@ -72,7 +103,7 @@ gap calls now pass A=0 explicitly.
          sta     K_CPY_PROC
          lda     ZR11
          sta     K_CPY_PROC+1
-+        lda     ZR16
++        lda     ZR2
          ldx     ZR14
          jsr     P1_MAINCALL     ; gap, then one COPYIN/COPYOUT window
          lda     K_CPY_ERR
@@ -86,7 +117,7 @@ gap calls now pass A=0 explicitly.
 -        inc     ZR9
 -6:      clc
 +        lda     ZR9
-+        adc     ZR16
++        adc     ZR2
 +        sta     ZR9
 +        clc
          lda     ZR10
@@ -96,7 +127,7 @@ gap calls now pass A=0 explicitly.
 -        inc     ZR11
 -7:      sec
 +        lda     ZR11
-+        adc     ZR16
++        adc     ZR2
 +        sta     ZR11
 +        sec
          lda     ZR12
@@ -108,7 +139,7 @@ gap calls now pass A=0 explicitly.
 -        ora     ZR13
 -        bne     2b
 +        lda     ZR13
-+        sbc     ZR16
++        sbc     ZR2
 +        sta     ZR13
 +        ora     ZR12
 +        bne     3b              ; ROM fallback loops; fast path is done
@@ -136,4 +167,21 @@ gap calls now pass A=0 explicitly.
 +        bne     7b
          tya
          ldx     #0
+         rts
+@@ -185,14 +202,14 @@
+         lda     0,x
+         clc
+         adc     ZR12
+-        sta     ZR16
++        sta     ZR2
+         lda     1,x
+         adc     ZR13
+         bcs     1f
+         cmp     #0xc0
+         bcc     2f
+         bne     1f
+-        lda     ZR16
++        lda     ZR2
+         bne     1f
+ 2:      clc
          rts
