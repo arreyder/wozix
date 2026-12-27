@@ -12,7 +12,7 @@
  * setters).  C tools get the libc startup wrapper that clears bit 7 of argv;
  * BANK_ID ($FF2E) defaults to 1 (a spawned process, so getpid() is 1).
  *
- * Implemented calls: SYS_EXIT(2), SYS_PSTAT(6), SYS_CLOCK(7), SYS_DUP2(9),
+ * Implemented calls: SYS_EXIT(2), SYS_BRK(5), SYS_PSTAT(6), SYS_CLOCK(7), SYS_DUP2(9),
  * SYS_TICK(10), SYS_FDSTAT(11), SYS_TTYGEO(12), SYS_SIGNAL(14),
  * SYS_SIGPEND(15), SYS_TTYMODE(16), SYS_SLPUNTIL(26), SYS_NET(28),
  * SYS_KSTAT(29), SYS_POLL(30), MLI CREAT($C0), UNLINK($C1), GFI($C4),
@@ -85,6 +85,7 @@
 #define MAXARGS 64
 #define MAXERRRULES 16
 #define ERR_EOF 0x4C
+#define ERR_NOMEM 0xE0
 #define ERR_INVAL 0xE1
 #define FD_DEV_BASE 0x80
 
@@ -274,6 +275,7 @@ static void file_need(File *f, size_t need)
 
 static uint8_t ret_a, ret_x;
 static int ret_carry;
+static uint16_t brk_page;   /* SYS_BRK: break in 256-byte pages (0 = unset) */
 static void sys_ok(void)
 {
     ret_a = 0;
@@ -339,6 +341,27 @@ static void do_syscall(void)
             logline("w5100_final mr=%02X ar0=%02X ar1=%02X ptr=%04X",
                     w5100_regs[0], w5100_regs[1], w5100_regs[2], w5100_ptr);
         return;
+    case 5: { /* SYS_BRK (A2-3934): value(2), mode(1); mode 0 = SET
+                 address, nonzero = GROW by count. Break is page-granular;
+                 success writes the OLD break back over [0..1]. */
+        uint16_t val = rdw(parm);
+        uint8_t mode = ram[parm + 2];
+        uint16_t old = brk_page;
+        uint16_t pg = (uint16_t)(val >> 8);
+        if (val & 0xFF)             /* round bytes up to a page */
+            pg++;
+        if (mode) {
+            if (!old) { sys_err(ERR_INVAL); return; }
+            pg = (uint16_t)(old + pg);
+        }
+        if (pg < (LOAD_BASE >> 8)) { sys_err(ERR_INVAL); return; }
+        if (pg > 0xBF) { sys_err(ERR_NOMEM); return; }
+        brk_page = pg;
+        ram[parm] = 0;
+        ram[parm + 1] = (uint8_t)old;
+        sys_ok();
+        return;
+    }
     case 6: { /* SYS_PSTAT: normal record, mode1 fail, or mode2 path tag */
         uint8_t op = ram[parm];
         uint16_t dst = rdw((uint16_t)(parm + 1));
