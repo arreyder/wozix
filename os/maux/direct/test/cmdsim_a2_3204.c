@@ -348,6 +348,13 @@ static void do_syscall(void) {
         else { wr24(parm + 2, (uint32_t)f->len); if (getenv("CMDSIM_TRACE")) fprintf(stderr, "GETEOF fd=%u len=%zu -> %02X %02X %02X\n", fd, f->len, ram[parm+2], ram[parm+3], ram[parm+4]); }
         sys_ok(); return;
     }
+    case 0xDE: { /* SYS PD_STAT: unsupported in this harness; 0xE2 makes the
+                     SDK fall back to the legacy GFI stat/access paths that
+                     the A2-3866 oracle models (incl. the gfi access-byte
+                     quirk). Donor harnesses 3155/3157 implement it fully. */
+        sys_err(0xE2);
+        return;
+    }
     case 0xCA: { /* SYS_READ */
         uint8_t fd = ram[parm + 1];
         uint16_t buf = rdw(parm + 2);

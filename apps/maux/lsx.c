@@ -234,7 +234,7 @@ static int slurp(const char *path, char *buf, int cap)
 
 /* A2-2085: the one "lsx: <what> '<path>'" diagnostic (flushes stdout first,
  * sets rc 1); seven call sites used to spell it out inline. */
-static void lx_diag(const char *what, const char *path)
+__attribute__((noinline)) static void lx_diag(const char *what, const char *path)
 {
     lx_flush();
     tf_puts(2, what);

@@ -705,6 +705,13 @@ static void do_syscall(void)
         sys_ok();
         return;
     }
+    case 0xDE: { /* SYS PD_STAT: unsupported in this harness; 0xE2 makes the
+                     SDK fall back to the legacy GFI stat/access paths that
+                     the A2-3866 oracle models (incl. the gfi access-byte
+                     quirk). Donor harnesses 3155/3157 implement it fully. */
+        sys_err(0xE2);
+        return;
+    }
     case 0xCA: { /* SYS_READ */
         uint8_t fd = ram[parm + 1];
         uint16_t buf = rdw((uint16_t)(parm + 2));

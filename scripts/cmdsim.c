@@ -474,15 +474,14 @@ static void do_syscall(void) {
                 sys_ok(); return;
             }
         } else { /* kind 3: open fd; non-file/tty/pipe keeps legacy fallback */
-            if (a < 3 || a >= MAXFDS || !fds[a].open) { sys_err(22); return; }
+            if (a < 3 || a >= MAXFDS || !fds[a].open) { sys_err(9); return; } /* N_EBADF */
             idx = fds[a].fileidx;
         }
         {
             File *f = &files[idx];
             uint16_t mode = f->is_dir ? 0x41ED : 0x81A4;
             uint32_t size = f->is_dir ? 0 : (uint32_t)f->len;
-            uint16_t blocks = size ? (uint16_t)((size + 511) >> 9)
-                                   : (uint16_t)(f->blks_ovr >= 0 ? f->blks_ovr : 1);
+            uint16_t blocks = (uint16_t)(f->blks_ovr >= 0 ? f->blks_ovr : (size ? (uint16_t)((size + 511) >> 9) : 1));
             if (b < 0x200 || b >= 0xC000 || b + 22 > 0xC000) { sys_err(22); return; }
             memset(ram + b, 0, 22);
             wrw(b, (uint16_t)(idx + 1));
