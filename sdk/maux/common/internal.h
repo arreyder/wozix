@@ -76,7 +76,9 @@ void maux_env_sync_cc65(void);
  * Replies are direct POSIX errno values (not ProDOS codes) for kernels
  * that implement 0xDE; unsupported codes fall back to the legacy MLI
  * path. Out is 22 bytes LE: ino u16, mode u16, uid u16, gid u16,
- * nlink u16, size u32, blocks u16, mtime u32, dev u16. */
+ * nlink u16, size u32, blocks u16, mtime u32, dev u16. Consumed by the
+ * LLVM-MOS SDK path only: cc65 keeps the legacy MLI stat/fstat/access
+ * path to preserve ld65 whole-object image size (cposix2 MAIN margin). */
 #define MLI_STAT       0xDE
 #define PD_STAT_PATH   2
 #define PD_STAT_REF    3

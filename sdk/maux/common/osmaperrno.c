@@ -69,49 +69,26 @@ unsigned char maux_oserror(void)
     return OSERROR;
 }
 
-/* A2-3860: native opcodes (PD_STAT 0xDE) return direct POSIX errno values
- * (see pdos.h). Unsupportable/unsupported markers mean "try the legacy MLI
- * path" (stock ProDOS bad command $01, old kernel unwired $E6, ERR_INVAL
- * $E1, ERR_NOSYS $E2, legacy $53). */
+#ifndef __CC65__
+/* A2-3860: PD_STAT (0xDE) is the Slice-1 native opcode with direct POSIX
+ * errno values (see pdos.h). Other opcodes keep ProDOS codes. Unsupported
+ * markers mean "try the legacy MLI path" (stock ProDOS bad command $01,
+ * old kernel unwired $E6, ERR_INVAL $E1, ERR_NOSYS $E2, legacy $53).
+ * The LLVM-MOS SDK path uses these; cc65 keeps the legacy MLI stat/fstat/
+ * access path and its byte-identical osmaperrno.o (see stat.c). */
 int maux_native_unsupported(unsigned char e)
 {
     return e == 0x01 || e == 0x04 || e == 0x53 ||
            e == 0xE1 || e == 0xE2 || e == 0xE6;
 }
 
-#ifdef __CC65__
-static int native_errno(unsigned char e)
-{
-    switch (e) {
-    case 1: return EPERM;
-    case 2: return ENOENT;
-    case 5: return EIO;
-    case 9: return EBADF;
-    case 13: return EACCES;
-    case 16: return EBUSY;
-    case 17: return EEXIST;
-    case 19: return ENODEV;
-    case 20: return ENOTDIR;
-    case 21: return EISDIR;
-    case 22: return EINVAL;
-    case 24: return EMFILE;
-    case 28: return ENOSPC;
-    case 30: return EROFS;
-    case 38: return ENOSYS;
-    case 39: return ENOTEMPTY;
-    default: return EIO;
-    }
-}
-#else
 #define native_errno(e) ((int)(e))
-#endif
 
-#ifndef __CC65__
 __attribute__((noinline))
-#endif
 int maux_native_fail(unsigned char e)
 {
     OSERROR = e;
     errno = native_errno(e);
     return -1;
 }
+#endif

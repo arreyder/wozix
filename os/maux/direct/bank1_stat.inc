@@ -39,7 +39,11 @@ b1_stat:
         bcc     @path_xok
         jmp     @p_fail
 @path_xok: jmp   @real
-@ref:    lda     K_PRC_PARM+1
+@ref:    lda     K_PRC_PARM+2
+        beq     @ref_lo
+        lda     #9              ; EBADF: fd is 16-bit, high byte must be 0
+        jmp     K_PRC_FAIL_A
+@ref_lo: lda    K_PRC_PARM+1
         sta     K_P_FD
         jsr     K_PRC_CUR_FDOBJ
         bcc     @obj_ok

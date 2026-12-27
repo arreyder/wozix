@@ -16,7 +16,7 @@ bank claim against this table:
 
 | Apple hardware | Softswitch | RDLCBNK2 ($C011) bit 7 | Kernel symbol | Direct-build contents |
 |---|---|---|---|---|
-| **Bank 1** | $C08B (read RAM + write enable) | 0 | `LCBANK2_RAM` | `B1_CALL` island $D000-$DA8B (2,700 B loaded, A2-1085/1090 + A2-3860 `PD_STAT` broker; 1,107 instructions); 1,396 B free |
+| **Bank 1** | $C08B (read RAM + write enable) | 0 | `LCBANK2_RAM` | `B1_CALL` island $D000-$DA95 (2,710 B loaded, A2-1085/1090 + A2-3860 `PD_STAT` broker; 1,111 instructions); 1,386 B free |
 | **Bank 2** | $C083 (read RAM + write enable) | 1 | `LCBANK1_RAM` | LSEG2 $D000-$D3FF, KSEG $D400-$DFFF |
 
 $C082 selects ROM, write-protected, bank 2. The A2-1077 bank-bit probe
@@ -31,8 +31,9 @@ as the reserve for **≈2,387 B** of cold flat code, with 15-byte flat
 stubs keeping the current symbol addresses. A2-1085/A2-1090 spent
 **2,270 B** of it on the island (the A2K1 `lcb1:` record and the
 `B1_CALL` byte gate are landed, not future work); A2-3860's `PD_STAT`
-broker adds 430 B (2,700 B loaded, 1,107 instructions), so **1,396 B
-remain free** as measured by `check-banked-kernel-abi.py`. The
+broker adds 430 B and A2-3886's fd high-byte guard adds 10 B (2,710 B
+loaded, 1,111 instructions), so **1,386 B remain free** as measured by
+`check-banked-kernel-abi.py`. The
 audit summary is in the
 [optimization playbook](maux-optimization-playbook.md).
 
@@ -44,10 +45,10 @@ PRC_FDSTAT), the `procpool.s` code (POOL_INIT/POOL_ADDBANK/POOL_SYSCALL/
 POOL_CHK/RANGE/RANGES/RD/WR/CP/GO/STATOP/RELEASE; the POOL_N/BANK/OWNER/T/ST
 data stays flat), `procsig2.s` (PRC_SIGNAL, PRC_SIGPEND, PRC_SIG_DSP), the
 IRQ-clean `procsig.s` subset (PRC_SIG_TST, PRC_SIG_ZRO, PRC_SIG_INH) and
-PRC_PSTAT and the A2-3860 `PRC_STAT` broker, assembled separately at
+PRC_PSTAT and the A2-3860 `b1_stat` broker (`PRC_STAT` flat stub), assembled separately at
 $D000 (`os/maux/direct/bank1.s` + `bank1.cfg` +
 `bank1_pool.inc`/`bank1_sig.inc`/`bank1_pstat.inc`/`bank1_stat.inc`,
-2,700 B)
+2,710 B)
 and staged by a2boot's `lcb1:` record (A2K1 v2/v3; v3 only changes the aux
 bank bytes): the `has_lc` probe runs first, the loader latches $C08B with
 reads, restores $C082 before the next sector read and before the jump, and
@@ -74,10 +75,11 @@ image, so `/boot/maux.old` rollback stays clean. The kernel reaches the island t
 
 `inc/direct.equ` pins the sixteen vectors (B1_DUP2_SET/B1_DUP2/B1_FDSTAT =
 $D000/$D003/$D006 through B1_STAT = $D02D, after B1_SIG_DSP = $D01E);
-the `PD_STAT` broker validates the 6-byte wire parm block, resolves
-maux fds through the open-file table for descriptor-backed `fstat()`,
-enforces the 22-byte reply bounds, rides the existing `PMLI_ST_CALL`
-`SYS_STAT` lane, and returns direct POSIX errno values.
+the `PD_STAT` broker validates the 6-byte wire parm block and rejects a
+nonzero fd high byte with EBADF, resolves maux fds through the open-file
+table for descriptor-backed `fstat()`, enforces the 22-byte reply bounds,
+rides the existing `PMLI_ST_CALL` `SYS_STAT` lane, and returns direct POSIX
+errno values.
 `check-bank1-map.py` checks both ends of that contract, the stubs, the
 A2K1 record, the callers and the probe order (with negative controls);
 `check-banked-kernel-abi.py` checks B1_CALL's byte sequence, audits the
@@ -109,7 +111,7 @@ of both the limit and the caller's stack and IRQ paths.
 | LSEG, main low RAM | $1300 | $1A64 | $1B00 | 156 |
 | LSEG2, LC Bank 2 | $D000 | $D307 | $D400 | 249 |
 | KSEG, LC Bank 2 (`kdevblk.s`, `kstmask.s`, `ksockctl.s`) | $D400 | $DFB8 | $E000 | 72 |
-| Bank 1 island, LC Bank 1 (A2-1085/1090 + A2-3860) | $D000 | $DA8C | $E000 | 1,396 |
+| Bank 1 island, LC Bank 1 (A2-1085/1090 + A2-3860) | $D000 | $DA96 | $E000 | 1,386 |
 | __init, transient main | $A800 | $B3E2 | $B400 | 29 |
 | High kernel ZP | $D0 | $100 | 48 bytes | 3 |
 
@@ -188,12 +190,12 @@ back to main. The bank saves $00–1F at $BCB0, uses the linker mailbox
 at $BCD0 and a downward software stack gated to 800 B at $BCE0–BFFF
 (top $C000; the fixed page occupies the 224 B below the gate floor). The caller's
 mailbox is main $BF10. Account separately for copy scratch $F7–FC.
-The linked Bank-59 image ends at `$BC1A` in the merged `--tmpfs` build
-(150 B below the fixed page `$BCB0`) and at `$B95E` in the plain build
-(850 B below). A2-3860's native `PD_STAT` (`0xDE`) adds 1,314 B
-`--tmpfs` / 722 B plain (`b59.bin` 44,580 B `--tmpfs` / 43,916 B
-plain; `bulkio.lc` 253 B `--tmpfs` / 240 B plain, 3 B free in its LC
-page) and moves `pd`'s low byte to `$70` `--tmpfs` / `$B4` plain; before
+The linked Bank-59 image ends at `$BBBC` in the merged `--tmpfs` build
+(244 B below the fixed page `$BCB0`) and at `$B8FA` in the plain build
+(950 B below). A2-3860's native `PD_STAT` (`0xDE`) plus A2-3886's
+packed wire reply adds 1,220 B `--tmpfs` / 622 B plain (`b59.bin` 44,486 B
+`--tmpfs` / 43,816 B plain; `bulkio.lc` 253 B `--tmpfs` / 240 B plain,
+3 B free in its LC page) and moves `pd`'s low byte to `$12` `--tmpfs` / `$50` plain; before
 it, A2-3826's 16-bit `vfs_copy` batching window added 29 B on both
 variants and moved `pd`'s low byte to `$4E` `--tmpfs` / `$E2` plain
 (`b59.bin` 43,266 B / 43,194 B; `bulkio.lc` 253 B / 240 B). The

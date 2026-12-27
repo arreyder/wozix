@@ -22,6 +22,11 @@
  * no $FF at +17 (tmpfs, "/dev", an older kernel, ProDOS) the mode stays
  * fill()'s access-byte synthesis. */
 static unsigned char gfi[20];
+/* A2-3860: native PD_STAT (0xDE) is LLVM-MOS only. ld65 links whole
+ * objects, so this parse pushed cposix2's cc65 image 1149 B over MAIN;
+ * cc65 keeps the exact legacy MLI stat/fstat path (same reason
+ * maux_lstat_type below is LLVM-only). */
+#ifndef __CC65__
 static unsigned char st_parm[6];
 static unsigned char st_buf[PD_STAT_LEN];
 
@@ -79,6 +84,7 @@ static unsigned char native_stat(unsigned char kind, unsigned a, struct stat *st
         native_fill(st, st_buf);
     return e;
 }
+#endif
 
 static void fill(struct stat *st, unsigned char access, unsigned char type,
                  unsigned char storage)
@@ -105,6 +111,71 @@ static unsigned long eof3(const unsigned char *p)
     return p[0] | ((unsigned)p[1] << 8) | ((unsigned long)p[2] << 16);
 }
 
+/* cc65 legacy path (see the LLVM-only note above). */
+#ifdef __CC65__
+int stat(const char *path, struct stat *st)
+{
+    unsigned char e;
+    memset(st, 0, sizeof *st);
+    if ((e = maux_mkpath(maux_path, path)) != 0)
+        return maux_fail(e);
+    gfi[0] = 12;
+    gfi[1] = (unsigned char)(unsigned)maux_path;
+    gfi[2] = (unsigned)maux_path >> 8;
+    if ((e = maux_syscall(MLI_GETINFO, gfi)) != 0)
+        return maux_fail(e);
+    fill(st, gfi[3], gfi[4], gfi[7]);
+    st->st_auxtype = gfi[5] | (gfi[6] << 8);
+    st->st_blocks = gfi[8] | (gfi[9] << 8);
+    st->st_mtime = st->st_atime = maux_prodos_time(gfi[10] | (gfi[11] << 8), gfi[12] | (gfi[13] << 8));
+    if (gfi[17] == 0xFF) {          /* the EOF is there */
+        st->st_ctime = st->st_mtime;
+        st->st_mode = (mode_t)(gfi[18] | ((unsigned)gfi[19] << 8));  /* A2-2800 */
+    } else {
+        st->st_ctime = maux_prodos_time(gfi[14] | (gfi[15] << 8),
+                                        gfi[16] | (gfi[17] << 8));
+    }
+    if (gfi[7] == 0x0F)             /* volume: st_size stays 0 */
+        return 0;
+    if (gfi[7] == 0x0D) {           /* subdirectory (A2-2119) */
+        /* st_size from GET_FILE_INFO alone: `blocks` is the Minix inode
+         * size rounded up to 512-byte ProDOS blocks, i.e. size << 9.
+         * A2-2510: the plain C shift keeps cc65 from emitting byte-write
+         * pointer arithmetic (~130 B of MAIN in every cc65 stat() caller;
+         * the shift helper is 12 B and shared).  No OPEN+GET_EOF+CLOSE:
+         * that made the VFS walk every entry to count the synthesized
+         * ProDOS listing (1.12 M cycles for the 216-entry /bin).  Legacy
+         * ProDOS OPEN+READ on a directory still synthesizes
+         * byte-for-byte. */
+        unsigned blk = (unsigned)gfi[8] | ((unsigned)gfi[9] << 8);
+        st->st_size = (unsigned long)blk << 9;
+        return 0;
+    }
+    if (gfi[17] != 0xFF) {
+        /* no EOF from the kernel: OPEN + GET_EOF + CLOSE (read intent,
+         * as maux's find -size).  The lists reuse gfi, whose fields are
+         * read by now: OPEN at +3 (ref at +8), GET_EOF and CLOSE at +12,
+         * so GET_EOF leaves the EOF at +14 just where the kernel puts it
+         * (0 if OPEN or GET_EOF fails, as before).  A2-2510: direct gfi
+         * indexing avoids cc65 pointer-offset codegen (op[] was a second
+         * pointer), and eof3() replaces a 3-byte memcpy call. */
+        gfi[3] = 0x83;
+        gfi[4] = gfi[1];
+        gfi[5] = gfi[2];
+        gfi[6] = gfi[7] = gfi[8] = 0;
+        gfi[14] = gfi[15] = gfi[16] = 0;
+        if (maux_syscall(MLI_OPEN, gfi + 3) == 0) {
+            gfi[12] = 2;
+            gfi[13] = gfi[8];
+            maux_syscall(MLI_GETEOF, gfi + 12);
+            gfi[12] = 1;
+            maux_syscall(MLI_CLOSE, gfi + 12);
+        }
+    }
+    st->st_size = eof3(gfi + 14);   /* the EOF, little-endian */
+    return 0;
+}
+#else
 static int legacy_stat(struct stat *st)
 {
     unsigned char e;
@@ -178,6 +249,7 @@ int stat(const char *path, struct stat *st)
         return maux_native_fail(e);
     return legacy_stat(st);
 }
+#endif
 
 int lstat(const char *path, struct stat *st)
 {
@@ -209,6 +281,35 @@ int maux_lstat_type(const char *path, struct stat *st)
 }
 #endif
 
+/* cc65 legacy path (see the LLVM-only note above). */
+#ifdef __CC65__
+int fstat(int fd, struct stat *st)
+{
+    int t = maux_fdstat(fd);
+    unsigned char ep[5];
+    memset(st, 0, sizeof *st);
+    if (t < 0)
+        return -1;
+    st->st_nlink = 1;
+    st->st_blksize = 512;
+    if (t >= FD_DEV_BASE) {
+        st->st_mode = S_IFCHR | 0666;
+        st->st_dev = t;
+    } else if (t == FDST_PIPE_R || t == FDST_PIPE_W) {
+        st->st_mode = S_IFIFO | 0600;
+    } else if (t == FDST_BLK) {
+        st->st_mode = S_IFBLK | 0600;
+    } else {
+        st->st_mode = S_IFREG | 0666;
+        ep[0] = 2;
+        ep[1] = (unsigned char)fd;
+        if (maux_syscall(MLI_GETEOF, ep) == 0)
+            st->st_size = eof3(ep + 2);
+        st->st_blocks = (st->st_size + 511) / 512;
+    }
+    return 0;
+}
+#else
 static int legacy_fstat(int fd, struct stat *st)
 {
     int t = maux_fdstat(fd);
@@ -251,3 +352,4 @@ int fstat(int fd, struct stat *st)
     }
     return legacy_fstat(fd, st);
 }
+#endif

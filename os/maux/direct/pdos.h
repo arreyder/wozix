@@ -88,14 +88,13 @@
  *   +8  nlink  u16   +10 size   u32
  *   +14 blocks u16   +16 mtime  u32 (exact Unix seconds)
  *   +20 dev    u16 (0 Minix/synthetic, 0x80 tmpfs)
- * PD_STAT, PD_SETATTR, PD_LINK, PD_STATFS and PD_GETDENTS return direct
- * POSIX errno values (kernel protocol canonical), not legacy ProDOS codes:
- * 1 EPERM, 2 ENOENT, 5 EIO, 9 EBADF, 13 EACCES, 16 EBUSY, 17 EEXIST,
- * 19 ENODEV, 20 ENOTDIR, 21 EISDIR, 22 EINVAL, 24 EMFILE, 28 ENOSPC,
- * 30 EROFS, 38 ENOSYS, 39 ENOTEMPTY. Legacy MLI commands keep ProDOS
- * codes. PD_GETDENTS revision 1 originally returned legacy ProDOS codes;
- * the kernel now translates them at the Bank-59 boundary and the SDK
- * accepts both forms for compatibility. */
+ * PD_STAT (only) returns direct POSIX errno values (kernel protocol
+ * canonical), not legacy ProDOS codes: 1 EPERM, 2 ENOENT, 5 EIO, 9 EBADF,
+ * 13 EACCES, 16 EBUSY, 17 EEXIST, 19 ENODEV, 20 ENOTDIR, 21 EISDIR,
+ * 22 EINVAL, 24 EMFILE, 28 ENOSPC, 30 EROFS, 38 ENOSYS, 39 ENOTEMPTY.
+ * PD_GETDENTS, PD_SETATTR, PD_LINK and PD_STATFS keep legacy ProDOS codes
+ * (PD_STAT is the Slice-1 scope; the SDK translates only 0xDE). All legacy
+ * MLI commands keep ProDOS codes unchanged. */
 #define PD_STAT 0xDE
 #define PD_STAT_PATH 2
 #define PD_STAT_REF 3
@@ -167,7 +166,8 @@ void pd_who(uint8_t pid, uint16_t uid, uint8_t gid);
 
 /* One MLI call: parms is the Main address of the parameter list. Returns the
  * command's error code, 0 for success: legacy ProDOS codes for legacy
- * commands, POSIX errno values for the native opcodes (PD_STAT etc). */
+ * commands and for PD_GETDENTS/PD_SETATTR/PD_LINK/PD_STATFS, direct POSIX
+ * errno values for PD_STAT. */
 uint8_t pd_call(uint8_t cmd, uint16_t parms);
 
 #endif /* PDOS_H */

@@ -150,8 +150,11 @@ char *getcwd(char *buf, size_t size)
 
 int access(const char *name, int mode)
 {
-    unsigned char ap[6], e;
     struct stat st;
+    /* LLVM-MOS tries native PD_STAT_ACCESS first; cc65 keeps the legacy
+     * stat-mode check to preserve its ld65 whole-object image size. */
+#ifndef __CC65__
+    unsigned char ap[6], e;
     if ((e = maux_mkpath(maux_path, name)) != 0)
         return maux_fail(e);
     ap[0] = PD_STAT_ACCESS;
@@ -165,6 +168,7 @@ int access(const char *name, int mode)
         return 0;
     if (!maux_native_unsupported(e))
         return maux_native_fail(e);
+#endif
     if (stat(name, &st) < 0)
         return -1;
     if (((mode & R_OK) && !(st.st_mode & 0400)) || ((mode & W_OK) && !(st.st_mode & 0200))

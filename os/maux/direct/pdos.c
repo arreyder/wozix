@@ -219,6 +219,14 @@ static NOINLINE uint8_t native_err(uint8_t e)
     }
 }
 
+/* Native opcodes return legacy codes except PD_STAT, whose wire errors are
+ * the direct POSIX errno space. do_stat and do_getdents both hand back
+ * legacy codes; this single out-of-line hook maps only PD_STAT. */
+static NOINLINE uint8_t native_result(uint8_t cmd, uint8_t e)
+{
+    return cmd == PD_STAT ? native_err(e) : e;
+}
+
 /* -- times: Unix seconds -> ProDOS date and time words ------------------- */
 
 #ifdef __mos__
@@ -1493,24 +1501,36 @@ static uint8_t do_statfs(void)
 
 /* gh#35 P2 slice 1: PD_STAT (0xDE), explicit little-endian wire fields from
  * pdos.h. stage is free here: the 22-byte reply never overlaps a directory
- * block or a data transfer. */
+ * block or a data transfer. The packed layout matches the on-wire offsets
+ * exactly (6502 has no alignment padding; packed keeps the host test too). */
+struct stat_wire {
+    uint16_t ino;
+    uint16_t mode;
+    uint16_t uid;
+    uint16_t gid;
+    uint16_t nlink;
+    uint32_t size;
+    uint16_t blocks;
+    uint32_t mtime;
+    uint16_t dev;
+} __attribute__((packed));
+_Static_assert(sizeof(struct stat_wire) == PD_STAT_LEN, "PD_STAT wire size");
+
 static NOINLINE uint8_t stat_reply(uint16_t src_ino, const mx_inode_t *in,
                                    uint16_t out)
 {
-    uint8_t *p = stage;
+    struct stat_wire *p = (struct stat_wire *)stage;
 
-    wr16(p, src_ino);                              p += 2;
-    wr16(p, in->mode);                             p += 2;
-    wr16(p, in->uid);                              p += 2;
-    wr16(p, in->gid);                              p += 2;
-    wr16(p, in->nlinks);                           p += 2;
-    wr16(p, (uint16_t)in->size);                   p += 2;
-    wr16(p, (uint16_t)(in->size >> 16));           p += 2;
-    wr16(p, (uint16_t)blocks_of(in->size));        p += 2;
-    wr16(p, (uint16_t)in->mtime);                  p += 2;
-    wr16(p, (uint16_t)(in->mtime >> 16));          p += 2;
-    wr16(p, 0);                                    /* dev: Minix is 0 */
-    return pd_cout(out, stage, PD_STAT_LEN) ? N_EINVAL : 0;
+    p->ino = src_ino;
+    p->mode = in->mode;
+    p->uid = in->uid;
+    p->gid = in->gid;
+    p->nlink = in->nlinks;
+    p->size = in->size;
+    p->blocks = (uint16_t)blocks_of(in->size);
+    p->mtime = in->mtime;
+    p->dev = 0;                                 /* Minix is 0 */
+    return pd_cout(out, stage, PD_STAT_LEN) ? E_PARAM : 0;
 }
 
 static uint8_t do_stat(void)
@@ -1518,33 +1538,33 @@ static uint8_t do_stat(void)
     uint8_t e, kind, want;
 
     if (pd_cin(arg, parms, 6))
-        return N_EINVAL;
+        return E_PARAM;
     kind = arg[0];
     if (kind != PD_STAT_PATH && kind != PD_STAT_REF && kind != PD_STAT_ACCESS)
-        return N_EINVAL;
+        return E_PARAM;
     if (kind == PD_STAT_ACCESS && (arg[3] & (uint8_t)~7 || arg[4]))
-        return N_EINVAL;
+        return E_PARAM;
 #ifdef A2_TMPFS
     e = tmpfs_route(PD_STAT);
     if (e != E_CALL)
-        return native_err(e);
+        return e;
 #endif
     if (kind == PD_STAT_REF) {
         e = ref_node(0);
         if (e)
-            return native_err(e);
+            return e;
         return stat_reply(file->ino, &node, rd16(arg + 3));
     }
     e = find(1);
     if (e)
-        return native_err(e);
+        return e;
     if (kind == PD_STAT_ACCESS) {
         want = arg[3];
         if ((want & 2) && !MXM_RW)
-            return N_EROFS;
+            return E_ROFS;
         if ((want & 1) && !mx_is_dir(&node) && !(node.mode & 0111))
-            return N_EACCES;
-        return mx_perm(&node, want) ? N_EACCES : 0;
+            return E_ACCESS;
+        return mx_perm(&node, want) ? E_ACCESS : 0;
     }
     return stat_reply(ino, &node, rd16(arg + 3));
 }
@@ -1851,8 +1871,8 @@ uint8_t pd_call(uint8_t cmd, uint16_t list)
     }
     if (cmd == PD_GETDENTS || cmd == PD_STAT) { /* native: no clock stamp */
         if (!pd.mounted)
-            return N_EIO;
-        return cmd == PD_STAT ? do_stat() : native_err(do_getdents());
+            return cmd == PD_STAT ? N_EIO : E_IO;
+        return native_result(cmd, cmd == PD_STAT ? do_stat() : do_getdents());
     }
     if (cmd != 0xCA)                            /* all but READ may stamp */
         clock_now();
@@ -1864,9 +1884,9 @@ uint8_t pd_call(uint8_t cmd, uint16_t list)
 
     if (cmd == PD_SETATTR || cmd == PD_LINK || cmd == PD_STATFS) {
         if (!pd.mounted)
-            return N_EIO;
-        return native_err(cmd == PD_LINK ? do_pair(cmd)
-               : cmd == PD_STATFS ? do_statfs() : do_setattr());
+            return E_IO;
+        return native_result(cmd, cmd == PD_LINK ? do_pair(cmd)
+             : cmd == PD_STATFS ? do_statfs() : do_setattr());
     }
     if (cmd == 0x80 || cmd == 0x81)             /* READ/WRITE_BLOCK */
         return E_NODEV;

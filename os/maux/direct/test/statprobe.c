@@ -349,6 +349,7 @@ static void root_checks(const char *b)
     close((int)fd);
     report(raw_fd(fd, (unsigned)out) == 9, "stat closed fd EBADF");
     report(raw_fd(99, (unsigned)out) == 9, "stat bad fd EBADF");
+    report(raw_fd(0x0103u, (unsigned)out) == 9, "stat bad high fd EBADF");
     e = raw_fd(0, (unsigned)out);
     report(e == 9 || e == 22, "stat tty fd EBADF/EINVAL");
 
@@ -426,10 +427,14 @@ int main(int argc, char **argv)
     int i, pid, status;
 
     if (argc == 4 || argc == 5) {
-        if (strcmp(argv[1], "as") || argc == 3)
+        if (strcmp(argv[1], "as"))
             return 2;
-        strncpy(base, argv[4], sizeof base - 1);
-        base[sizeof base - 1] = 0;
+        if (argc == 4)
+            strcpy(base, "/tmp");
+        else {
+            strncpy(base, argv[4], sizeof base - 1);
+            base[sizeof base - 1] = 0;
+        }
         join(p_spf, base, "spf");
         join(p_spx, base, "spx");
         join(p_spo, base, "spo");
