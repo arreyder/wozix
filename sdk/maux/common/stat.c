@@ -55,6 +55,11 @@ static void native_fill(struct stat *st, const unsigned char *b)
     st->st_dev = st16(b + 20);
     st->st_blksize = 512;
     if (S_ISDIR(st->st_mode)) {
+        /* Keep the legacy GFI directory size contract (A2-2119): a
+         * subdirectory is its rounded block count, a volume/synthetic
+         * root (size 0) stays 0. */
+        if (st->st_size)
+            st->st_size = (off_t)st->st_blocks << 9;
         st->st_ptype = 0x0F;
         st->st_storage = 0x0D;
     } else if (S_ISCHR(st->st_mode)) {

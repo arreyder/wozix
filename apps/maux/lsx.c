@@ -208,8 +208,10 @@ LSX_NOINIT static struct lx_cell cells[LSX_MAX_ENTRIES];
  * path called getpwuid/getgrgid per entry, which re-walked both files 168
  * times for `lsx -l /bin`. */
 #define LSX_IDBUF 1024
-LSX_NOINIT static char passwd_buf[LSX_IDBUF];
-LSX_NOINIT static char group_buf[LSX_IDBUF];
+/* One parse scratch buffer: lsx_idtab_load() copies both name and id into
+ * the table, so the passwd/group raw text is dead before the next slurp.
+ * Sharing it keeps 1 KiB of .noinit out of the flat image (lsx heap). */
+LSX_NOINIT static char id_buf[LSX_IDBUF];
 LSX_NOINIT static struct lsx_idtab pw_tab, gr_tab;
 static int pw_tried, gr_tried;
 
@@ -232,7 +234,7 @@ static int slurp(const char *path, char *buf, int cap)
 
 /* A2-2085: the one "lsx: <what> '<path>'" diagnostic (flushes stdout first,
  * sets rc 1); seven call sites used to spell it out inline. */
-__attribute__((noinline)) static void lx_diag(const char *what, const char *path)
+static void lx_diag(const char *what, const char *path)
 {
     lx_flush();
     tf_puts(2, what);
@@ -248,12 +250,11 @@ static void print_owner(unsigned long id, int is_group)
         int *tried = is_group ? &gr_tried : &pw_tried;
         if (!*tried) {
             /* first -l lookup for this file: read and parse it once */
-            char *buf = is_group ? group_buf : passwd_buf;
             int len;
             *tried = 1;
             lsx_idtab_init(t);
-            len = slurp(is_group ? "/etc/group" : "/etc/passwd", buf, LSX_IDBUF);
-            lsx_idtab_load(t, buf, len);   /* len<0 -> loaded, empty table */
+            len = slurp(is_group ? "/etc/group" : "/etc/passwd", id_buf, LSX_IDBUF);
+            lsx_idtab_load(t, id_buf, len);   /* len<0 -> loaded, empty table */
         }
         {
             const char *nm = lsx_idtab_get(t, id);
