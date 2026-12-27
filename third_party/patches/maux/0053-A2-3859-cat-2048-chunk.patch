@@ -1,0 +1,25 @@
+From: a2-agent-5 <agent-5@wozix.invalid>
+Subject: [PATCH] cat: read/write in 2048-byte chunks (A2-3859)
+
+A2-3859 (P0-FS-THROUGHPUT-OPT slice 4, gh#12): raise the native cat
+data buffer from 512 to 2048 bytes. The kernel PRC read/write loops
+already satisfy one syscall in <=512-byte XFER chunks internally, so
+a 2048-byte user read amortizes one syscall/VFS dispatch over four
+blocks instead of one. The read/write loops handle short transfers
+per iteration, so partial reads and pipes keep working unchanged.
+---
+ src/bin/cat.s | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/bin/cat.s b/src/bin/cat.s
+--- a/src/bin/cat.s
++++ b/src/bin/cat.s
+@@ -63,7 +63,7 @@
+             put   ../../inc/startup.equ
+             put   ../../inc/mli.equ
+
+-BUFSZ       equ   512              ;read/write chunk size
++BUFSZ       equ   2048             ;read/write chunk size (A2-3859)
+                                    ;(data_buffer -- a real
+                                    ;process-bank address;
+                                    ;arbitrary v1 choice,

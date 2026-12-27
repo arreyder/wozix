@@ -74,8 +74,8 @@ PINNED = {
         # A2-3796 over A2-3761: base 2d309d07 libmaux + ports/sbase/patches/0015
         # (sha256main sets maux_set_binary(0, 1) for raw binary stdin),
         # plus s1_exec FIFO page/counted rewrite (+96 B text, 0 B BSS/data).
-        38264,
-        "722a08dda3e074ab6e27bacf032c82dabb3d2cc1a43b4c6d50de17033ac94589",
+        38266,
+        "f9c03b2ae90c9ad5f09ac618c5e799e230ea5d06e4b781874aa769d312d98c79",
     ),
 }
 

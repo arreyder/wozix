@@ -74,12 +74,12 @@ ALL_BINS = TOOLS + ("pkg",)
 # (512 B chunks) on the same base.
 PINNED = {
     "sha256sum": (
-        38264,
-        "722a08dda3e074ab6e27bacf032c82dabb3d2cc1a43b4c6d50de17033ac94589",
+        38266,
+        "f9c03b2ae90c9ad5f09ac618c5e799e230ea5d06e4b781874aa769d312d98c79",
     ),
     "crc32": (
-        18211,
-        "d77158dbcf84d1f1428e63014a3d457fa7117daff97a2257e5e475ba690b48aa",
+        18225,
+        "70e830c3e25133140e77dc9f66168c3a08e3f6bd1a847e03885d4bb41cd3ac27",
     ),
     "pkg": (
         45992,
@@ -329,7 +329,7 @@ def test_file_hardware(g):
         eq("%s trace" % tool, res.err, hw_trace(tool, "F"))
         assert_hw_log(res, tool, "F")
         if tool == "sha256sum":
-            eq("sha 512-B block count", res.log.count("wpu start op=4 len=512"), 8)
+            eq("sha SHA_CAP block count", res.log.count("wpu start op=4 len=2046"), 2)
     print("ok   shipped file route (sha256sum + crc32 4 KiB hardware digests)")
 
 
@@ -367,9 +367,9 @@ def test_empty_and_multi(g):
         check(res.log.count("wpu start op=%d len=0" % fin) == 2,
               "%s multi final count" % tool)
         if tool == "crc32":
-            # 512 B chunks (A2-3755): f1 700 B => 2 updates (512+188);
-            # f2 5000 B => 10 updates (9*512 + 392); total 12.
-            check(res.log.count("wpu start op=7 len=") == 12,
+            # 2048 B chunks (A2-3859): f1 700 B => 1 update;
+            # f2 5000 B => 3 updates (2048+2048+904); total 4.
+            check(res.log.count("wpu start op=7 len=") == 4,
                   "crc32 multi update count")
     print("ok   empty file + multiple files (both shipped binaries)")
 
@@ -620,18 +620,18 @@ def test_large_input(g):
         eq("%s big slot1 trace" % tool, res.err, hw_trace(tool, "BIG"))
         assert_hw_log(res, tool, "BIG")
         if tool == "sha256sum":
-            # 512 B stream blocks: 136 full + one 384 B tail.
-            eq("sha big 512-B update count",
-               res.log.count("wpu start op=4 len=512"),
-               BIG_LEN // 512)
-            check("wpu start op=4 len=%d" % (BIG_LEN % 512) in res.log,
+            # SHA_CAP stream blocks (A2-3859): 34 full + one 452 B tail.
+            eq("sha big SHA_CAP update count",
+               res.log.count("wpu start op=4 len=2046"),
+               BIG_LEN // 2046)
+            check("wpu start op=4 len=%d" % (BIG_LEN % 2046) in res.log,
                   "sha big tail update missing")
         else:
-            # crc32 streams in 512 B chunks (A2-3755): 136 full + tail.
-            eq("crc big 512-B update count",
-               res.log.count("wpu start op=7 len=512"),
-               BIG_LEN // 512)
-            check("wpu start op=7 len=%d" % (BIG_LEN % 512) in res.log,
+            # crc32 streams in 2048 B chunks (A2-3859): 34 full + tail.
+            eq("crc big 2048-B update count",
+               res.log.count("wpu start op=7 len=2048"),
+               BIG_LEN // 2048)
+            check("wpu start op=7 len=%d" % (BIG_LEN % 2048) in res.log,
                   "crc big tail update missing")
         check("unlink name=WPU-STREAM.LCK result=ok" in res.log,
               "%s big slot1 lease not released" % tool)

@@ -59,7 +59,7 @@ EXPECTED = {
     ),
     "cat": (
         1864,
-        "3dfcbabb9427b8a2257f0499bff744557d14366f312a2ead190f37305dbaeddf",
+        "5ec9e2464434041bc37245312a46743715295d183ef71bd7f3d1e8f59c7f05b9",
     ),
 }
 
