@@ -1,0 +1,14 @@
+@S lcbank2=1 lcram=0 ramrd=0 ramwrt=0 intcx=0 altzp=0 slotc3=0 store80=0 page2=0 hires=0 rwbank=0
+@W 1000 C059 00
+1000|8D|00|00|00|1FD|30|C059|00 2000: sta $c059
+@W 1104 C058 00
+1104|8D|00|00|00|1FD|30|C058|00 2003: sta $c058
+@W 2000 C05B 00
+2000|8D|00|00|00|1FD|30|C05B|00 2010: sta $c05b
+   (interrupted at 2003, IRQ 0)
+2200|40|00|00|00|1FB|30|C700|FF 2003: rti
+@W 2270 C05A 00
+2270|8D|00|00|00|1FD|30|C05A|00 2013: sta $c05a
+@R 3000 C040 00
+@W 4000 C059 00
+@R 4050 C058 00
