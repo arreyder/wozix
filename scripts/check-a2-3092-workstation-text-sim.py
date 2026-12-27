@@ -504,13 +504,16 @@ for tool in ('wc', 'cut', 'paste'):
     check('maux_set_binary(0, 1)' in txt and
           not re.search(r'\b(fopen|fgets|getc|getline)\s*\(', txt),
           '%s uses raw fd I/O with maux_set_binary(0,1)' % tool)
-    bufs = re.findall(r'([A-Za-z_]\w*)\[1024\]', txt)
+    # A2-3919: wc ibuf grew 1024 -> 2048 B (P0-FS-THROUGHPUT-OPT
+    # Slice 6, PR #153); require >=1 KiB buffers, not exactly 1024.
+    bufs = [n for n, s in re.findall(r'([A-Za-z_]\w*)\[(\d+)\]', txt)
+            if int(s) >= 1024]
     used = [b for b in bufs
             if len(re.findall(r'\b%s\b' % re.escape(b), txt)) >= 2]
     check(len(bufs) >= 2 and len(used) == len(bufs) and
           re.search(r'\bread\s*\([^;]*\bsizeof\s*\(', txt) and
           re.search(r'\bwrite\s*\([^;]*\bobuf\b', txt),
-          '%s batches reads/writes through used 1 KiB buffers' % tool,
+          '%s batches reads/writes through used >=1 KiB buffers' % tool,
           'bufs=%r used=%r' % (bufs, used))
 for tool in ('wc', 'cut', 'paste'):
     txt = (ROOT / 'build' / 'ports' / 'sbase' / 'src' /
