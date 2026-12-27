@@ -36,6 +36,10 @@ Covered for both shipped binaries:
     release + exact software digest.
   * read error mid-stream: sha256sum aborts/releases the lease before
     returning and a following file still streams on hardware (LEASE-02).
+  * Slot-1 streaming UPDATE chunks are 512-byte aligned (A2-3896): the
+    full chunks for sha256sum, crc32 and pkg are the 2048 B cap, never
+    a misaligned 2046 B SHA_CAP probe size that would defeat the
+    Minix2 direct 512 B read path.
   * large input (Bar 2, EVID-02): both shipped binaries get a >64 KiB
     (70,016 B, 2,188 lines) file on the Slot-1 route, the software route
     (no card), and a mid-stream ERR_NO_STREAM fault restart, with exact
@@ -69,13 +73,14 @@ TOOLS = ("sha256sum", "crc32")
 ALL_BINS = TOOLS + ("pkg",)
 # Shipped card binaries (size, sha256) at base 2d309d07 + A2-3761
 # (patch 0015 raw fd 0; crc32 includes A2-3755 512 B chunks/fork guard)
-# + A2-3796 (s1_exec FIFO page/counted rewrite; +96 B text each, 0 B BSS/data).
+# + A2-3796 (s1_exec FIFO page/counted rewrite; +96 B text each, 0 B BSS/data)
+# + A2-3896 (sha256sum Slot-1 2048 B aligned stream chunk; +2 B BSS).
 # pkg carries the A2-3774 Slot-1 streaming SHA-256 verification integration
 # (2048 B chunks, A2-3869) on the same base.
 PINNED = {
     "sha256sum": (
-        38266,
-        "f9c03b2ae90c9ad5f09ac618c5e799e230ea5d06e4b781874aa769d312d98c79",
+        38264,
+        "91476328d4d758fbd1fed9222ba659b33fb1bd4ae468292a1dd83114722cb74c",  # pin-ok: A2-3896 shipped /bin/sha256sum provenance refresh
     ),
     "crc32": (
         18225,
@@ -319,6 +324,38 @@ def assert_sw_log(res, tool, name, data_len, offload_disabled=False):
        sw_trace(tool, name, data_len, offload_disabled))
 
 
+def slot1_update_lens(log, op):
+    return [int(m.group(1)) for m in
+            re.finditer(r"^wpu start op=%d len=(\d+)\b" % op, log,
+                        re.M)]
+
+
+def assert_slot1_chunk_alignment(what, log, op, total, cap=2048):
+    """A2-3896: every full Slot-1 streaming UPDATE chunk is 512-byte aligned.
+
+    Full chunks (all but the EOF tail, plus a final full chunk when total
+    is an exact multiple of cap) must be the 512-multiple cap; a
+    misaligned buffer cap (e.g. 2046 B) shifts every later read off the
+    512-byte Minix2 block boundary and defeats the VFS direct fast path.
+    """
+    check(cap % 512 == 0,
+          "%s: Slot-1 UPDATE cap %d not 512-byte aligned" % (what, cap))
+    lens = slot1_update_lens(log, op)
+    check(bool(lens), "%s: no Slot-1 UPDATE ops" % what)
+    eq("%s: UPDATE total bytes" % what, sum(lens), total)
+    check(all(0 < n <= cap for n in lens),
+          "%s: UPDATE chunk outside 1..%d: %r" % (what, cap, lens))
+    full = lens[:-1] + ([lens[-1]] if total and total % cap == 0 else [])
+    eq("%s: full Slot-1 UPDATE chunk count" % what,
+       len(full), total // cap)
+    for i, n in enumerate(full):
+        check(n % 512 == 0,
+              "%s: full Slot-1 UPDATE chunk %d len=%d not 512-byte "
+              "aligned (chunk_len %% 512 = %d)" % (what, i, n, n % 512))
+        eq("%s: full Slot-1 UPDATE chunk %d" % (what, i), n, cap)
+    return lens
+
+
 def test_file_hardware(g):
     for tool in TOOLS:
         res = g.run(tool, ("F",), files={"F": DATA_4K})
@@ -328,8 +365,11 @@ def test_file_hardware(g):
         eq("%s stdout" % tool, res.out, want_out)
         eq("%s trace" % tool, res.err, hw_trace(tool, "F"))
         assert_hw_log(res, tool, "F")
-        if tool == "sha256sum":
-            eq("sha SHA_CAP block count", res.log.count("wpu start op=4 len=2046"), 2)
+        op = 4 if tool == "sha256sum" else 7
+        eq("%s 4 KiB Slot-1 UPDATE chunks" % tool,
+           assert_slot1_chunk_alignment("%s 4 KiB" % tool, res.log,
+                                        op, len(DATA_4K)),
+           [2048, 2048])
     print("ok   shipped file route (sha256sum + crc32 4 KiB hardware digests)")
 
 
@@ -619,20 +659,15 @@ def test_large_input(g):
         eq("%s big slot1 out" % tool, res.out, want)
         eq("%s big slot1 trace" % tool, res.err, hw_trace(tool, "BIG"))
         assert_hw_log(res, tool, "BIG")
-        if tool == "sha256sum":
-            # SHA_CAP stream blocks (A2-3859): 34 full + one 452 B tail.
-            eq("sha big SHA_CAP update count",
-               res.log.count("wpu start op=4 len=2046"),
-               BIG_LEN // 2046)
-            check("wpu start op=4 len=%d" % (BIG_LEN % 2046) in res.log,
-                  "sha big tail update missing")
-        else:
-            # crc32 streams in 2048 B chunks (A2-3859): 34 full + tail.
-            eq("crc big 2048-B update count",
-               res.log.count("wpu start op=7 len=2048"),
-               BIG_LEN // 2048)
-            check("wpu start op=7 len=%d" % (BIG_LEN % 2048) in res.log,
-                  "crc big tail update missing")
+        # 2048 B Slot-1 chunks (A2-3896): 34 full + 384 B tail, every
+        # full chunk 512-byte aligned (sha256sum and crc32).
+        op = 4 if tool == "sha256sum" else 7
+        eq("%s big full Slot-1 UPDATE chunk count" % tool,
+           assert_slot1_chunk_alignment("%s big" % tool, res.log,
+                                        op, BIG_LEN),
+           [2048] * (BIG_LEN // 2048) + [BIG_LEN % 2048])
+        check("wpu start op=%d len=%d" % (op, BIG_LEN % 2048) in res.log,
+              "%s big tail update missing" % tool)
         check("unlink name=WPU-STREAM.LCK result=ok" in res.log,
               "%s big slot1 lease not released" % tool)
         # 2) Software route (no card), same >64 KiB file, exact output.
@@ -679,6 +714,40 @@ def test_no_offload(g):
     print("ok   WOZIX_NO_OFFLOAD=1 forces software, no lease/hardware")
 
 
+def test_slot1_chunk_alignment(g):
+    """A2-3896 regression: full Slot-1 streaming UPDATE chunks are
+    512-byte aligned for sha256sum, crc32 and pkg."""
+    for total in (2048, 2049, 4096, 4097, 40960 + 7):
+        payload = bytes((i * 41 + 17) & 0xFF for i in range(total))
+        want_chunks = [2048] * (total // 2048)
+        if total % 2048:
+            want_chunks.append(total % 2048)
+        for tool in TOOLS:
+            res = g.run(tool, ("F",), files={"F": payload})
+            eq("%s align %d rc" % (tool, total), res.rc, 0)
+            want = (sha_out("F", payload) if tool == "sha256sum"
+                    else crc_out("F", payload))
+            eq("%s align %d out" % (tool, total), res.out, want)
+            eq("%s align %d trace" % (tool, total), res.err,
+               hw_trace(tool, "F"))
+            op = 4 if tool == "sha256sum" else 7
+            eq("%s align %d UPDATE chunks" % (tool, total),
+               assert_slot1_chunk_alignment("%s %d B" % (tool, total),
+                                            res.log, op, total),
+               want_chunks)
+    data = bytes((i * 37 + 11) & 0xFF for i in range(4096))
+    index = (b"hello|1.0|4096|" + b"0" * 64 +
+             b"|hello.bin|align check\n")
+    res = g.run("pkg", ("-d", "/repo", "install", "hello"),
+                files={"INDEX.TXT": index, "HELLO.BIN": data})
+    eq("pkg align rc", res.rc, 1)
+    eq("pkg align 4096 B Slot-1 UPDATE chunks",
+       assert_slot1_chunk_alignment("pkg 4096 B", res.log, 4, len(data)),
+       [2048, 2048])
+    print("ok   Slot-1 streaming UPDATE chunks 512-byte aligned "
+          "(sha256sum + crc32 + pkg)")
+
+
 def test_pkg_slot1_verify(g):
     """Shipped /bin/pkg verification on the existing cmdsim harness.
 
@@ -709,6 +778,9 @@ def test_pkg_slot1_verify(g):
           "pkg slot1 digest not published")
     eq("pkg slot1 2048-B update count",
        res.log.count("wpu start op=4 len=2048"), 2)
+    eq("pkg slot1 512-byte-aligned UPDATE chunks",
+       assert_slot1_chunk_alignment("pkg slot1", res.log, 4, len(data)),
+       [2048, 2048])
     check("unlink name=WPU-STREAM.LCK result=ok" in res.log,
           "pkg slot1 lease not released")
     eq("pkg slot1 source opens",
@@ -1001,6 +1073,7 @@ def main(argv=None):
                 ("large input", test_large_input),
                 ("no-offload", test_no_offload),
                 ("two-process contention", test_concurrent_contention),
+                ("Slot-1 chunk alignment", test_slot1_chunk_alignment),
                 ("pkg Slot-1 verify", test_pkg_slot1_verify),
             ]
             for label, fn in tests:

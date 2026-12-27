@@ -73,13 +73,16 @@ PINNED = {
     TOOL: (
         # A2-3796 over A2-3761: base 2d309d07 libmaux + ports/sbase/patches/0015
         # (sha256main sets maux_set_binary(0, 1) for raw binary stdin),
-        # plus s1_exec FIFO page/counted rewrite (+96 B text, 0 B BSS/data).
-        38266,
-        "f9c03b2ae90c9ad5f09ac618c5e799e230ea5d06e4b781874aa769d312d98c79",
+        # plus s1_exec FIFO page/counted rewrite (+96 B text, 0 B BSS/data),
+        # plus A2-3896 Slot-1 streaming 2048 B aligned read chunk (+2 B BSS).
+        38264,
+        "91476328d4d758fbd1fed9222ba659b33fb1bd4ae468292a1dd83114722cb74c",  # pin-ok: A2-3896 shipped /bin/sha256sum provenance refresh
     ),
 }
 
 MAX_CYCLES = 20_000_000
+# CoGS one-shot / software streaming probe cap (A2-3896 keeps this; the
+# Slot-1 hardware stream reads 2048 B chunks for 512-byte Minix2 alignment).
 SHA_CAP = 2046
 COGS_HASH_MAX = 2045
 
