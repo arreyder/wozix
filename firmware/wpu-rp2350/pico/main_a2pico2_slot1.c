@@ -88,6 +88,15 @@
 #define WPU_A2PICO2_SLOT1_EXEC_ROM 0
 #endif
 
+/* Option A Activity LED (P2-HW-SLOT1-ACTIVITY-LED, gh#16): opt-in define.
+ * When set, the onboard LED (GPIO 28) is driven solid ON while the WPU is
+ * armed and has seen bus activity (ENBL cycles or a DEVSEL read), and OFF
+ * otherwise.  This replaces the stage-blink diagnostic LED.  Default off
+ * keeps the shipped stage-blink behavior unchanged. */
+#ifndef WPU_SLOT1_ACTIVITY_LED
+#define WPU_SLOT1_ACTIVITY_LED 0
+#endif
+
 #if PICO_RP2350A != 0
 #error "wpu-rp2350-a2pico2-slot1 requires the RP2350B board header (pico/boards/a2pico2.h, PICO_RP2350A=0); the SDK pico2 board (RP2350A=1) must not be used"
 #endif
@@ -241,6 +250,19 @@ static void wpu_led_tick(uint32_t now_ms)
 {
     uint32_t stage;
 
+#if WPU_SLOT1_ACTIVITY_LED
+    /* Option A Activity LED: solid ON while armed and bus activity seen. */
+    if (!g_armed) {
+        wpu_led_apply(0);
+        return;
+    }
+    if (g_enbl_cycles > 0u || g_devsel_rd > 0u) {
+        wpu_led_apply(1);
+        return;
+    }
+    wpu_led_apply(0);
+    return;
+#endif
     if (!g_armed) {
         wpu_led_apply(0);
         return;

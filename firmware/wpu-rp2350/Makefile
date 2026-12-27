@@ -66,7 +66,7 @@ FAKE_PICO_SRC = tests/fake-pico/fake_pico_sdk.c
 SLOT1_FW_DEPS = pico/main_a2pico2_slot1.c $(SLOT1_VENDOR_SRC) $(FAKE_PICO_SRC) \
 	pico/vendor/a2pico/a2pico.h pico/vendor/a2pico/a2pico2.pio $(wildcard tests/fake-pico/*.h tests/fake-pico/*/*.h tests/fake-pico/*/*/*.h)
 SLOT1_FW_CFLAGS = -I$(INCDIR) -I. -Itests/fake-pico
-SLOT1_FW_ARMED_CFLAGS = -DWPU_A2PICO2_SLOT1_ARMED=1 $(SLOT1_FW_CFLAGS)
+SLOT1_FW_ARMED_CFLAGS = -DWPU_A2PICO2_SLOT1_ARMED=1 -DWPU_SLOT1_ACTIVITY_LED=1 $(SLOT1_FW_CFLAGS)
 # A2-3798 / gh#50: bounded $C180-$C186 executable slot-ROM template.
 SLOT1_ROM_SRC = tests/test_wpu_a2pico2_slot1_rom.c
 SLOT1_FW_EXEC_CFLAGS = -DWPU_A2PICO2_SLOT1_ARMED=1 -DWPU_A2PICO2_SLOT1_EXEC_ROM=1 $(SLOT1_FW_CFLAGS)

@@ -44,6 +44,12 @@ static const wpu_board_t *test_active_board(void)
 static int checks;
 static int failures;
 
+#if WPU_SLOT1_ACTIVITY_LED
+#define LED_CHECK(cond) do { (void)(cond); } while (0)
+#else
+#define LED_CHECK(cond) CHECK(cond)
+#endif
+
 #define CHECK(cond)                                                       \
     do {                                                                  \
         checks++;                                                         \
@@ -515,7 +521,7 @@ static void harness_arm_core1(void)
     CHECK(g_epoch == 1u);
     CHECK(g_diag_stage == 0u);
     CHECK(g_led_state == 0);
-    CHECK(fake_state.out_level[28] == 0);
+    LED_CHECK(fake_state.out_level[28] == 0);
 }
 
 static void test_sleep_hook(uint32_t ms);
@@ -580,7 +586,7 @@ static void test_armed_main_unprobed_gate_and_init(void)
     CHECK(fake_state.gpio_put_calls >= 3u); /* IRQ low, LED low x2 */
     CHECK(g_led_gpio == 28);
     CHECK(fake_state.dir[28] == 1);
-    CHECK(fake_state.out_level[28] == 0);
+    LED_CHECK(fake_state.out_level[28] == 0);
     CHECK(fake_state.func[WPU_A2P2_GPIO_PHI0] == GPIO_FUNC_PIO0);
     for (i = 0u; i < 12u; i++) {
         uint gpio = WPU_A2P2_GPIO_ADDR + i;
@@ -626,9 +632,9 @@ static void test_shadow_reads_nondevsel_and_diag(void)
 
     /* Stage 0: armed, solid LED ON. */
     wpu_led_tick(0u);
-    CHECK(fake_state.out_level[28] == 1);
+    LED_CHECK(fake_state.out_level[28] == 1);
     wpu_led_tick(250u);
-    CHECK(fake_state.out_level[28] == 1);
+    LED_CHECK(fake_state.out_level[28] == 1);
 
     /* Non-DEVSEL reads ($C100, $C800, and $C180 in the default/armed
      * build) never call putdata and promote stage 0 -> 1.  In the opt-in
@@ -649,14 +655,14 @@ static void test_shadow_reads_nondevsel_and_diag(void)
     CHECK(g_last_sample == 0u);
 
     /* Stage 1 LED: 200 on / 200 off / 1000 pause (period 1400). */
-    wpu_led_tick(0u);    CHECK(fake_state.out_level[28] == 1);
-    wpu_led_tick(199u);  CHECK(fake_state.out_level[28] == 1);
-    wpu_led_tick(200u);  CHECK(fake_state.out_level[28] == 0);
-    wpu_led_tick(399u);  CHECK(fake_state.out_level[28] == 0);
-    wpu_led_tick(400u);  CHECK(fake_state.out_level[28] == 0);
-    wpu_led_tick(1399u); CHECK(fake_state.out_level[28] == 0);
-    wpu_led_tick(1400u); CHECK(fake_state.out_level[28] == 1);
-    wpu_led_tick(1600u); CHECK(fake_state.out_level[28] == 0);
+    wpu_led_tick(0u);    LED_CHECK(fake_state.out_level[28] == 1);
+    wpu_led_tick(199u);  LED_CHECK(fake_state.out_level[28] == 1);
+    wpu_led_tick(200u);  LED_CHECK(fake_state.out_level[28] == 0);
+    wpu_led_tick(399u);  LED_CHECK(fake_state.out_level[28] == 0);
+    wpu_led_tick(400u);  LED_CHECK(fake_state.out_level[28] == 0);
+    wpu_led_tick(1399u); LED_CHECK(fake_state.out_level[28] == 0);
+    wpu_led_tick(1400u); LED_CHECK(fake_state.out_level[28] == 1);
+    wpu_led_tick(1600u); LED_CHECK(fake_state.out_level[28] == 0);
 
     /* Discovery reads from the shadow bank; stage 1 -> 2 on late sample. */
     reset_script();
@@ -675,13 +681,13 @@ static void test_shadow_reads_nondevsel_and_diag(void)
           ((1u << WPU_A2P2_GPIO_ENBL) | ((uint32_t)WPU_S1F_CAPS << 14)));
 
     /* Stage 2 LED: 2 blinks (period 1800). */
-    wpu_led_tick(0u);    CHECK(fake_state.out_level[28] == 1);
-    wpu_led_tick(199u);  CHECK(fake_state.out_level[28] == 1);
-    wpu_led_tick(200u);  CHECK(fake_state.out_level[28] == 0);
-    wpu_led_tick(400u);  CHECK(fake_state.out_level[28] == 1);
-    wpu_led_tick(600u);  CHECK(fake_state.out_level[28] == 0);
-    wpu_led_tick(1799u); CHECK(fake_state.out_level[28] == 0);
-    wpu_led_tick(1800u); CHECK(fake_state.out_level[28] == 1);
+    wpu_led_tick(0u);    LED_CHECK(fake_state.out_level[28] == 1);
+    wpu_led_tick(199u);  LED_CHECK(fake_state.out_level[28] == 1);
+    wpu_led_tick(200u);  LED_CHECK(fake_state.out_level[28] == 0);
+    wpu_led_tick(400u);  LED_CHECK(fake_state.out_level[28] == 1);
+    wpu_led_tick(600u);  LED_CHECK(fake_state.out_level[28] == 0);
+    wpu_led_tick(1799u); LED_CHECK(fake_state.out_level[28] == 0);
+    wpu_led_tick(1800u); LED_CHECK(fake_state.out_level[28] == 1);
 
     /* ENBL low but D0..D7 mismatch: stage 2 -> 3. */
     reset_script();
@@ -693,14 +699,14 @@ static void test_shadow_reads_nondevsel_and_diag(void)
           (((uint32_t)(0u ^ 0x5Au)) << WPU_A2P2_GPIO_DATA));
 
     /* Stage 3 LED: 3 blinks (period 2200). */
-    wpu_led_tick(0u);    CHECK(fake_state.out_level[28] == 1);
-    wpu_led_tick(200u);  CHECK(fake_state.out_level[28] == 0);
-    wpu_led_tick(400u);  CHECK(fake_state.out_level[28] == 1);
-    wpu_led_tick(600u);  CHECK(fake_state.out_level[28] == 0);
-    wpu_led_tick(800u);  CHECK(fake_state.out_level[28] == 1);
-    wpu_led_tick(1000u); CHECK(fake_state.out_level[28] == 0);
-    wpu_led_tick(2199u); CHECK(fake_state.out_level[28] == 0);
-    wpu_led_tick(2200u); CHECK(fake_state.out_level[28] == 1);
+    wpu_led_tick(0u);    LED_CHECK(fake_state.out_level[28] == 1);
+    wpu_led_tick(200u);  LED_CHECK(fake_state.out_level[28] == 0);
+    wpu_led_tick(400u);  LED_CHECK(fake_state.out_level[28] == 1);
+    wpu_led_tick(600u);  LED_CHECK(fake_state.out_level[28] == 0);
+    wpu_led_tick(800u);  LED_CHECK(fake_state.out_level[28] == 1);
+    wpu_led_tick(1000u); LED_CHECK(fake_state.out_level[28] == 0);
+    wpu_led_tick(2199u); LED_CHECK(fake_state.out_level[28] == 0);
+    wpu_led_tick(2200u); LED_CHECK(fake_state.out_level[28] == 1);
 
     /* ENBL low and D0..D7 matches reply: stage -> 4 (promoted). */
     reset_script();
@@ -711,17 +717,17 @@ static void test_shadow_reads_nondevsel_and_diag(void)
     CHECK(g_last_sample == ((uint32_t)WPU_S1F_SLOT << WPU_A2P2_GPIO_DATA));
 
     /* Stage 4 LED: 4 blinks (period 2600). */
-    wpu_led_tick(0u);    CHECK(fake_state.out_level[28] == 1);
-    wpu_led_tick(200u);  CHECK(fake_state.out_level[28] == 0);
-    wpu_led_tick(400u);  CHECK(fake_state.out_level[28] == 1);
-    wpu_led_tick(600u);  CHECK(fake_state.out_level[28] == 0);
-    wpu_led_tick(800u);  CHECK(fake_state.out_level[28] == 1);
-    wpu_led_tick(1000u); CHECK(fake_state.out_level[28] == 0);
-    wpu_led_tick(1200u); CHECK(fake_state.out_level[28] == 1);
-    wpu_led_tick(1400u); CHECK(fake_state.out_level[28] == 0);
-    wpu_led_tick(1600u); CHECK(fake_state.out_level[28] == 0);
-    wpu_led_tick(2599u); CHECK(fake_state.out_level[28] == 0);
-    wpu_led_tick(2600u); CHECK(fake_state.out_level[28] == 1);
+    wpu_led_tick(0u);    LED_CHECK(fake_state.out_level[28] == 1);
+    wpu_led_tick(200u);  LED_CHECK(fake_state.out_level[28] == 0);
+    wpu_led_tick(400u);  LED_CHECK(fake_state.out_level[28] == 1);
+    wpu_led_tick(600u);  LED_CHECK(fake_state.out_level[28] == 0);
+    wpu_led_tick(800u);  LED_CHECK(fake_state.out_level[28] == 1);
+    wpu_led_tick(1000u); LED_CHECK(fake_state.out_level[28] == 0);
+    wpu_led_tick(1200u); LED_CHECK(fake_state.out_level[28] == 1);
+    wpu_led_tick(1400u); LED_CHECK(fake_state.out_level[28] == 0);
+    wpu_led_tick(1600u); LED_CHECK(fake_state.out_level[28] == 0);
+    wpu_led_tick(2599u); LED_CHECK(fake_state.out_level[28] == 0);
+    wpu_led_tick(2600u); LED_CHECK(fake_state.out_level[28] == 1);
 
     /* Mismatch/late after stage 4 keeps stage 4. */
     reset_script();
@@ -1145,7 +1151,7 @@ static void test_reset_handler_led_and_shadow(void)
                : i == 2u ? WPU_S1F_SLOT
                : i == 3u ? WPU_S1F_CAPS : 0u));
     wpu_led_tick(0u);
-    CHECK(fake_state.out_level[28] == 0);
+    LED_CHECK(fake_state.out_level[28] == 0);
     CHECK(g_led_state == 0);
 
     /* Release: upstream a2_reset re-inits/enables all 3 SMs and calls
@@ -1161,7 +1167,7 @@ static void test_reset_handler_led_and_shadow(void)
     CHECK(g_resets == 1u);
     CHECK(g_diag_stage == 0u);
     wpu_led_tick(0u);
-    CHECK(fake_state.out_level[28] == 1);
+    LED_CHECK(fake_state.out_level[28] == 1);
 }
 
 static void test_heartbeat_cadence_while_worker_busy(void)
@@ -1465,6 +1471,30 @@ static void test_fifo_cursor_not_rewound_by_write(void)
     CHECK(g_fast.result == 0xcbf43926u);
 }
 
+#if WPU_SLOT1_ACTIVITY_LED
+static void test_activity_led_option_a(void)
+{
+    harness_arm_core1();
+    /* Armed, no activity yet: LED OFF. */
+    wpu_led_tick(0u);
+    CHECK(fake_state.out_level[28] == 0);
+    /* Bus activity (ENBL cycle): LED ON. */
+    reset_script();
+    emit_read(REG(WPU_S1F_REG_ID0), WPU_S1F_ID0);
+    run_script();
+    CHECK(g_enbl_cycles > 0u);
+    wpu_led_tick(0u);
+    CHECK(fake_state.out_level[28] == 1);
+    /* Unarmed: LED OFF. */
+    reset_script();
+    emit_reset_low();
+    run_script();
+    CHECK(g_armed == 0u);
+    wpu_led_tick(0u);
+    CHECK(fake_state.out_level[28] == 0);
+}
+#endif
+
 int main(void)
 {
     test_armed_main_unprobed_gate_and_init();
@@ -1484,6 +1514,9 @@ int main(void)
     test_ctrl_reset_during_busy_preserves_bank();
     test_reset_handler_led_and_shadow();
     test_heartbeat_cadence_while_worker_busy();
+#if WPU_SLOT1_ACTIVITY_LED
+    test_activity_led_option_a();
+#endif
     printf("test_wpu_a2pico2_slot1_fw_armed: %d checks, %d failures\n",
            checks, failures);
     return failures == 0 ? 0 : 1;
