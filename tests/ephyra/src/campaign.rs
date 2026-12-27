@@ -97,6 +97,7 @@ use crate::case::{
     WfbCase, wfb_gen,
     WaoCase, wao_gen,
     PncCase, pnc_gen,
+    PdsCase, pds_gen,
     Am2Case, am2_gen,
     WrvCase, wrv_gen,
     WtwCase, wtw_gen,
@@ -2178,6 +2179,7 @@ find_arms! {
     "msh_edfix_staging_safety" => mes_gen(), MesCase, crate::msh_edfix_staging_safety::run_mes_clean;
     "find_cmd_path_bound" => fcp_gen(), FcpCase, crate::find_cmd_path_bound::run_fcp_clean;
     "dirty_mem_process_contract" => dmp_gen(), DmpCase, crate::dirty_mem_process_contract::run_dmp_clean;
+    "pd_stat_contract" => pds_gen(), PdsCase, crate::pd_stat::run_pds_clean;
     "msh_cmd_pos_reserved" => mcp_gen(), McpCase, crate::msh_cmd_pos_reserved::run_mcp_clean;
     "direct_drv_stride" => dds_gen(), DdsCase, crate::direct_drv_stride::run_dds_clean;
     "timeout_nap_and_vfs_mode" => tnv_gen(), TnvCase, crate::timeout_nap_and_vfs_mode::run_tnv_clean;
@@ -4941,7 +4943,7 @@ fn run_axf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 196] = [
+const SLICES: [(&str, SliceFn); 197] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -5138,6 +5140,7 @@ const SLICES: [(&str, SliceFn); 196] = [
     ("find_wide_dirent_readdirw", run_fwd_slice),
     ("msh_cmd_pos_word_boundary", run_mcb_slice),
     ("dirty_mem_process_contract", run_dmp_slice),
+    ("pd_stat_contract", run_pds_slice),
 ];
 
 /// Single source of truth for the registered slice count (A2-1398):
@@ -13335,3 +13338,46 @@ fn run_pwp_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
     finish("pwdb_pwhash", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
+
+fn run_pds_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<PdsCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_pd_stat_contract", seed, budget), pds_gen(), |case: PdsCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() { a.discarded += 1; return; }
+            for inp in &case.inputs {
+                a.coverage.insert(match inp.kind { 0 => "pds_wire".into(), 1 => "pds_sdk_parse".into(), 2 => "pds_errno".into(), _ => "pds_access".into() });
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::pd_stat::run_pds_clean(&case, false) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::pd_stat::pds_witness_case());
+    let modes = crate::pd_stat::PDS_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::pd_stat::run_pds(c, m) {
+                if !r.passed { kill.killed = true; kill.signature = r.failure_signature.clone(); break 'kill; }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::pd_stat::run_pds(c, crate::pd_stat::PdsMut::Clean),
+            crate::pd_stat::run_pds(c, crate::pd_stat::PdsMut::Clean),
+        ) { (Ok(x), Ok(y)) => replay_ok(&x, &y), _ => false },
+        None => false,
+    };
+    finish("pd_stat_contract", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}

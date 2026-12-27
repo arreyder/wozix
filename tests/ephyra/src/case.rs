@@ -29018,3 +29018,59 @@ fn mutate_dmp(c: &DmpCase, g: &mut Source) -> DmpCase {
 }
 pub fn dmp_gen() -> impl ephyra::Gen<Value = DmpCase> { gen_dmp.with_shrink(shrink_dmp).with_mutate(mutate_dmp).boxed() }
 pub fn dmp_shrink_candidates(c: &DmpCase) -> Vec<DmpCase> { let mut v = Vec::new(); let _ = shrink_dmp(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }
+
+/// Upper bound on inputs per `PdsCase` (A2-3891, gh#35 Slice 2).
+pub const PDS_MAX_INPUTS: usize = 32;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PdsInput { pub kind: u8, pub p0: u32, pub p1: u32, pub p2: u32, pub p3: u32, pub p4: u32, pub p5: u32, pub p6: u32, pub p7: u32 }
+impl PdsInput { fn new(kind: u8, p0: u32, p1: u32, p2: u32, p3: u32, p4: u32, p5: u32, p6: u32, p7: u32) -> Self { Self { kind, p0, p1, p2, p3, p4, p5, p6, p7 } } }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PdsCase { pub inputs: Vec<PdsInput> }
+impl PdsCase {
+    pub fn in_support(&self) -> bool {
+        if self.inputs.is_empty() || self.inputs.len() > PDS_MAX_INPUTS { return false; }
+        for i in &self.inputs {
+            if i.kind > 3 || i.p2 != 0 || i.p3 != 0 || i.p4 != 0 || i.p5 != 0 || i.p6 != 0 || i.p7 != 0 { return false; }
+            if i.kind == 1 { if i.p1 > 1 { return false; } } else if i.p1 != 0 { return false; }
+            if i.p0 > 5 { return false; }
+        }
+        true
+    }
+    pub fn size(&self) -> u64 { self.inputs.len() as u64 * 2 + self.inputs.iter().map(|i| 1 + (i.p0 > 0) as u64 + i.p0 as u64 + i.p1 as u64).sum::<u64>() }
+}
+pub fn pds_witness_inputs() -> Vec<PdsInput> {
+    let mut v = Vec::new();
+    for k in 0..4u8 { for p0 in 0..=5u32 { v.push(PdsInput::new(k, p0, 0,0,0,0,0,0,0)); } }
+    for p0 in 0..=5u32 { v.push(PdsInput::new(1, p0, 1,0,0,0,0,0,0)); }
+    v
+}
+fn pds_input(g: &mut Source) -> PdsInput { let k = g.int(0u32..4) as u8; let p1 = if k == 1 && g.int(0u32..4) == 0 { 1 } else { 0 }; PdsInput::new(k, g.int(0u32..=5), p1,0,0,0,0,0,0) }
+fn gen_pds(g: &mut Source) -> PdsCase {
+    let mut inputs = Vec::new();
+    if g.int(0u32..4) == 0 { inputs = pds_witness_inputs(); } else {
+        let n = g.int(1u32..=PDS_MAX_INPUTS as u32);
+        for _ in 0..n { inputs.push(pds_input(g)); }
+    }
+    inputs.truncate(PDS_MAX_INPUTS);
+    let c = PdsCase { inputs };
+    if c.in_support() { c } else { PdsCase { inputs: pds_witness_inputs() } }
+}
+fn shrink_pds(c: &PdsCase, visitor: &mut dyn FnMut(PdsCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let emit = |cand: PdsCase, visitor: &mut dyn FnMut(PdsCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand != *c && cand.in_support() && cand.size() < c.size() { return visitor(cand); }
+        ControlFlow::Continue(())
+    };
+    if c.inputs.len() > 1 { for idx in 0..c.inputs.len() { let mut cand = c.clone(); cand.inputs.remove(idx); if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } } }
+    for idx in 0..c.inputs.len() { if c.inputs[idx].p0 == 0 { continue; } let mut cand = c.clone(); cand.inputs[idx].p0 = 0; if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } }
+    for idx in 0..c.inputs.len() { if c.inputs[idx].p1 == 0 { continue; } let mut cand = c.clone(); cand.inputs[idx].p1 = 0; if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } }
+    ControlFlow::Continue(())
+}
+fn mutate_pds(c: &PdsCase, g: &mut Source) -> PdsCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 { let i = g.int(0usize..m.inputs.len()); m.inputs[i] = pds_input(g); }
+    else if m.inputs.len() < PDS_MAX_INPUTS { m.inputs.push(pds_input(g)); }
+    if !m.in_support() { m = c.clone(); }
+    m
+}
+pub fn pds_gen() -> impl ephyra::Gen<Value = PdsCase> { gen_pds.with_shrink(shrink_pds).with_mutate(mutate_pds).boxed() }
+pub fn pds_shrink_candidates(c: &PdsCase) -> Vec<PdsCase> { let mut v = Vec::new(); let _ = shrink_pds(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }

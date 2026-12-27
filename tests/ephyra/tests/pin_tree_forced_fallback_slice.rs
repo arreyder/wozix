@@ -70,6 +70,7 @@ fn forced_fallback_resolves_every_pinned_slice() {
     check("msh_redir", a2::msh_redir::msh_redir_tree(), a2::msh_redir::msh_redir_pins);
     check("wpuasm_and_wpuctl_file_offload_contract", a2::wpuasm_wpuctl_file_offload::wao_tree(), a2::wpuasm_wpuctl_file_offload::wao_pins);
     check("pdos_neg_cache_contract", a2::pdos_neg_cache::pnc_tree(), a2::pdos_neg_cache::pnc_pins);
+    check("pd_stat_contract", a2::pd_stat::pds_tree(), a2::pd_stat::pds_pins);
     check("a2mux_phase2_detach_reattach_contract", a2::a2mux_phase2_detach_reattach::am2_tree(), a2::a2mux_phase2_detach_reattach::am2_pins);
     check("wpu_runtime_verifier_contract", a2::wpu_runtime_verifier::wrv_tree(), a2::wpu_runtime_verifier::wrv_pins);
     check("wpu_trace_wsp_and_wpuctl_contract", a2::wpu_trace_wsp_and_wpuctl::wtw_tree(), a2::wpu_trace_wsp_and_wpuctl::wtw_pins);
