@@ -26,9 +26,11 @@ and asserts:
 Without the env var the base comparison is skipped (candidate-only gates);
 the handback run sets it.
 """
+import errno
 import os
 import pty
 import select
+import signal
 import subprocess
 import sys
 import tempfile
@@ -38,20 +40,26 @@ import tty
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PROMPT = b'P> '
 N_MIN, N_MAX = 126, 254
+SHELL_DEADLINE_S = 60.0
+WRITE_SLICE = 256
 
 
 def build(t):
     plain = os.path.join(t, 'msh-plain')
     counted = os.path.join(t, 'msh-counted')
     obj = os.path.join(t, 'msh-count.o')
+    pobj = os.path.join(t, 'msh-plain.o')
     common = ['gcc', '-std=gnu99', '-O1', '-g', '-w',
               '-fsanitize=address,undefined', '-DMSH_HOST',
               '-I', os.path.join(ROOT, 'apps/maux')]
-    subprocess.run(common + ['-o', plain, os.path.join(ROOT, 'apps/maux/msh.c')],
+    src = os.path.join(ROOT, 'apps/maux/msh.c')
+    # Compile both objects separately so ccache can reuse them across runs
+    # (a compile+link gcc call is not cached); the produced binaries and
+    # diagnostic flags are unchanged.
+    subprocess.run(common + ['-c', src, '-o', pobj], check=True)
+    subprocess.run(common + ['-Dwrite=msh_count_write', '-c', src, '-o', obj],
                    check=True)
-    subprocess.run(common + ['-Dwrite=msh_count_write', '-c',
-                             os.path.join(ROOT, 'apps/maux/msh.c'), '-o', obj],
-                   check=True)
+    subprocess.run(common + [pobj, '-o', plain], check=True)
     subprocess.run(common + [obj, os.path.join(ROOT, 'apps/maux/msh_writecount_host.c'),
                              '-o', counted], check=True)
     return plain, counted
@@ -68,7 +76,15 @@ def key_round(n):
 
 
 def run_shell(exe, keys, log):
-    """Return (pty bytes, child exit status)."""
+    """Return (pty bytes, child exit status).
+
+    A2-3903 / gh#47: a Linux PTY buffers only ~4 KiB in each direction.  A
+    single blocking write of a whole key_round() can fill the master->slave
+    buffer while msh's echoed repaint fills slave->master, leaving both sides
+    blocked at 0% CPU.  Keep the master non-blocking and drive input/output
+    together with bounded select() windows plus one hard per-shell deadline;
+    on expiry kill/reap the child and fail loudly with the progress state.
+    """
     pid, fd = pty.fork()
     if pid == 0:
         env = {'PS1': PROMPT.decode(), 'PATH': '/bin',
@@ -82,61 +98,159 @@ def run_shell(exe, keys, log):
     # echo keys that race a command's execution window (timing-dependent pty
     # bytes).  Raw saves make the whole sweep byte-deterministic.
     tty.setraw(fd)
+    os.set_blocking(fd, False)
 
     out = bytearray()
+    start = time.monotonic()
+    deadline = start + SHELL_DEADLINE_S
+    phase = 'prompt'
+    chunk_len = 0
+    chunk_off = 0
+    closed = False
+    reaped = False
+    fd_closed = False
 
-    def drain(timeout):
-        end = time.monotonic() + timeout
-        while time.monotonic() < end:
-            r = select.select([fd], [], [], max(0, end - time.monotonic()))[0]
-            if not r:
-                break
-            try:
-                chunk = os.read(fd, 65536)
-            except OSError:
-                return False
-            if not chunk:
-                return False
-            out.extend(chunk)
-        return True
-
-    end = time.monotonic() + 10
-    while PROMPT not in out and time.monotonic() < end:
-        drain(0.5)
-    if PROMPT not in out:
-        raise SystemExit('a21927: no prompt; got %r' % bytes(out))
-    del out[:out.index(PROMPT) + len(PROMPT)]
-
-    for chunk in keys:
-        try:
-            os.write(fd, chunk)
-        except OSError:
-            break
-        drain(0.02)
+    def read_ready():
+        """Drain all currently readable PTY bytes; False on EOF/EIO."""
+        nonlocal closed
         while True:
-            more = select.select([fd], [], [], 0)[0]
-            if not more:
-                break
             try:
-                chunk = os.read(fd, 65536)
-            except OSError:
-                chunk = b''
-            if not chunk:
-                break
-            out.extend(chunk)
+                data = os.read(fd, 65536)
+            except BlockingIOError:
+                return True
+            except OSError as exc:
+                if exc.errno == errno.EIO:
+                    closed = True
+                    return False
+                raise
+            if not data:
+                closed = True
+                return False
+            out.extend(data)
 
+    def close_and_reap(force):
+        nonlocal reaped, fd_closed
+        if force and not reaped:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+            reap_end = time.monotonic() + 2.0
+            while time.monotonic() < reap_end:
+                try:
+                    wp, _ = os.waitpid(pid, os.WNOHANG)
+                except ChildProcessError:
+                    wp = pid
+                if wp == pid:
+                    reaped = True
+                    break
+                time.sleep(0.01)
+        if not fd_closed:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            fd_closed = True
+
+    def fail(reason):
+        detail = ('%s (phase=%s elapsed=%.2fs deadline=%.1fs out=%d B '
+                  'pending=%d/%d B closed=%s)'
+                  % (reason, phase, time.monotonic() - start,
+                     SHELL_DEADLINE_S, len(out), chunk_len - chunk_off,
+                     chunk_len, closed))
+        if out:
+            detail += ' tail=%r' % bytes(out[-120:])
+        close_and_reap(True)
+        raise SystemExit('a21927: shell %s: %s' % (exe, detail))
+
+    def pump_write(data):
+        """Write small slices of data while draining output whenever ready."""
+        nonlocal phase, chunk_len, chunk_off, closed
+        view = memoryview(data)
+        chunk_len = len(view)
+        chunk_off = 0
+        while chunk_off < len(view):
+            if closed:
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                fail('wall deadline exceeded writing keys')
+            readable, writable, _ = select.select(
+                [fd], [fd], [], min(remaining, 0.25))
+            if readable and not read_ready():
+                return
+            if writable and not closed:
+                try:
+                    written = os.write(
+                        fd, view[chunk_off:chunk_off + WRITE_SLICE])
+                except BlockingIOError:
+                    written = 0
+                except OSError as exc:
+                    if exc.errno == errno.EIO:
+                        closed = True
+                        return
+                    raise
+                chunk_off += written
+
+    finished = False
     try:
-        os.write(fd, b'exit\n')
-    except OSError:
-        pass
-    drain(0.5)
-    try:
-        _, st = os.waitpid(pid, 0)
-    except ChildProcessError:
-        st = 0
-    drain(0.1)
-    os.close(fd)
-    return bytes(out), (os.waitstatus_to_exitcode(st) if os.WIFEXITED(st) else -st)
+        # Wait for the initial prompt (10s sub-limit inside the hard deadline).
+        prompt_end = min(deadline, time.monotonic() + 10)
+        while PROMPT not in out:
+            if closed:
+                fail('child closed PTY before initial prompt')
+            now = time.monotonic()
+            if now >= prompt_end:
+                fail('no prompt')
+            readable = select.select(
+                [fd], [], [], min(prompt_end - now, 0.5))[0]
+            if readable:
+                read_ready()
+        del out[:out.index(PROMPT) + len(PROMPT)]
+
+        for chunk in keys:
+            phase = 'keys'
+            pump_write(chunk)
+            if closed:
+                break
+            read_ready()
+
+        if not closed:
+            phase = 'exit'
+            pump_write(b'exit\n')
+
+        # Wait for exit while draining any remaining output, deadline-bounded.
+        phase = 'wait-exit'
+        status = None
+        while status is None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                fail('wall deadline exceeded waiting for shell exit')
+            try:
+                wp, st = os.waitpid(pid, os.WNOHANG)
+            except ChildProcessError:
+                wp, st = pid, 0
+            if wp == pid:
+                reaped = True
+                status = st
+                break
+            if not closed:
+                readable = select.select(
+                    [fd], [], [], min(remaining, 0.05))[0]
+                if readable:
+                    read_ready()
+            else:
+                time.sleep(0.01)
+        while not closed:
+            if not select.select([fd], [], [], 0)[0]:
+                break
+            if not read_ready():
+                break
+        rc = os.waitstatus_to_exitcode(status) if os.WIFEXITED(status) else -status
+        finished = True
+        return bytes(out), rc
+    finally:
+        close_and_reap(not finished)
 
 
 def read_log(path):
