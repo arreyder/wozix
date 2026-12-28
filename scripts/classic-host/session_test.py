@@ -86,6 +86,23 @@ def records():
     return [raw[i:i + 32] for i in range(0, len(raw) - 31, 32)
             if raw[i] == 0xA2 and raw[i + 1] == 1]
 
+def pid_bytes_ok(rec, getty_pid, shell_pid):
+    # utmp.h stores rec[2]=shell pid and rec[3]=getty pid, each (unsigned char)
+    # truncated. Asserting rec[2] != 0 flakes 1-in-256 when pid % 256 == 0.
+    if rec[3] != (getty_pid & 0xff):
+        return False
+    if shell_pid is None:
+        return True
+    return rec[2] == (shell_pid & 0xff)
+
+
+def shell_child_pid(getty_pid):
+    try:
+        kids = open('/proc/%d/task/%d/children' % (getty_pid, getty_pid)).read().split()
+    except OSError:
+        return None
+    return int(kids[0]) if kids else None
+
 
 def start(*args, **more):
     for p in (UTMP, UTMP + '.2', REGS):
@@ -104,8 +121,14 @@ try:
     send(b'\r\n')
     check(expect(b'msh$ '), 'a prompt after Return')
     r = records()
-    check(len(r) == 1 and r[0][4:10] == b'ttya0\0' and
-          r[0][14:20] == b'owner\0' and r[0][2] != 0, 'the session is recorded')
+    shell_pid = shell_child_pid(g.pid) if len(r) == 1 else None
+    recorded = (len(r) == 1 and r[0][4:10] == b'ttya0\0' and
+                r[0][14:20] == b'owner\0' and
+                pid_bytes_ok(r[0], g.pid, shell_pid))
+    if not recorded and r:
+        print('      record bytes: %s getty_pid=%s shell_pid=%s' %
+              (r[0].hex(), g.pid, shell_pid))
+    check(recorded, 'the session is recorded')
     send(b'echo hi\r')
     check(expect(b'echo hi\r\nhi\r\nmsh$ '), 'typed text echoed, output CR LF')
     send(b'x=42\r\n')
