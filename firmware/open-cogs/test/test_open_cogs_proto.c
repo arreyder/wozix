@@ -5,6 +5,7 @@
  * rejection, mid-transfer cancel/reset recovery, ring backpressure,
  * bus-phase OE discipline, and the static RAM budget.
  */
+#include <pthread.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -376,6 +377,127 @@ static void test_static_budget(void)
     CHECK(COGS_H2C_FIFO_BYTES + COGS_C2H_FIFO_BYTES == 20480u);
 }
 
+/* ---- A2-4053: paired-generation cross-core flush ---- */
+static void test_paired_flush_semantics(void)
+{
+    static uint8_t st[16];
+    cogs_ring_t ring;
+    uint8_t b = 0;
+    cogs_ring_init(&ring, st, sizeof(st));
+    for (unsigned i = 0; i < 5; i++) {
+        CHECK(cogs_ring_push(&ring, (uint8_t)i) == COGS_OK);
+    }
+    cogs_ring_flush_request(&ring); /* requester never writes tail */
+    CHECK(ring.tail == 0u);
+    CHECK(cogs_ring_flush_pending(&ring));
+    CHECK(cogs_ring_is_empty(&ring)); /* logical view */
+    CHECK(cogs_ring_peek(&ring, &b) == COGS_ERR_EMPTY);
+    CHECK(cogs_ring_free(&ring) == 11u); /* producer stays conservative */
+    CHECK(cogs_ring_push(&ring, 0x55) == COGS_OK); /* post-reset byte */
+    CHECK(cogs_ring_count(&ring) == 1u);
+    CHECK(cogs_ring_pop(&ring, &b) == COGS_OK && b == 0x55); /* survives */
+    CHECK(!cogs_ring_flush_pending(&ring));
+    /* Consumer already past the snapshot: tail must not move back. */
+    CHECK(cogs_ring_push(&ring, 1) == COGS_OK);
+    CHECK(cogs_ring_push(&ring, 2) == COGS_OK);
+    ring.flush_target = ring.tail - 1u;
+    ring.flush_req++;
+    CHECK(cogs_ring_pop(&ring, &b) == COGS_OK && b == 1);
+    CHECK(cogs_ring_pop(&ring, &b) == COGS_OK && b == 2);
+    CHECK(cogs_ring_pop(&ring, &b) == COGS_ERR_EMPTY);
+
+    /* Device reset: generation paired with the bus-core ack. */
+    static cogs_dev_t dev;
+    cogs_dev_init(&dev);
+    CHECK(!cogs_dev_ack_generation(&dev));
+    CHECK(cogs_ring_push(&dev.c2h, 0x11) == COGS_OK);
+    cogs_dev_reset(&dev);
+    CHECK(dev.generation != dev.generation_ack);
+    CHECK(cogs_dev_ack_generation(&dev));
+    CHECK(dev.generation == dev.generation_ack);
+    CHECK(!cogs_ring_flush_pending(&dev.c2h));
+    CHECK(cogs_ring_pop(&dev.c2h, &b) == COGS_ERR_EMPTY);
+    cogs_proto_cancel(&dev);
+    CHECK(cogs_dev_ack_generation(&dev));
+    CHECK(!cogs_dev_ack_generation(&dev));
+}
+
+#define RACE_BYTES 400000u
+static cogs_ring_t race_ring;
+static uint8_t race_st[64];
+static volatile int race_done;
+static volatile unsigned race_errors;
+static volatile unsigned race_jumps;
+
+static void *race_producer(void *arg)
+{
+    (void)arg;
+    for (uint32_t i = 1; i <= RACE_BYTES;) {
+        if (cogs_ring_push(&race_ring, (uint8_t)i) == COGS_OK) {
+            i++;
+        }
+    }
+    race_done = 1;
+    return NULL;
+}
+
+static void *race_requester(void *arg)
+{
+    (void)arg;
+    while (!race_done) {
+        cogs_ring_flush_request(&race_ring);
+        for (volatile int k = 0; k < 2000; k++) {
+        }
+    }
+    return NULL;
+}
+
+static void test_flush_race_stress(void)
+{
+    pthread_t p, r;
+    uint8_t b = 0;
+    uint32_t prev_idx = 0;
+    int have_prev = 0;
+    cogs_ring_init(&race_ring, race_st, sizeof(race_st));
+    race_done = 0;
+    pthread_create(&p, NULL, race_producer, NULL);
+    pthread_create(&r, NULL, race_requester, NULL);
+    for (;;) {
+        uint32_t used = race_ring.head - race_ring.tail;
+        if (used > sizeof(race_st)) {
+            race_errors++;
+        }
+        uint32_t t0 = race_ring.tail;
+        if (cogs_ring_pop(&race_ring, &b) == COGS_OK) {
+            uint32_t idx = race_ring.tail - 1u;
+            if ((uint8_t)(idx + 1u) != b || idx - t0 > sizeof(race_st)) {
+                race_errors++; /* byte/index mismatch or skip > capacity */
+            }
+            /* Strictly forward by 32-bit index: never replays or
+             * reorders. Each sync skips at most one full ring (checked
+             * above against t0), but a pop may apply a flush and then
+             * return EMPTY, so the cumulative gap between delivered
+             * bytes can span several flushes and exceed capacity. */
+            if (have_prev && (int32_t)(idx - prev_idx) <= 0) {
+                race_errors++;
+            }
+            if (have_prev && idx != prev_idx + 1u) {
+                race_jumps++;
+            }
+            prev_idx = idx;
+            have_prev = 1;
+        } else if (race_done && race_ring.head == race_ring.tail) {
+            break;
+        }
+    }
+    pthread_join(p, NULL);
+    pthread_join(r, NULL);
+    CHECK(race_errors == 0u);
+    CHECK(race_ring.head == RACE_BYTES);
+    printf("flush race: %u flush skips observed, %u errors\n", race_jumps,
+           race_errors);
+}
+
 int main(void)
 {
     test_pinmap_contract();
@@ -388,6 +510,8 @@ int main(void)
     test_backpressure();
     test_bus_model_phases();
     test_static_budget();
+    test_paired_flush_semantics();
+    test_flush_race_stress();
     printf("open-cogs proto tests: %d checks, %d failed\n", checks_run,
            checks_failed);
     if (checks_failed == 0) {

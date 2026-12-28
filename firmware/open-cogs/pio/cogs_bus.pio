@@ -63,7 +63,8 @@ start:
     mov pindirs, ~null side 0b110 ; D0-D7 to outputs, DATA_OE + DIR toward slot
     nop side 0b110              ; hold the drive window (tune at Phase 5)
     nop side 0b110
-    mov pindirs, null side 0b000 ; release pins back to inputs, OE off
+    wait 1 gpio 2 side 0b110    ; hold DATA_OE + DIR through ENBL rise (65C02 hold time)
+    mov pindirs, null side 0b000 ; only then tri-state: pins to inputs, OE off
     jmp start
 
 ; ----------------------------------------------------------------------
@@ -78,7 +79,8 @@ start:
 .side_set 3 opt
 start:
     pull block                  ; core token: cycle decoded as WRITE
-    wait 0 gpio 2               ; data phase of the latched write cycle
+    jmp pin late                ; EXECCTRL jmp_pin=GPIO2: ENBL already high = late token
+
     nop side 0b010              ; assert DATA_OE toward RP2350 BEFORE sampling
     nop side 0b010              ; settle: 74LVC245 enable + 2-cycle sync + 65C02 data setup
     nop side 0b010              ; settle (tune at Phase 5)
@@ -87,4 +89,12 @@ start:
     push block side 0b000       ; de-assert DATA_OE ON push: FIFO stall cannot hold OE asserted
     mov pindirs, null side 0b000 ; OE off, pins stay inputs
     wait 1 gpio 2 side 0b000    ; re-arm only after ENBL release (1 sample/cycle)
+    jmp start
+late:
+    ; Late token: the decoded write cycle already ended. Never sample
+    ; (the next cycle may be a read or belong to another card); push
+    ; an all-ones sentinel (an 8-bit sample can never be 0xFFFFFFFF)
+    ; so the core counts the dropped write, and never touch side pins.
+    mov isr, ~null
+    push noblock
     jmp start

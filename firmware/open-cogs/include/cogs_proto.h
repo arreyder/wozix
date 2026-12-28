@@ -112,7 +112,21 @@ typedef struct {
     uint32_t mask; /* capacity - 1 (capacity is a power of two) */
     volatile uint32_t head; /* producer counter */
     volatile uint32_t tail; /* consumer counter */
+    /* Paired cross-core flush generations (A2-4053). The single
+     * requester (the core running reset/cancel) snapshots head into
+     * flush_target, then bumps flush_req. Only the consumer applies
+     * it (tail = target, never backwards) and copies flush_req into
+     * flush_ack, so tail keeps exactly one writer and bytes pushed
+     * after the request survive the flush. */
+    volatile uint32_t flush_target;
+    volatile uint32_t flush_req;
+    volatile uint32_t flush_ack;
 } cogs_ring_t;
+
+/* Compiler barrier; the RP2350 platform layer overrides with DMB. */
+#ifndef COGS_BARRIER
+#define COGS_BARRIER() __asm__ __volatile__("" ::: "memory")
+#endif
 
 void cogs_ring_init(cogs_ring_t *ring, uint8_t *storage, uint32_t capacity);
 uint32_t cogs_ring_count(const cogs_ring_t *ring);
@@ -122,7 +136,10 @@ bool cogs_ring_is_full(const cogs_ring_t *ring);
 int cogs_ring_push(cogs_ring_t *ring, uint8_t byte); /* COGS_OK/ERR_FULL */
 int cogs_ring_pop(cogs_ring_t *ring, uint8_t *byte_out); /* OK/ERR_EMPTY */
 int cogs_ring_peek(const cogs_ring_t *ring, uint8_t *byte_out);
-void cogs_ring_flush(cogs_ring_t *ring);
+void cogs_ring_flush(cogs_ring_t *ring); /* request + apply (consumer/single context) */
+void cogs_ring_flush_request(cogs_ring_t *ring); /* any core; single requester */
+bool cogs_ring_flush_pending(const cogs_ring_t *ring);
+void cogs_ring_consumer_sync(cogs_ring_t *ring); /* consumer side only */
 
 /* Frame parser states for [op][len_lo][len_hi][payload] on H2C. */
 enum cogs_parser_state {
@@ -159,7 +176,8 @@ typedef struct {
     uint8_t h2c_storage[COGS_H2C_FIFO_BYTES];
     uint8_t c2h_storage[COGS_C2H_FIFO_BYTES];
     cogs_parser_t parser;
-    uint32_t generation; /* reset/cancel generation counter */
+    uint32_t generation; /* reset/cancel request generation (requester core) */
+    volatile uint32_t generation_ack; /* acknowledged by the bus core */
     uint32_t sync; /* SYNC register generation */
     uint8_t rxhi_latch;
     bool error_sticky;
@@ -191,6 +209,10 @@ enum cogs_parse_event cogs_proto_feed(cogs_dev_t *dev, uint8_t byte);
 
 /* Abort any partial frame, reset the parser, bump the generation. */
 void cogs_proto_cancel(cogs_dev_t *dev);
+/* Bus core: acknowledge the latest reset/cancel generation (applies
+ * pending ring flushes on the rings it consumes). Returns true if a
+ * new generation was observed. */
+bool cogs_dev_ack_generation(cogs_dev_t *dev);
 void cogs_parser_reset(cogs_parser_t *parser);
 
 #endif /* COGS_PROTO_H */

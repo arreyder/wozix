@@ -15,26 +15,74 @@ void cogs_ring_init(cogs_ring_t *ring, uint8_t *storage, uint32_t capacity)
     ring->mask = capacity - 1u;
     ring->head = 0;
     ring->tail = 0;
+    ring->flush_target = 0;
+    ring->flush_req = 0;
+    ring->flush_ack = 0;
 }
 
+void cogs_ring_flush_request(cogs_ring_t *ring)
+{
+    ring->flush_target = ring->head;
+    COGS_BARRIER();
+    ring->flush_req = ring->flush_req + 1u;
+}
+
+bool cogs_ring_flush_pending(const cogs_ring_t *ring)
+{
+    return ring->flush_req != ring->flush_ack;
+}
+
+void cogs_ring_consumer_sync(cogs_ring_t *ring)
+{
+    uint32_t req = ring->flush_req;
+    if (req == ring->flush_ack) {
+        return;
+    }
+    COGS_BARRIER();
+    uint32_t target = ring->flush_target;
+    uint32_t tail = ring->tail;
+    /* Never move tail backwards: the consumer may already be past
+     * the snapshot, which would replay bytes. */
+    if ((int32_t)(target - tail) > 0) {
+        ring->tail = target;
+    }
+    COGS_BARRIER();
+    ring->flush_ack = req;
+}
+
+static uint32_t ring_used(const cogs_ring_t *ring)
+{
+    return ring->head - ring->tail; /* physical occupancy */
+}
+
+/* Logical count: bytes the consumer will still deliver. */
 uint32_t cogs_ring_count(const cogs_ring_t *ring)
 {
-    return ring->head - ring->tail;
+    uint32_t head = ring->head;
+    uint32_t tail = ring->tail;
+    if (cogs_ring_flush_pending(ring)) {
+        uint32_t target = ring->flush_target;
+        if ((int32_t)(target - tail) > 0) {
+            tail = target;
+        }
+    }
+    return head - tail;
 }
 
+/* Producer view is physical (conservative until the consumer acks). */
 uint32_t cogs_ring_free(const cogs_ring_t *ring)
 {
-    return (ring->mask + 1u) - cogs_ring_count(ring);
+    return (ring->mask + 1u) - ring_used(ring);
 }
 
 bool cogs_ring_is_empty(const cogs_ring_t *ring)
 {
-    return ring->head == ring->tail;
+    return cogs_ring_count(ring) == 0u;
 }
 
 bool cogs_ring_is_full(const cogs_ring_t *ring)
 {
-    return cogs_ring_count(ring) == ring->mask + 1u;
+    return ring_used(ring) == ring->mask + 1u;
 }
 
 int cogs_ring_push(cogs_ring_t *ring, uint8_t byte)
@@ -43,7 +91,8 @@ int cogs_ring_push(cogs_ring_t *ring, uint8_t byte)
         return COGS_ERR_FULL;
     }
     ring->storage[ring->head & ring->mask] = byte;
-    ring->head++;
+    COGS_BARRIER(); /* publish the byte before the counter */
+    ring->head = ring->head + 1u;
     return COGS_OK;
 }
 
@@ -52,11 +101,14 @@ int cogs_ring_pop(cogs_ring_t *ring, uint8_t *byte_out)
     if (byte_out == NULL) {
         return COGS_ERR_PARAM;
     }
-    if (cogs_ring_is_empty(ring)) {
+    cogs_ring_consumer_sync(ring);
+    if (ring->head == ring->tail) {
         return COGS_ERR_EMPTY;
     }
+    COGS_BARRIER();
     *byte_out = ring->storage[ring->tail & ring->mask];
-    ring->tail++;
+    COGS_BARRIER();
+    ring->tail = ring->tail + 1u;
     return COGS_OK;
 }
 
@@ -65,16 +117,22 @@ int cogs_ring_peek(const cogs_ring_t *ring, uint8_t *byte_out)
     if (byte_out == NULL) {
         return COGS_ERR_PARAM;
     }
-    if (cogs_ring_is_empty(ring)) {
+    uint32_t tail = ring->tail;
+    if (cogs_ring_flush_pending(ring) &&
+        (int32_t)(ring->flush_target - tail) > 0) {
+        tail = ring->flush_target; /* const view of the pending flush */
+    }
+    if (ring->head == tail) {
         return COGS_ERR_EMPTY;
     }
-    *byte_out = ring->storage[ring->tail & ring->mask];
+    *byte_out = ring->storage[tail & ring->mask];
     return COGS_OK;
 }
 
 void cogs_ring_flush(cogs_ring_t *ring)
 {
-    ring->tail = ring->head;
+    cogs_ring_flush_request(ring);
+    cogs_ring_consumer_sync(ring);
 }
 
 /* ---- Device core ---- */
@@ -100,9 +158,13 @@ void cogs_dev_init(cogs_dev_t *dev)
 
 void cogs_dev_reset(cogs_dev_t *dev)
 {
-    cogs_ring_flush(&dev->h2c);
-    cogs_ring_flush(&dev->c2h);
+    /* Cross-core safe: request only; each ring's consumer applies the
+     * flush at its next pop/sync, so neither core writes the other's
+     * counter. Logical counts read empty immediately. */
+    cogs_ring_flush_request(&dev->h2c);
+    cogs_ring_flush_request(&dev->c2h);
     cogs_parser_reset(&dev->parser);
+    COGS_BARRIER();
     dev->generation++;
     dev->error_sticky = false;
     dev->rxhi_latch = 0;
@@ -111,7 +173,20 @@ void cogs_dev_reset(cogs_dev_t *dev)
 void cogs_proto_cancel(cogs_dev_t *dev)
 {
     cogs_parser_reset(&dev->parser);
+    COGS_BARRIER();
     dev->generation++;
+}
+
+bool cogs_dev_ack_generation(cogs_dev_t *dev)
+{
+    uint32_t gen = dev->generation;
+    if (gen == dev->generation_ack) {
+        return false;
+    }
+    COGS_BARRIER();
+    cogs_ring_consumer_sync(&dev->c2h); /* bus core consumes C2H */
+    dev->generation_ack = gen;
+    return true;
 }
 
 uint32_t cogs_caps(void)
@@ -232,12 +307,12 @@ int cogs_reg_write(cogs_dev_t *dev, unsigned offset, uint8_t value)
     }
     case COGS_REG_CONTROL:
         if ((value & COGS_CONTROL_FLUSH_H2C) != 0) {
-            cogs_ring_flush(&dev->h2c);
+            cogs_ring_flush_request(&dev->h2c); /* Core 1 consumes */
             cogs_parser_reset(&dev->parser);
             dev->sync++;
         }
         if ((value & COGS_CONTROL_FLUSH_C2H) != 0) {
-            cogs_ring_flush(&dev->c2h);
+            cogs_ring_flush_request(&dev->c2h);
         }
         if ((value & COGS_CONTROL_SOFT_RESET) != 0) {
             cogs_dev_reset(dev);
