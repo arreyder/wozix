@@ -21,3 +21,22 @@ int maux_offload_enabled(void)
         return 0;
     return 1;
 }
+
+/* A2-3984: shared in-process gate for the Slot-1 whole-plane lease.
+ * Kept here (the tiny libmaux member both clients already link for
+ * maux_offload_enabled) so streaming and dynamic-runtime contexts cannot
+ * both believe they own $C090-$C09F in one process. */
+static int wpu_plane_gate_open;
+
+int wpu_plane_gate_try(void)
+{
+    if (wpu_plane_gate_open)
+        return 0;
+    wpu_plane_gate_open = 1;
+    return 1;
+}
+
+void wpu_plane_gate_release(void)
+{
+    wpu_plane_gate_open = 0;
+}

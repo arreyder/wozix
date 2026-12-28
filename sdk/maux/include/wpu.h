@@ -45,7 +45,8 @@ typedef enum {
     WPU_OFFLOAD_TIMEOUT = -1,    /* READY never asserted; result is SW  */
     WPU_OFFLOAD_STALE = -2,      /* readback/offset mismatch; result SW */
     WPU_OFFLOAD_CONTENTION = -3, /* another transaction owns the window */
-    WPU_OFFLOAD_NOT_MMIO = -4    /* window is not a MMIO_V1 profile     */
+    WPU_OFFLOAD_NOT_MMIO = -4,   /* window is not a MMIO_V1 profile     */
+    WPU_OFFLOAD_ERROR = -5       /* device reported ERR / verify failed */
 } wpu_offload_status_t;
 
 wpu_offload_status_t wpu_mul32_st(uint32_t a, uint32_t b, uint32_t *out);

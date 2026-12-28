@@ -22,6 +22,7 @@
 #endif
 
 #include <wpu_slot1_stream.h>
+#include "wpu_gate.h"
 
 #ifndef WPU_S1_HOST_TEST
 /* Memory-mapped Slot-1 window: every STATUS/DATA access must reach the
@@ -502,18 +503,15 @@ static void s1_hw_fail(int *lease_fd)
 }
 
 /* In-process stream gate (inner lock; the fd-held lease is the
- * cross-process lock).  Deliberately local to this module: pulling
- * wpu_offload.o for its gate would drag the MMIO_V1 one-shot paths
- * into size-tight tools such as sha256sum (A2-3696). */
-static int s1_gate_open;
+ * cross-process lock).  A2-3984: shared through offload.c's tiny
+ * wpu_plane_gate_* pair so a legacy stream and a dynamic runtime
+ * context exclude each other in one process too (RFC #125 s3.7);
+ * no MMIO one-shot paths are pulled in. */
 static wpu_offload_status_t s1_gate_begin(void)
 {
-    if (s1_gate_open)
-        return WPU_OFFLOAD_CONTENTION;
-    s1_gate_open = 1;
-    return WPU_OFFLOAD_OK;
+    return wpu_plane_gate_try() ? WPU_OFFLOAD_OK : WPU_OFFLOAD_CONTENTION;
 }
-static void s1_gate_end(void) { s1_gate_open = 0; }
+static void s1_gate_end(void) { wpu_plane_gate_release(); }
 
 /* Shared device bring-up for a stream init op: probe + lease + gate.
  * Returns 1 device ready (*reclaimed set when a dead lease was broken),
