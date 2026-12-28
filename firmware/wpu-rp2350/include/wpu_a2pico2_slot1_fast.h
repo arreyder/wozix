@@ -312,10 +312,29 @@ typedef struct {
     uint32_t rt_total_in;
     uint32_t rt_chunk_count;
     uint8_t rt_arena[WPU_RT_MAX_ARENA_BYTES];
+    /* Core-1-visible published output (FIFO reads drain rt_out only
+     * while rt_out_active). Written solely by Core-1 poll() from the
+     * Core-0 staged work_rt_out_* pair gated by result_gen, or
+     * cleared by Core-1 control paths -- never by Core 0 (A2-4001
+     * FW-02). */
     uint8_t rt_out[WPU_RT_MAX_OUTPUT_BYTES];
     uint16_t rt_out_len;
     uint16_t rt_out_pos;
     uint8_t rt_out_active;
+    /* A2-4001 FW-02: monotonic abort generations bumped atomically
+     * by Core 1 (plain RESET/IRQ vs CANCEL/CLEAR-idle); reconciled
+     * by Core 0 at the start of the next RT job (rt_seen_* are
+     * Core-0 private). Core 1 never mutates the rt_load or
+     * rt_exec fields again, so an in-flight job cannot be torn. */
+    volatile uint32_t rt_reset_gen;
+    volatile uint32_t rt_cancel_gen;
+    uint32_t rt_seen_reset_gen;
+    uint32_t rt_seen_cancel_gen;
+    /* Core-0 staged per-job output publish (FW-02/FW-03): reset at
+     * every RT job start, set only by a successful EXEC/EXEC_END,
+     * copied to rt_out_* by poll() on a matching result_gen. */
+    uint16_t work_rt_out_len;
+    uint8_t work_rt_out_active;
 } wpu_a2pico2_slot1_fast_t;
 
 void wpu_a2pico2_slot1_fast_reset(wpu_a2pico2_slot1_fast_t *f);

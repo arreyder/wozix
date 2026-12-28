@@ -33,6 +33,10 @@ int wpu_rt_fast_available(void)
 
 uint32_t wpu_rt_fast_info(uint32_t selector)
 {
+    /* A2-4001 FW-06: unavailable binaries (CAPS bit5=0, RT commands
+     * UNSUPPORTED) must not advertise a live INFO descriptor. */
+    if (!wpu_rt_fast_available())
+        return 0u;
     switch (selector) {
     case 0: return WPU_RT_SIGNATURE;
     case 1: return WPU_RT_ABI_VERSION;
@@ -63,11 +67,16 @@ static uint32_t rt_rd32(const uint8_t *p)
            ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
+/* A2-4001 FW-02: Core 0 stages output only; the Core-1-visible
+ * rt_out_len/rt_out_pos/rt_out_active are published by poll()
+ * from work_rt_out_* on a matching result_gen. Invalidation here
+ * therefore clears only the staged pair (rt_out bytes are reused
+ * lazily, and are unreachable while the visible active flag the
+ * worker never touches stays as Core 1 left it). */
 static void rt_invalidate_output(wpu_a2pico2_slot1_fast_t *f)
 {
-    f->rt_out_len = 0;
-    f->rt_out_pos = 0;
-    f->rt_out_active = 0;
+    f->work_rt_out_len = 0;
+    f->work_rt_out_active = 0;
 }
 
 static void rt_clear_load(wpu_a2pico2_slot1_fast_t *f)
@@ -108,6 +117,34 @@ void wpu_rt_fast_idle_cleanup(wpu_a2pico2_slot1_fast_t *f)
     rt_clear_load(f);
     rt_clear_session(f);
     rt_invalidate_output(f);
+}
+
+/* A2-4001 FW-02: reconcile Core-1 abort requests on Core 0. Runs at
+ * the start of every RT job (the only context that may mutate
+ * rt_slots/load/session state). A pending reset dominates a pending
+ * cancel: it generation-invalidates modules. The seen counters are
+ * Core-0 private; the request counters are Core-1 bumped atomics.
+ * An aborted in-flight job that already published into slot state
+ * is undone here before any new job can observe it, and its stale
+ * result_gen never publishes output (worker generation gate). */
+static void rt_reconcile_gens(wpu_a2pico2_slot1_fast_t *f)
+{
+    uint32_t cur_reset =
+        __atomic_load_n(&f->rt_reset_gen, __ATOMIC_ACQUIRE);
+    uint32_t cur_cancel =
+        __atomic_load_n(&f->rt_cancel_gen, __ATOMIC_ACQUIRE);
+
+    if (cur_reset != f->rt_seen_reset_gen) {
+        wpu_rt_fast_on_reset(f);
+        f->rt_seen_reset_gen = cur_reset;
+        f->rt_seen_cancel_gen = cur_cancel;
+        return;
+    }
+    if (cur_cancel != f->rt_seen_cancel_gen) {
+        wpu_rt_fast_idle_cleanup(f);
+        f->rt_seen_cancel_gen =
+            __atomic_load_n(&f->rt_cancel_gen, __ATOMIC_ACQUIRE);
+    }
 }
 
 static int rt_slot_current(const wpu_rt_slot_t *s, uint32_t gen)
@@ -155,9 +192,10 @@ static uint8_t rt_publish_output(wpu_a2pico2_slot1_fast_t *f,
     }
     if (actual > 0u)
         memcpy(f->rt_out, f->rt_arena, actual);
-    f->rt_out_len = (uint16_t)actual;
-    f->rt_out_pos = 0;
-    f->rt_out_active = 1;
+    /* FW-02: stage the publish; poll() copies these to the visible
+     * fields only on a matching (non-aborted) result_gen. */
+    f->work_rt_out_len = (uint16_t)actual;
+    f->work_rt_out_active = 1;
     f->work_result = vm_result;
     return WPU_S1F_ERR_OK;
 }
@@ -220,6 +258,12 @@ uint8_t wpu_rt_fast_exec(wpu_a2pico2_slot1_fast_t *f, uint8_t op,
     f->work_result = 0u;
     if (!wpu_rt_fast_available())
         return WPU_RT_ERR_UNSUPPORTED;
+    /* FW-02/FW-03: reconcile Core-1 abort requests before touching
+     * any runtime state, and stage no output for this job unless a
+     * successful EXEC/EXEC_END publishes it below. */
+    rt_reconcile_gens(f);
+    f->work_rt_out_len = 0;
+    f->work_rt_out_active = 0;
 
     switch (op) {
     case WPU_S1F_OP_RT_LOAD_BEGIN:
@@ -252,7 +296,7 @@ uint8_t wpu_rt_fast_exec(wpu_a2pico2_slot1_fast_t *f, uint8_t op,
         return WPU_S1F_ERR_OK;
 
     case WPU_S1F_OP_RT_LOAD_END: {
-        uint8_t vrc;
+        int vrc; /* FW-07: wpu_verify returns int, keep full width */
 
         if (len != 0u) {
             rt_clear_load(f);
@@ -264,9 +308,9 @@ uint8_t wpu_rt_fast_exec(wpu_a2pico2_slot1_fast_t *f, uint8_t op,
             rt_clear_load(f);
             return WPU_RT_ERR_TRUNCATED;
         }
-        vrc = (uint8_t)wpu_verify(f->rt_load_image, f->rt_load_received);
+        vrc = wpu_verify(f->rt_load_image, f->rt_load_received);
         if (vrc != WPU_OK) {
-            f->work_result = vrc;
+            f->work_result = (uint32_t)vrc;
             rt_clear_load(f);
             return WPU_RT_ERR_VERIFY;
         }
@@ -326,6 +370,11 @@ uint8_t wpu_rt_fast_exec(wpu_a2pico2_slot1_fast_t *f, uint8_t op,
         if (rc != WPU_S1F_ERR_OK)
             return rc;
         slot = &f->rt_slots[slot_idx];
+        /* A2-4001 FW-05: one-shot input must fit the module's
+         * cleared mem_ceiling window (as EXEC_CHUNK enforces). */
+        if (len - 8u > WPU_RT_MAX_EXEC_ONESHOT_BYTES ||
+            len - 8u > slot->mem_ceiling)
+            return WPU_S1F_ERR_TOO_BIG;
         rt_invalidate_output(f);
         memset(f->rt_arena, 0, slot->mem_ceiling);
         if (len > 8u)
@@ -361,6 +410,14 @@ uint8_t wpu_rt_fast_exec(wpu_a2pico2_slot1_fast_t *f, uint8_t op,
 
         if (!f->rt_exec_active)
             return WPU_RT_ERR_BAD_STATE;
+        /* FW-02 defense in depth: never index with an out-of-range
+         * session slot (e.g. -1 left by any future abort path). */
+        if (f->rt_exec_slot < 0 ||
+            f->rt_exec_slot >= (int8_t)WPU_RT_MAX_MODULES) {
+            rt_clear_session(f);
+            rt_invalidate_output(f);
+            return WPU_RT_ERR_BAD_STATE;
+        }
         slot = &f->rt_slots[f->rt_exec_slot];
         if (len == 0u) {
             rt_clear_session(f);
@@ -390,9 +447,7 @@ uint8_t wpu_rt_fast_exec(wpu_a2pico2_slot1_fast_t *f, uint8_t op,
         f->rt_total_in += len;
         f->rt_chunk_count++;
         f->work_result = res;
-        f->rt_out_len = 0;
-        f->rt_out_pos = 0;
-        f->rt_out_active = 0;
+        rt_invalidate_output(f); /* chunk publishes no output */
         return WPU_S1F_ERR_OK;
     }
 
@@ -401,6 +456,12 @@ uint8_t wpu_rt_fast_exec(wpu_a2pico2_slot1_fast_t *f, uint8_t op,
 
         if (!f->rt_exec_active)
             return WPU_RT_ERR_BAD_STATE;
+        if (f->rt_exec_slot < 0 ||
+            f->rt_exec_slot >= (int8_t)WPU_RT_MAX_MODULES) {
+            rt_clear_session(f);
+            rt_invalidate_output(f);
+            return WPU_RT_ERR_BAD_STATE;
+        }
         slot = &f->rt_slots[f->rt_exec_slot];
         if (len != 0u) {
             rt_clear_session(f);

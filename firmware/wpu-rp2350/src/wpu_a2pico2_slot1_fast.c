@@ -120,6 +120,31 @@ static void s1f_clear_control(wpu_a2pico2_slot1_fast_t *f)
      * overwrites job_gen with a newer generation (no orphaned bank). */
 }
 
+/* A2-4001 FW-02: Core 1 bumps monotonic RT abort generations
+ * atomically; Core 0 reconciles them at the next RT job start.
+ * Core 1 must never mutate runtime slot/load/exec state directly:
+ * a Core-0 job may be mid-exec (the arena/slot it is using), and
+ * tearing that state under it produced rt_slots[-1] indexing and
+ * post-abort resurrection. The worker's generation gate already
+ * discards the aborted job's result, and reconciliation on the
+ * next job invalidates anything it published. */
+static void s1f_rt_gen_bump(volatile uint32_t *counter)
+{
+    uint32_t g = __atomic_add_fetch(counter, 1u, __ATOMIC_ACQ_REL);
+    if (g == 0u)
+        (void)__atomic_add_fetch(counter, 1u, __ATOMIC_ACQ_REL);
+}
+
+static void s1f_rt_request_reset(wpu_a2pico2_slot1_fast_t *f)
+{
+    s1f_rt_gen_bump(&f->rt_reset_gen);
+}
+
+static void s1f_rt_request_cancel(wpu_a2pico2_slot1_fast_t *f)
+{
+    s1f_rt_gen_bump(&f->rt_cancel_gen);
+}
+
 /* Apply an abort in the context that owns publication. */
 static void s1f_apply_abort(wpu_a2pico2_slot1_fast_t *f)
 {
@@ -128,14 +153,16 @@ static void s1f_apply_abort(wpu_a2pico2_slot1_fast_t *f)
      * may be partially absorbed, but its tag no longer matches. */
     s1f_reset_gen_bump(f);
     s1f_clear_control(f);
-    /* A2-3971: a plain reset generation-invalidates modules and
-     * discards load/session (scalar paths only); a pending
-     * CTRL.CANCEL instead preserves published modules (idle
-     * cleanup) and publishes ERR|CANCELLED (RFC section 3.4.3). */
+    /* A2-3971/A2-4001 FW-02: a plain reset generation-invalidates
+     * modules and discards load/session; a pending CTRL.CANCEL
+     * preserves published modules and publishes ERR|CANCELLED
+     * (RFC section 3.4.3). Both are now requests reconciled by
+     * Core 0 (wpu_rt_fast_on_reset / idle_cleanup semantics run
+     * on the worker), never direct Core-1 mutation. */
     if (f->abort_status != 0u)
-        wpu_rt_fast_idle_cleanup(f);
+        s1f_rt_request_cancel(f);
     else
-        wpu_rt_fast_on_reset(f);
+        s1f_rt_request_reset(f);
     if (f->abort_status != 0u) {
         f->status = f->abort_status;
         f->abort_status = 0;
@@ -378,6 +405,12 @@ static void s1f_worker_finalize(wpu_a2pico2_slot1_fast_t *f)
          * on the worker path (verify/VM never run on Core 1). The
          * stale check below still gates result_gen publication, so
          * an abort landing during execution never publishes DONE. */
+        /* FW-02/FW-03: clear the staged RT output publish for this
+         * job; only a successful EXEC/EXEC_END sets it, and poll
+         * copies it to the Core-1-visible fields (non-output RT
+         * commands and errors therefore publish no output). */
+        f->work_rt_out_len = 0;
+        f->work_rt_out_active = 0;
         f->work_err = wpu_rt_fast_exec(f, f->w_op,
                                        f->in_buf[f->w_bank], f->w_len);
         f->work_out_len = 0;
@@ -636,6 +669,12 @@ void wpu_a2pico2_slot1_fast_poll(wpu_a2pico2_slot1_fast_t *f)
             f->stream_op = 0; /* RT errors never kill a legacy stream */
         f->out_len = 0;
         f->out_pos = 0;
+        /* A2-4001 FW-03: an error publishes no output -- clear any
+         * previous RT output so its bytes cannot drain from FIFO
+         * under STATUS=ERR / OUT_LEN=0. */
+        f->rt_out_active = 0;
+        f->rt_out_len = 0;
+        f->rt_out_pos = 0;
         /* RT errors publish the WPU_ERR_* detail in RESULT (RFC
          * section 3.2.2); legacy stream errors keep result 0. */
         f->result = f->w_rt ? f->work_result : 0u;
@@ -646,9 +685,15 @@ void wpu_a2pico2_slot1_fast_poll(wpu_a2pico2_slot1_fast_t *f)
         return;
     }
     if (f->w_rt) {
-        /* Runtime output was published into rt_out by the worker;
-         * OUT_LEN mirrors it and FIFO reads drain rt_out. */
-        f->out_len = f->rt_out_active ? f->rt_out_len : 0;
+        /* A2-4001 FW-02/FW-03: publish the worker-staged per-job
+         * output through this result_gen-gated handoff. Non-output
+         * RT commands staged nothing, so any previous output is
+         * cleared here instead of leaking across commands; a stale
+         * (aborted) completion never reaches this point. */
+        f->rt_out_active = f->work_rt_out_active;
+        f->rt_out_len = f->work_rt_out_active ? f->work_rt_out_len : 0;
+        f->rt_out_pos = 0;
+        f->out_len = f->rt_out_len;
         f->out_pos = 0;
     } else {
         f->rt_out_active = 0;
@@ -678,6 +723,11 @@ void wpu_a2pico2_slot1_fast_irq_abort(wpu_a2pico2_slot1_fast_t *f)
     if (f == NULL)
         return;
     (void)s1f_gen_bump(f);
+    /* A2-4001 FW-04: a hardware reset must classify as plain reset
+     * even if CTRL.CANCEL queued abort_status meanwhile; clear it
+     * (release-ordered before abort_pending) so s1f_apply_abort
+     * runs the reset path, not the cancel path. */
+    __atomic_store_n(&f->abort_status, (uint8_t)0u, __ATOMIC_RELEASE);
     __atomic_store_n(&f->abort_pending, 1u, __ATOMIC_RELEASE);
 }
 
@@ -749,11 +799,16 @@ void wpu_a2pico2_slot1_fast_write(wpu_a2pico2_slot1_fast_t *f, unsigned reg,
                 (void)s1f_gen_bump(f);
                 __atomic_store_n(&f->abort_pending, 1u, __ATOMIC_RELEASE);
             } else {
-                wpu_rt_fast_idle_cleanup(f);
+                /* FW-02: request Core-0 reconciliation; clear only
+                 * the Core-1-visible output fields here. */
+                s1f_rt_request_cancel(f);
                 f->status = WPU_S1F_STATUS_DONE;
                 f->result = 0;
                 f->out_len = 0;
                 f->out_pos = 0;
+                f->rt_out_active = 0;
+                f->rt_out_len = 0;
+                f->rt_out_pos = 0;
             }
         } else if ((val & WPU_S1F_CTRL_CLEAR) != 0u) {
             if (f->computing)
@@ -764,7 +819,12 @@ void wpu_a2pico2_slot1_fast_write(wpu_a2pico2_slot1_fast_t *f, unsigned reg,
             f->out_len = 0;
             f->out_pos = 0;
             f->result = 0;
-            wpu_rt_fast_idle_cleanup(f); /* CLEAR idle aborts RT session */
+            f->rt_out_active = 0;
+            f->rt_out_len = 0;
+            f->rt_out_pos = 0;
+            /* CLEAR idle aborts RT session (FW-02: reconciled by
+             * Core 0 at the next RT job, not mutated here). */
+            s1f_rt_request_cancel(f);
         } else if ((val & WPU_S1F_CTRL_START) != 0u) {
             if (!f->computing)
                 s1f_begin(f); /* START ignored while BUSY */

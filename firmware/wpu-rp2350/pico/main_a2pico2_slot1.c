@@ -801,7 +801,9 @@ static uint8_t wpu_selftest_iosel_oe(void)
 static void __attribute__((noreturn)) wpu_selftest_run(void)
 {
     static const uint16_t reg_addr[4] = {0x090u, 0x091u, 0x092u, 0x093u};
-    static const uint8_t reg_expect[4] = {
+    /* A2-4001 FW-01: not static -- caps() is a runtime call, so a
+     * static initializer is not a constant expression. */
+    const uint8_t reg_expect[4] = {
         WPU_S1F_ID0, WPU_S1F_ID1, WPU_S1F_SLOT, wpu_a2pico2_slot1_fast_caps()
     };
     uint8_t got[4] = {0u, 0u, 0u, 0u};

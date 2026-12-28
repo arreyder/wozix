@@ -569,6 +569,165 @@ static void test_slot_exhaustion_and_legacy(void)
     CHECK(result == 0xCBF43926u);
 }
 
+/* Stage + START an RT command without driving the worker (the
+ * mid-flight window: Core 0 has not run the job yet). */
+static void rt_stage(wpu_a2pico2_slot1_fast_t *f, uint8_t op,
+                     const uint8_t *payload, uint16_t len)
+{
+    uint16_t i;
+
+    for (i = 0; i < len; i++)
+        wpu_a2pico2_slot1_fast_write(f, WPU_S1F_REG_FIFO, payload[i]);
+    wpu_a2pico2_slot1_fast_write(f, WPU_S1F_REG_OP, op);
+    wpu_a2pico2_slot1_fast_write(f, WPU_S1F_REG_LENLO, (uint8_t)len);
+    wpu_a2pico2_slot1_fast_write(f, WPU_S1F_REG_LENHI, (uint8_t)(len >> 8));
+    wpu_a2pico2_slot1_fast_write(f, WPU_S1F_REG_CTRL, WPU_S1F_CTRL_START);
+    CHECK(wpu_a2pico2_slot1_fast_busy(f));
+}
+
+static void drive_quiet(wpu_a2pico2_slot1_fast_t *f)
+{
+    unsigned guard = 0;
+
+    while (guard++ < 100000u) {
+        (void)wpu_a2pico2_slot1_fast_worker_step(f, WPU_RT_WORKER_QUANTUM);
+        wpu_a2pico2_slot1_fast_poll(f);
+        if (!wpu_a2pico2_slot1_fast_busy(f))
+            break;
+    }
+    CHECK(guard < 100000u);
+}
+
+/* A2-4001 judge FW-02/FW-03/FW-04/FW-05 regression tests. */
+static void test_abort_races_and_stale_output(void)
+{
+    static wpu_a2pico2_slot1_fast_t f;
+    static uint8_t img[WPU_RT_MAX_MODULE_BYTES];
+    uint8_t out[8];
+    uint8_t payload[16];
+    uint16_t img_len, out_len = 0;
+    uint32_t result = 0;
+    uint8_t code;
+    unsigned i;
+    int slot = -1;
+
+    wpu_a2pico2_slot1_fast_reset(&f);
+    rt_reset(&f);
+    img_len = build_substr(img, sizeof img, "AA");
+    CHECK(rt_load(&f, img, img_len, 0xA270u, 4096u) == WPU_S1F_ERR_OK);
+
+    /* Baseline EXEC with output left undrained (out == NULL). */
+    code = rt_exec_hdr(&f, WPU_S1F_OP_RT_EXEC, 0xA270u, 4, 0,
+                       (const uint8_t *)"AAAA", 4, &result, NULL,
+                       &out_len);
+    CHECK(code == WPU_S1F_ERR_OK);
+    CHECK(result == 3u && out_len == 4u);
+    CHECK(wpu_a2pico2_slot1_fast_read(&f, WPU_S1F_REG_FIFO) == 3u);
+
+    /* FW-03: error-after-output must not leave bytes drainable. */
+    code = rt_exec_hdr(&f, WPU_S1F_OP_RT_EXEC, 0xDEADu, 4, 0,
+                       (const uint8_t *)"AAAA", 4, &result, out,
+                       &out_len);
+    CHECK(code == WPU_RT_ERR_NO_MODULE);
+    CHECK(rd_status(&f) == (WPU_S1F_STATUS_ERR | WPU_RT_ERR_NO_MODULE));
+    CHECK(rd_outlen(&f) == 0u);
+    for (i = 0; i < 4u; i++)
+        CHECK(wpu_a2pico2_slot1_fast_read(&f, WPU_S1F_REG_FIFO) == 0u);
+
+    /* FW-03: a non-output RT command (LOAD_BEGIN) after output
+     * publishes OUT_LEN=0 and no drainable bytes. */
+    code = rt_exec_hdr(&f, WPU_S1F_OP_RT_EXEC, 0xA270u, 4, 0,
+                       (const uint8_t *)"AAAA", 4, &result, NULL,
+                       &out_len);
+    CHECK(code == WPU_S1F_ERR_OK && out_len == 4u);
+    wr32(payload, 0xA271u);
+    wr16(payload + 4, 16u);
+    code = rt_cmd(&f, WPU_S1F_OP_RT_LOAD_BEGIN, payload, 6, NULL, NULL,
+                  &out_len);
+    CHECK(code == WPU_S1F_ERR_OK);
+    CHECK(out_len == 0u);
+    CHECK(wpu_a2pico2_slot1_fast_read(&f, WPU_S1F_REG_FIFO) == 0u);
+    CHECK(rt_cmd(&f, WPU_S1F_OP_RT_LOAD_ABORT, NULL, 0, NULL, NULL,
+                 NULL) == WPU_S1F_ERR_OK);
+
+    /* FW-05: one-shot input beyond the module mem_ceiling fails
+     * TOO_BIG (white-box ceiling shrink; max_out == ceiling). */
+    for (i = 0; i < WPU_RT_MAX_MODULES; i++) {
+        if (f.rt_slots[i].loaded != 0u &&
+            f.rt_slots[i].module_id == 0xA270u)
+            slot = (int)i;
+    }
+    CHECK(slot >= 0);
+    if (slot >= 0) {
+        uint32_t saved = f.rt_slots[slot].mem_ceiling;
+        f.rt_slots[slot].mem_ceiling = 2u;
+        code = rt_exec_hdr(&f, WPU_S1F_OP_RT_EXEC, 0xA270u, 2, 0,
+                           (const uint8_t *)"AAAA", 4, &result, NULL,
+                           NULL);
+        CHECK(code == WPU_S1F_ERR_TOO_BIG);
+        f.rt_slots[slot].mem_ceiling = saved;
+    }
+
+    /* FW-02: mid-flight IRQ abort of a staged EXEC. The worker runs
+     * the stale job afterwards; nothing may publish, and the next
+     * RT job reconciles the reset (module gone, no resurrection). */
+    wr32(payload, 0xA270u);
+    wr16(payload + 4, 4u);
+    wr16(payload + 6, 0u);
+    memcpy(payload + 8, "AAAA", 4);
+    rt_stage(&f, WPU_S1F_OP_RT_EXEC, payload, 12);
+    wpu_a2pico2_slot1_fast_irq_abort(&f);
+    wpu_a2pico2_slot1_fast_poll(&f);
+    drive_quiet(&f);
+    CHECK(rd_status(&f) == 0u);
+    CHECK(rd_outlen(&f) == 0u);
+    CHECK(wpu_a2pico2_slot1_fast_read(&f, WPU_S1F_REG_FIFO) == 0u);
+    code = rt_exec_hdr(&f, WPU_S1F_OP_RT_EXEC, 0xA270u, 4, 0,
+                       (const uint8_t *)"AAAA", 4, &result, NULL, NULL);
+    CHECK(code == WPU_RT_ERR_NO_MODULE);
+
+    /* FW-02: mid-flight CTRL.CANCEL preserves the module; the
+     * cancelled job publishes nothing, the next EXEC works. */
+    CHECK(rt_load(&f, img, img_len, 0xA270u, 4096u) == WPU_S1F_ERR_OK);
+    rt_stage(&f, WPU_S1F_OP_RT_EXEC, payload, 12);
+    wpu_a2pico2_slot1_fast_write(&f, WPU_S1F_REG_CTRL,
+                                 WPU_S1F_CTRL_CANCEL);
+    wpu_a2pico2_slot1_fast_poll(&f);
+    drive_quiet(&f);
+    CHECK(rd_status(&f) ==
+          (WPU_S1F_STATUS_ERR | WPU_RT_ERR_CANCELLED));
+    CHECK(rd_outlen(&f) == 0u);
+    CHECK(wpu_a2pico2_slot1_fast_read(&f, WPU_S1F_REG_FIFO) == 0u);
+    code = rt_exec_hdr(&f, WPU_S1F_OP_RT_EXEC, 0xA270u, 4, 0,
+                       (const uint8_t *)"AAAA", 4, &result, out,
+                       &out_len);
+    CHECK(code == WPU_S1F_ERR_OK && result == 3u && out_len == 4u);
+
+    /* FW-04: IRQ after queued CANCEL classifies as plain reset
+     * (idle STATUS=0, module invalidated), not ERR|CANCELLED. */
+    rt_stage(&f, WPU_S1F_OP_RT_EXEC, payload, 12);
+    wpu_a2pico2_slot1_fast_write(&f, WPU_S1F_REG_CTRL,
+                                 WPU_S1F_CTRL_CANCEL);
+    wpu_a2pico2_slot1_fast_irq_abort(&f);
+    wpu_a2pico2_slot1_fast_poll(&f);
+    drive_quiet(&f);
+    CHECK(rd_status(&f) == 0u);
+    code = rt_exec_hdr(&f, WPU_S1F_OP_RT_EXEC, 0xA270u, 4, 0,
+                       (const uint8_t *)"AAAA", 4, &result, NULL, NULL);
+    CHECK(code == WPU_RT_ERR_NO_MODULE);
+
+    /* FW-02a: EXEC_CHUNK after a reset-aborted EXEC_BEGIN fails
+     * BAD_STATE (session reconciled away), never a bad slot index. */
+    CHECK(rt_load(&f, img, img_len, 0xA270u, 4096u) == WPU_S1F_ERR_OK);
+    code = rt_exec_hdr(&f, WPU_S1F_OP_RT_EXEC_BEGIN, 0xA270u, 4, 0,
+                       NULL, 0, &result, NULL, NULL);
+    CHECK(code == WPU_S1F_ERR_OK);
+    rt_reset(&f);
+    code = rt_cmd(&f, WPU_S1F_OP_RT_EXEC_CHUNK,
+                  (const uint8_t *)"AA", 2, NULL, NULL, NULL);
+    CHECK(code == WPU_RT_ERR_BAD_STATE);
+}
+
 /* Linked into the test_wpu_a2pico2_slot1_fast binary (SLOT1_FAST_SRC);
  * returns its failure count. */
 int wpu_rt_fast_test_run(void)
@@ -580,6 +739,7 @@ int wpu_rt_fast_test_run(void)
     test_fuel_exhaustion();
     test_cancel_unload_reset();
     test_slot_exhaustion_and_legacy();
+    test_abort_races_and_stale_output();
     printf("test_wpu_rt_fast: %d checks, %d failures\n", checks, failures);
     return failures;
 }
