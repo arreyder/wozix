@@ -1,0 +1,20 @@
+T probe                      rc=0 sync=0 w=0 r=3
+T caps                       rc=0 sync=0 w=3 r=26
+T caps=0x0000001f legacy=0x00
+T malformed-caps             rc=-7 sync=0 w=7 r=38
+T unknown-op                 rc=-7 sync=0 w=10 r=49
+T cancel                     rc=0 sync=1 w=15 r=52
+T stale-after-cancel         rc=-8 sync=1 w=15 r=53
+T caps-after-cancel          rc=0 sync=1 w=18 r=76
+T soft-reset                 rc=0 sync=2 w=22 r=79
+T caps-after-reset           rc=0 sync=2 w=25 r=106
+T golden-bus-fnv=0x3665fcf5
+T F1-absent                  rc=-2 sync=0 w=0 r=1
+T F2-legacy                  rc=-3 sync=0 w=0 r=2
+T F3-truncated               rc=-4 sync=0 w=0 r=515
+T F4-oversize                rc=-6 sync=1 w=8 r=548
+T F5-mid-reset               rc=-4 sync=0 w=7 r=311
+T F6-backpressure            rc=-4 sync=0 w=4096 r=104099
+T F7-deadline-wrap           rc=-4 sync=0 w=0 r=17
+T F8-concurrent-gen          rc=-8 sync=1 w=4 r=42
+T F9-params                  rc=0 sync=1 w=4 r=45
