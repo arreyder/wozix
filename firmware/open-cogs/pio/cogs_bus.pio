@@ -42,10 +42,12 @@
 start:
     wait 1 gpio 2               ; arm while ENBL idle high
     wait 0 gpio 2               ; ENBL falling edge starts the cycle
-    in pins, 13 side 0b001      ; ADDR_OE only; latch A0-A11 + R/W
-    push block                  ; hand the word to the bus core
-    nop side 0b000              ; address phase ends before any data phase
-    wait 1 gpio 2 side 0b000    ; transceivers off before next cycle
+    nop side 0b001              ; ADDR_OE only; assert BEFORE sampling
+    nop side 0b001              ; settle: 74LVC245 enable + 2-cycle input sync
+    nop side 0b001              ; settle (tune at Phase 5)
+    in pins, 13 side 0b001      ; latch A0-A11 + R/W after OE settle
+    push block side 0b000       ; de-assert ADDR_OE ON push: FIFO stall cannot hold OE into data phase
+    wait 1 gpio 2               ; no side clause: do not drive shared side pins while stalled
     jmp start
 
 ; ----------------------------------------------------------------------
@@ -57,8 +59,8 @@ start:
 .side_set 3 opt
 start:
     pull block                  ; pre-staged response byte
+    out pins, 8                 ; load output latch FIRST while pins are inputs/OE off: no stale latch driven
     mov pindirs, ~null side 0b110 ; D0-D7 to outputs, DATA_OE + DIR toward slot
-    out pins, 8 side 0b110      ; drive the response byte onto D0-D7
     nop side 0b110              ; hold the drive window (tune at Phase 5)
     nop side 0b110
     mov pindirs, null side 0b000 ; release pins back to inputs, OE off
@@ -77,10 +79,12 @@ start:
 start:
     pull block                  ; core token: cycle decoded as WRITE
     wait 0 gpio 2               ; data phase of the latched write cycle
-    in pins, 8 side 0b010       ; DATA_OE toward RP2350; sample D0-D7
+    nop side 0b010              ; assert DATA_OE toward RP2350 BEFORE sampling
+    nop side 0b010              ; settle: 74LVC245 enable + 2-cycle sync + 65C02 data setup
+    nop side 0b010              ; settle (tune at Phase 5)
+    in pins, 8 side 0b010       ; sample D0-D7 after OE settle
     nop side 0b010              ; hold the sample window (tune at Phase 5)
-    nop side 0b010
-    push block                  ; queue byte for the bus core
+    push block side 0b000       ; de-assert DATA_OE ON push: FIFO stall cannot hold OE asserted
     mov pindirs, null side 0b000 ; OE off, pins stay inputs
     wait 1 gpio 2 side 0b000    ; re-arm only after ENBL release (1 sample/cycle)
     jmp start

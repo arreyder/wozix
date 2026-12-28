@@ -165,8 +165,12 @@ static void test_rxhi_latch_and_bulk(void)
         CHECK(cogs_ring_push(&dev.c2h, 0xAB) == COGS_OK);
     }
     CHECK(cogs_reg_read(&dev, COGS_REG_RXLO) == 0xFFu);
-    CHECK(cogs_reg_read(&dev, COGS_REG_RXHI) == 0x00u);
+    /* Push BETWEEN RXLO and RXHI: live count becomes 256 (RXLO would
+     * now read 0x00) but latched RXHI must still read 0 — this is the
+     * real non-tearing latch invariant, not a quiescent re-read. */
     CHECK(cogs_ring_push(&dev.c2h, 0xAB) == COGS_OK);
+    CHECK(cogs_ring_count(&dev.c2h) == 256u);
+    CHECK(cogs_reg_read(&dev, COGS_REG_RXHI) == 0x00u);
     CHECK(cogs_reg_read(&dev, COGS_REG_RXLO) == 0x00u);
     CHECK(cogs_reg_read(&dev, COGS_REG_RXHI) == 0x01u);
     /* Side-set mirrors (pio/cogs_bus.pio): ADDR_OE and DATA_OE are
