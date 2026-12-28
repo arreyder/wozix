@@ -11,6 +11,9 @@
  *   - 4-stage diagnostic promotion + GPIO 28 LED blink cadence
  *   - reset handler / reset release shadow + LED behavior
  *   - Core 0 5 s heartbeat cadence while worker busy
+ *   - A2-4112: dynamic-runtime rt_out (32/256/512 B) FIFO drain over the
+ *     real Core-1 shadow + reply_done + core0_poll path, SHA interleave,
+ *     CTRL.RESET and bus RESET mid-drain
  */
 #include <setjmp.h>
 #include <stdio.h>
@@ -670,7 +673,7 @@ static void test_shadow_reads_nondevsel_and_diag(void)
     emit_read(REG(WPU_S1F_REG_ID0), WPU_S1F_ID0);
     emit_read(REG(WPU_S1F_REG_ID1), WPU_S1F_ID1);
     emit_read(REG(WPU_S1F_REG_SLOT), WPU_S1F_SLOT);
-    emit_read(REG(WPU_S1F_REG_CAPS), WPU_S1F_CAPS);
+    emit_read(REG(WPU_S1F_REG_CAPS), wpu_a2pico2_slot1_fast_caps());
     run_script();
     CHECK(fake_state.putdata_calls == 4u);
     CHECK(g_diag_stage == 2u);
@@ -678,7 +681,7 @@ static void test_shadow_reads_nondevsel_and_diag(void)
     CHECK(g_enbl_cycles == (WPU_A2PICO2_SLOT1_EXEC_ROM ? 6u : 7u));
     CHECK(g_last_raw == make_cycle(REG(WPU_S1F_REG_CAPS), 1));
     CHECK(g_last_sample ==
-          ((1u << WPU_A2P2_GPIO_ENBL) | ((uint32_t)WPU_S1F_CAPS << 14)));
+          ((1u << WPU_A2P2_GPIO_ENBL) | ((uint32_t)wpu_a2pico2_slot1_fast_caps() << 14)));
 
     /* Stage 2 LED: 2 blinks (period 1800). */
     wpu_led_tick(0u);    LED_CHECK(fake_state.out_level[28] == 1);
@@ -747,7 +750,7 @@ static void test_shadow_reads_nondevsel_and_diag(void)
         emit_read(REG(i), i == 0u ? WPU_S1F_ID0
                                   : i == 1u ? WPU_S1F_ID1
                                   : i == 2u ? WPU_S1F_SLOT
-                                  : i == 3u ? WPU_S1F_CAPS : 0u);
+                                  : i == 3u ? wpu_a2pico2_slot1_fast_caps() : 0u);
     run_script();
     CHECK(fake_state.putdata_calls == 4u + 1u + 1u + 1u + 1u + 16u);
 }
@@ -1149,7 +1152,7 @@ static void test_reset_handler_led_and_shadow(void)
               (i == 0u ? WPU_S1F_ID0
                : i == 1u ? WPU_S1F_ID1
                : i == 2u ? WPU_S1F_SLOT
-               : i == 3u ? WPU_S1F_CAPS : 0u));
+               : i == 3u ? wpu_a2pico2_slot1_fast_caps() : 0u));
     wpu_led_tick(0u);
     LED_CHECK(fake_state.out_level[28] == 0);
     CHECK(g_led_state == 0);
@@ -1471,6 +1474,190 @@ static void test_fifo_cursor_not_rewound_by_write(void)
     CHECK(g_fast.result == 0xcbf43926u);
 }
 
+static void wr32le_t(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
+}
+
+/* --- A2-4112: dynamic-runtime rt_out (> 32 B) FIFO drain -------------- */
+#include "../../wpu-runtime/include/wpu_mod.h"
+#define T_RT_ID 0xB112u
+#define T_VAR_I 4092u
+#define T_VAR_N 4088u
+static uint8_t t_code[160];
+static unsigned t_clen;
+static void t_op(uint8_t o) { t_code[t_clen++] = o; }
+static void t_push(uint32_t v)
+{
+    t_op(WPU_OP_PUSH);
+    t_code[t_clen++] = (uint8_t)v; t_code[t_clen++] = (uint8_t)(v >> 8);
+    t_code[t_clen++] = (uint8_t)(v >> 16); t_code[t_clen++] = (uint8_t)(v >> 24);
+}
+static void t_jmp(uint8_t o, uint32_t at) { t_push(at); t_code[t_clen - 5] = o; }
+static uint8_t t_pat(unsigned i) { return (uint8_t)(i * 7u + 3u); }
+
+/* Module: N = le16(input[0..1]); out[i] = i*7+3 for i < N; RET N with
+ * CAP_OUT_LEN (published length = N). */
+static uint16_t t_build_mod(uint8_t *img)
+{
+    unsigned loop, done_fix, back_fix, i;
+    uint32_t crc;
+    t_clen = 0;
+    t_push(0); t_op(WPU_OP_LOAD8);
+    t_push(1); t_op(WPU_OP_LOAD8); t_push(8); t_op(WPU_OP_SHL); t_op(WPU_OP_OR);
+    t_push(T_VAR_N); t_op(WPU_OP_STORE32);
+    t_push(0); t_push(T_VAR_I); t_op(WPU_OP_STORE32);
+    loop = t_clen;
+    t_push(T_VAR_I); t_op(WPU_OP_LOAD32); t_push(T_VAR_N); t_op(WPU_OP_LOAD32);
+    t_op(WPU_OP_EQ);
+    done_fix = t_clen; t_jmp(WPU_OP_JNZ, 0);
+    t_push(T_VAR_I); t_op(WPU_OP_LOAD32); t_push(7); t_op(WPU_OP_MUL);
+    t_push(3); t_op(WPU_OP_ADD);
+    t_push(T_VAR_I); t_op(WPU_OP_LOAD32); t_op(WPU_OP_STORE8);
+    t_push(T_VAR_I); t_op(WPU_OP_LOAD32); t_push(1); t_op(WPU_OP_ADD);
+    t_push(T_VAR_I); t_op(WPU_OP_STORE32);
+    back_fix = t_clen; t_jmp(WPU_OP_JMP, loop);
+    (void)back_fix;
+    i = t_clen; /* done: */
+    t_code[done_fix + 1] = (uint8_t)i; t_code[done_fix + 2] = (uint8_t)(i >> 8);
+    t_push(T_VAR_N); t_op(WPU_OP_LOAD32); t_op(WPU_OP_RET);
+    memset(img, 0, 48 + 8);
+    wr32le_t(img + 0, WPU_MAGIC);
+    img[4] = 1; img[6] = 48;
+    wr32le_t(img + 8, T_RT_ID);
+    wr32le_t(img + 12, t_clen);
+    wr32le_t(img + 16, 4096u);
+    wr32le_t(img + 20, 8u);
+    wr32le_t(img + 24, 200000u);
+    wr32le_t(img + 28, WPU_CAP_OUT_LEN | WPU_CAP_INPUT_LEN);
+    crc = wpu_crc32(t_code, t_clen);
+    wr32le_t(img + 36, crc);
+    wr32le_t(img + 40, 1u);
+    wr32le_t(img + 48, WPU_HOST_INPUT_LEN);
+    wr32le_t(img + 52, WPU_CAP_INPUT_LEN);
+    memcpy(img + 56, t_code, t_clen);
+    return (uint16_t)(56u + t_clen);
+}
+
+/* Stage one Slot-1 command over the real bus path and run Core 0. */
+static void t_cmd(uint8_t op, const uint8_t *p, uint16_t n)
+{
+    unsigned i;
+    reset_script();
+    for (i = 0; i < n; i++)
+        emit_write(REG(WPU_S1F_REG_FIFO), p[i]);
+    emit_write(REG(WPU_S1F_REG_OP), op);
+    emit_write(REG(WPU_S1F_REG_LENLO), (uint8_t)n);
+    emit_write(REG(WPU_S1F_REG_LENHI), (uint8_t)(n >> 8));
+    emit_write(REG(WPU_S1F_REG_CTRL), WPU_S1F_CTRL_START);
+    emit_worker_service(400000u);
+    emit_read(REG(WPU_S1F_REG_STATUS), WPU_S1F_STATUS_DONE);
+    run_script();
+}
+
+static void t_load(void)
+{
+    uint8_t img[256], hdr[6];
+    uint16_t len = t_build_mod(img);
+    CHECK(wpu_verify(img, len) == WPU_OK);
+    wr32le_t(hdr, T_RT_ID); hdr[4] = (uint8_t)len; hdr[5] = (uint8_t)(len >> 8);
+    t_cmd(WPU_S1F_OP_RT_LOAD_BEGIN, hdr, 6);
+    t_cmd(WPU_S1F_OP_RT_LOAD_CHUNK, img, len);
+    t_cmd(WPU_S1F_OP_RT_LOAD_END, NULL, 0);
+}
+
+/* RT_EXEC producing n bytes; returns after DONE (nothing drained). */
+static void t_exec(uint16_t n)
+{
+    uint8_t pl[10];
+    wr32le_t(pl, T_RT_ID);
+    pl[4] = (uint8_t)n; pl[5] = (uint8_t)(n >> 8); pl[6] = 0; pl[7] = 0;
+    pl[8] = (uint8_t)n; pl[9] = (uint8_t)(n >> 8);
+    t_cmd(WPU_S1F_OP_RT_EXEC, pl, 10);
+}
+
+/* Drain [from, to) over the real Core-1 read path in script-sized runs. */
+static void t_drain(uint16_t n, unsigned from, unsigned to)
+{
+    unsigned i = from;
+    while (i < to) {
+        unsigned k = 0;
+        reset_script();
+        if (i == from) {
+            emit_read(REG(0xEu), (uint8_t)n);
+            emit_read(REG(0xFu), (uint8_t)(n >> 8));
+        }
+        while (i < to && k < 400u) {
+            emit_read(REG(WPU_S1F_REG_FIFO), i < n ? t_pat(i) : 0u);
+            i++; k++;
+        }
+        run_script();
+    }
+}
+
+static void test_rt_out_large_fifo_drain(void)
+{
+    static const uint16_t sizes[] = {32u, 256u, 512u, 33u, 4u};
+    unsigned k, i;
+    int before;
+
+    harness_arm_core1();
+    t_load();
+    for (k = 0; k < sizeof sizes / sizeof sizes[0]; k++) {
+        before = failures;
+        t_exec(sizes[k]);
+        CHECK(g_fast.rt_out_active == 1u);
+        CHECK(g_fast.out_len == sizes[k]);
+        t_drain(sizes[k], 0u, sizes[k] + 2u); /* + drained reads return 0 */
+        CHECK(g_out_pos == sizes[k]);
+        CHECK(g_fifo_next == 0u);
+        if (failures != before)
+            fprintf(stderr, "A2-4112: rt_out drain of %u bytes failed\n", sizes[k]);
+    }
+
+    /* Back-to-back: 256 B rt_out, then SHA-256 "abc" (out_buf, 32 B). */
+    t_exec(256u);
+    t_drain(256u, 0u, 256u);
+    t_cmd(WPU_S1F_OP_SHA256, (const uint8_t *)"abc", 3);
+    CHECK(g_fast.rt_out_active == 0u);
+    reset_script();
+    emit_read(REG(0xEu), 32u);
+    for (i = 0; i < 32u; i++)
+        emit_read(REG(WPU_S1F_REG_FIFO), SHA256_ABC[i]);
+    emit_read(REG(WPU_S1F_REG_FIFO), 0u);
+    run_script();
+    /* ...and rt_out again after the digest. */
+    t_exec(300u);
+    t_drain(300u, 0u, 300u);
+
+    /* Reset mid-drain (CTRL.RESET): FIFO empties, no stale bytes; then a
+     * fresh exec drains correctly from byte 0. */
+    t_exec(256u);
+    t_drain(256u, 0u, 100u);
+    reset_script();
+    emit_write(REG(WPU_S1F_REG_CTRL), WPU_S1F_CTRL_RESET);
+    emit_service();
+    emit_read(REG(0xEu), 0u);
+    emit_read(REG(WPU_S1F_REG_FIFO), 0u);
+    emit_read(REG(WPU_S1F_REG_FIFO), 0u);
+    run_script();
+    CHECK(g_out_pos == 0u && g_fifo_next == 0u);
+    t_load(); /* CTRL.RESET drops loaded modules */
+    t_exec(256u);
+    t_drain(256u, 0u, 256u);
+
+    /* Bus RESET pulse mid-drain: reset-idle shadow, cursor cleared. */
+    t_exec(512u);
+    t_drain(512u, 0u, 200u);
+    reset_script();
+    emit_reset_pulse();
+    emit_read(REG(WPU_S1F_REG_FIFO), 0u);
+    emit_read(REG(0xEu), 0u);
+    run_script();
+    CHECK(g_out_pos == 0u && g_fifo_next == 0u);
+}
+
 #if WPU_SLOT1_ACTIVITY_LED
 static void test_activity_led_option_a(void)
 {
@@ -1514,6 +1701,7 @@ int main(void)
     test_ctrl_reset_during_busy_preserves_bank();
     test_reset_handler_led_and_shadow();
     test_heartbeat_cadence_while_worker_busy();
+    test_rt_out_large_fifo_drain();
 #if WPU_SLOT1_ACTIVITY_LED
     test_activity_led_option_a();
 #endif

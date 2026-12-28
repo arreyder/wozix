@@ -206,9 +206,30 @@ static uint8_t *wpu_shadow_inactive_locked(void)
     return g_shadow[0];
 }
 
+/* A2-4112: FIFO byte source for drain position `pos`.  Dynamic-runtime
+ * results (RT_EXEC/EXEC_END) are published by poll() into rt_out (up to
+ * WPU_RT_MAX_OUTPUT_BYTES) with rt_out_active set; classic ops (SHA-256,
+ * CRC-32, ...) use the 32-byte out_buf.  Draining out_buf for an rt result
+ * returned stale/out-of-bounds bytes on real silicon (a2e0, 2c99a6c7).
+ * Both sources are bounds-checked.  Ordering: Core 0 writes rt_out/out_buf
+ * and rt_out_active before the release store of g_active_shadow; Core 1
+ * acquires g_active_shadow before any drain, so the bytes are visible. */
+static inline uint8_t wpu_out_byte(uint16_t pos)
+{
+    if (__atomic_load_n(&g_fast.rt_out_active, __ATOMIC_RELAXED) != 0u)
+        return pos < WPU_RT_MAX_OUTPUT_BYTES
+                   ? __atomic_load_n(&g_fast.rt_out[pos], __ATOMIC_RELAXED)
+                   : 0u;
+    return pos < WPU_S1F_MAX_OUTPUT
+               ? __atomic_load_n(&g_fast.out_buf[pos], __ATOMIC_RELAXED)
+               : 0u;
+}
+
 static void wpu_shadow_fill_from_fast(uint8_t *dst,
                                       const wpu_a2pico2_slot1_fast_t *f)
 {
+    uint16_t out_len = f->rt_out_active ? f->rt_out_len : f->out_len;
+
     dst[WPU_S1F_REG_ID0] = WPU_S1F_ID0;
     dst[WPU_S1F_REG_ID1] = WPU_S1F_ID1;
     dst[WPU_S1F_REG_SLOT] = WPU_S1F_SLOT;
@@ -223,8 +244,8 @@ static void wpu_shadow_fill_from_fast(uint8_t *dst,
     dst[0xBu] = (uint8_t)(f->result >> 8);
     dst[0xCu] = (uint8_t)(f->result >> 16);
     dst[0xDu] = (uint8_t)(f->result >> 24);
-    dst[0xEu] = (uint8_t)f->out_len;
-    dst[0xFu] = (uint8_t)(f->out_len >> 8);
+    dst[0xEu] = (uint8_t)out_len;
+    dst[0xFu] = (uint8_t)(out_len >> 8);
 }
 
 static void wpu_shadow_sync_from_fast_locked(void)
@@ -586,8 +607,7 @@ static void __attribute__((noinline)) wpu_slot1_reply_done(uint32_t pico,
             pos++;
             __atomic_store_n(&g_out_pos, pos, __ATOMIC_RELAXED);
             if (pos < len)
-                next = __atomic_load_n(&g_fast.out_buf[pos],
-                                       __ATOMIC_RELAXED);
+                next = wpu_out_byte(pos);
             __atomic_store_n(&g_fifo_next, (uint32_t)next, __ATOMIC_RELAXED);
         }
     }
@@ -688,10 +708,7 @@ static void wpu_core0_poll_locked(uint32_t epoch)
          * publish the first FIFO byte consistently. */
         __atomic_store_n(&g_out_pos, 0u, __ATOMIC_RELAXED);
         __atomic_store_n(&g_fifo_next,
-                         g_fast.out_len > 0u
-                             ? __atomic_load_n(&g_fast.out_buf[0],
-                                               __ATOMIC_RELAXED)
-                             : 0u,
+                         g_fast.out_len > 0u ? wpu_out_byte(0u) : 0u,
                          __ATOMIC_RELAXED);
     }
     wpu_shadow_sync_from_fast_locked();

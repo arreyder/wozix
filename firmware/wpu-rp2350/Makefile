@@ -67,10 +67,10 @@ FAKE_PICO_SRC = tests/fake-pico/fake_pico_sdk.c
 SLOT1_FW_DEPS = pico/main_a2pico2_slot1.c $(SLOT1_VENDOR_SRC) $(FAKE_PICO_SRC) \
 	pico/vendor/a2pico/a2pico.h pico/vendor/a2pico/a2pico2.pio $(wildcard tests/fake-pico/*.h tests/fake-pico/*/*.h tests/fake-pico/*/*/*.h)
 SLOT1_FW_CFLAGS = -I$(INCDIR) -I. -Itests/fake-pico
-SLOT1_FW_ARMED_CFLAGS = -DWPU_A2PICO2_SLOT1_ARMED=1 -DWPU_SLOT1_ACTIVITY_LED=1 $(SLOT1_FW_CFLAGS)
+SLOT1_FW_ARMED_CFLAGS = -DWPU_A2PICO2_SLOT1_ARMED=1 -DWPU_SLOT1_ACTIVITY_LED=1 $(SLOT1_FW_CFLAGS) -I$(RT_DIR)/include
 # A2-3798 / gh#50: bounded $C180-$C186 executable slot-ROM template.
 SLOT1_ROM_SRC = tests/test_wpu_a2pico2_slot1_rom.c
-SLOT1_FW_EXEC_CFLAGS = -DWPU_A2PICO2_SLOT1_ARMED=1 -DWPU_A2PICO2_SLOT1_EXEC_ROM=1 $(SLOT1_FW_CFLAGS)
+SLOT1_FW_EXEC_CFLAGS = -DWPU_A2PICO2_SLOT1_ARMED=1 -DWPU_A2PICO2_SLOT1_EXEC_ROM=1 $(SLOT1_FW_CFLAGS) -I$(RT_DIR)/include
 SLOT1_FAST_SRC = tests/test_wpu_a2pico2_slot1_fast.c tests/test_wpu_rt_fast.c
 SLOT1_FAST_CFLAGS = -I$(INCDIR) -I. -I../../sdk/maux/include -I$(RT_DIR)/include
 SLOT1_FAST_RT_DEPS = $(RT_DIR)/src/wpu_verify.c $(RT_DIR)/src/wpu_vm.c
@@ -287,7 +287,7 @@ test-plain: $(SRCS) $(TEST_SRC) $(HDRS) $(PROF_SRC) $(PROF_HDRS) \
 	    -o $(BUILD)/test_wpu_a2pico2_slot1_fw_plain
 	$(BUILD)/test_wpu_a2pico2_slot1_fw_plain
 	@echo "== armed A2Pico2 Slot-1 firmware wrapper tests (plain) =="
-	$(CC) $(CFLAGS) $(SLOT1_FW_ARMED_CFLAGS) $(SRCS) $(FAKE_PICO_SRC) $(SLOT1_VENDOR_PLAIN_OBJ) $(SLOT1_FW_ARMED_SRC) \
+	$(CC) $(CFLAGS) $(SLOT1_FW_ARMED_CFLAGS) $(SRCS) $(FAKE_PICO_SRC) $(SLOT1_VENDOR_PLAIN_OBJ) $(SLOT1_FW_ARMED_SRC) $(SLOT1_FAST_RT_DEPS) \
 	    -o $(BUILD)/test_wpu_a2pico2_slot1_fw_armed_plain
 	$(BUILD)/test_wpu_a2pico2_slot1_fw_armed_plain
 	@echo "== Slot-1 executable ROM template + 65C02 simulator tests (plain) =="
@@ -296,7 +296,7 @@ test-plain: $(SRCS) $(TEST_SRC) $(HDRS) $(PROF_SRC) $(PROF_HDRS) \
 	    -o $(BUILD)/test_wpu_a2pico2_slot1_rom_plain
 	$(BUILD)/test_wpu_a2pico2_slot1_rom_plain
 	@echo "== armed+exec A2Pico2 Slot-1 firmware wrapper tests (plain) =="
-	$(CC) $(CFLAGS) $(SLOT1_FW_EXEC_CFLAGS) $(SRCS) $(FAKE_PICO_SRC) $(SLOT1_VENDOR_PLAIN_OBJ) $(SLOT1_FW_ARMED_SRC) \
+	$(CC) $(CFLAGS) $(SLOT1_FW_EXEC_CFLAGS) $(SRCS) $(FAKE_PICO_SRC) $(SLOT1_VENDOR_PLAIN_OBJ) $(SLOT1_FW_ARMED_SRC) $(SLOT1_FAST_RT_DEPS) \
 	    -o $(BUILD)/test_wpu_a2pico2_slot1_fw_exec_plain
 	$(BUILD)/test_wpu_a2pico2_slot1_fw_exec_plain
 	@echo "== armed Slot-1 fast plane tests (plain) =="
@@ -373,7 +373,7 @@ test-sanitize: $(SRCS) $(TEST_SRC) $(HDRS) $(PROF_SRC) $(PROF_HDRS) \
 	    ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 \
 	        $(BUILD)/test_wpu_a2pico2_slot1_fw_san && \
 	    $(CC) $(CFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all \
-	        $(SLOT1_FW_ARMED_CFLAGS) $(SRCS) $(FAKE_PICO_SRC) $(SLOT1_VENDOR_SAN_OBJ) $(SLOT1_FW_ARMED_SRC) \
+	        $(SLOT1_FW_ARMED_CFLAGS) $(SRCS) $(FAKE_PICO_SRC) $(SLOT1_VENDOR_SAN_OBJ) $(SLOT1_FW_ARMED_SRC) $(SLOT1_FAST_RT_DEPS) \
 	        -o $(BUILD)/test_wpu_a2pico2_slot1_fw_armed_san && \
 	    ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 \
 	        $(BUILD)/test_wpu_a2pico2_slot1_fw_armed_san && \
@@ -394,7 +394,7 @@ test-sanitize: $(SRCS) $(TEST_SRC) $(HDRS) $(PROF_SRC) $(PROF_HDRS) \
 	    ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 \
 	        $(BUILD)/test_wpu_a2pico2_slot1_rom_san && \
 	    $(CC) $(CFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all \
-	        $(SLOT1_FW_EXEC_CFLAGS) $(SRCS) $(FAKE_PICO_SRC) $(SLOT1_VENDOR_SAN_OBJ) $(SLOT1_FW_ARMED_SRC) \
+	        $(SLOT1_FW_EXEC_CFLAGS) $(SRCS) $(FAKE_PICO_SRC) $(SLOT1_VENDOR_SAN_OBJ) $(SLOT1_FW_ARMED_SRC) $(SLOT1_FAST_RT_DEPS) \
 	        -o $(BUILD)/test_wpu_a2pico2_slot1_fw_exec_san && \
 	    ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 \
 	        $(BUILD)/test_wpu_a2pico2_slot1_fw_exec_san && \
