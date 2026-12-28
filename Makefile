@@ -699,7 +699,7 @@ $(BIN)/maux-llvm/sha256sum.bin: $(BIN)/ports/sha256sum.bin
 	@mkdir -p $(@D)
 	cp $< $@
 
-$(BIN)/maux-llvm/httpget.bin: apps/maux/httpget.c apps/maux/cogsfetch_core.h $(MAUX_APP_HDRS) $(MAUX_NETD_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0-lc.o $(COGS_LC_OBJS) sdk/maux/llvm-mos/link-lc.ld $(MAUX_LLVM) scripts/lc-build-id.py
+$(BIN)/maux-llvm/httpget.bin: apps/maux/httpget.c apps/maux/httpget_sha.h apps/maux/cogsfetch_core.h $(MAUX_APP_HDRS) $(MAUX_NETD_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0-lc.o $(COGS_LC_OBJS) sdk/maux/llvm-mos/link-lc.ld $(MAUX_LLVM) scripts/lc-build-id.py
 	@mkdir -p $(@D)
 	bid=$$($(MAUX_LC_BID) --flags "MAUX_LC=1 -mcpu=mos65c02 -Oz -DHTTPGET_USE_LC"); \
 	MAUX_LC=1 $(MAUX_LLVM) -Oz -DHTTPGET_USE_LC -Wl,--defsym=__maux_lc_build_id=0x$$bid -Wl,-Map=$(@:.bin=.map) -o $@ $< $(COGS_LC_OBJS)

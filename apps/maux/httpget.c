@@ -49,6 +49,20 @@
 #include "ksockcli.h"
 #include "lanfmt.h"
 
+/* A2-4076 (gh#43): --sha256 <64-hex>. The compact C core and the verdict
+ * glue live in the Language Card overlay and hash body bytes in the one
+ * streaming pass that writes them. No Slot-1 WPU path: linking the leased
+ * wpu_s1_sha256_* SDK costs 2,531 B and the image would end 1,434 B past
+ * $BE00 (A2-4076 report), so no unleased or dead MMIO code ships either. */
+#if defined(HTTPGET_USE_LC) && defined(__clang__)
+#define HG_SHA_ATTR __attribute__((section(".lc.text"), noinline))
+#define HG_SHA_RODATA __attribute__((section(".lc.rodata")))
+#define HG_LC __attribute__((section(".lc.text"), noinline))
+#else
+#define HG_LC
+#endif
+#include "httpget_sha.h"
+
 #define BUF_MAX 512             /* what one read from a chip socket gives */
 
 /* ---- netd native-TCP path (A2-715) ---- */
@@ -82,23 +96,44 @@ static netd_tcp_reply rep;
  * A2-1397: the https path's owned-service session, HTTP request and header capture
  * live here as well -- none of them is live with the other buffers, and the session
  * frame buffer is ~1 KiB, which httpget's soft stack cannot hold (check-tool-stack). */
-static union {
-    char line[1400];
-    char rbuf[4300];
+/* A2-4076: main's header capture moved here from its soft-stack frame (it is
+ * live with chunk, never with line/rbuf, and main never runs with cx), and
+ * the --sha256 digest state sits past every member live while body bytes
+ * stream (chunk+hdr or cx), inside the rbuf span that is dead by then. */
+struct hg_mx {
     unsigned char chunk[BUF_MAX];
+    char hdr[LAN_HDR_MAX];
+};
+struct hg_cx {
+    struct cogs_aq aq;
+    char hdr[LAN_HDR_MAX];
+    unsigned char req[288];
+};
+#define HG_PAD (sizeof(struct hg_mx) > sizeof(struct hg_cx) ? \
+                sizeof(struct hg_mx) : sizeof(struct hg_cx))
+static union {
+    struct {                    /* request build: dead before rbuf is read */
+        netd_req r;
+        char line[1400];
+        char req[NETD_TCP_TX_MAX + 1];
+    } nq;
+    char rbuf[4300];
+    struct hg_mx mx;
+    struct hg_cx cx;
     struct {
-        struct cogs_aq aq;
-        char hdr[LAN_HDR_MAX];
-        unsigned char req[288];
-    } cx;
+        unsigned char pad[HG_PAD];
+        hg_sha256 sw;
+    } hx;
 } nbuf;
+/* The digest state must not grow the union past rbuf. */
+typedef char hg_hx_fits[sizeof nbuf.hx <= sizeof nbuf.rbuf ? 1 : -1];
+typedef char hg_nq_fits[sizeof nbuf.nq <= sizeof nbuf.rbuf ? 1 : -1];
 
 static int netd_tcp_once(const char *ip, unsigned port,
                          const unsigned char *tx, int txlen,
                          unsigned char *rx, int *rxlen, int *status, int *err)
 {
     static unsigned tagseq;
-    netd_req r;
     char tag[16], rpath[128];
     struct maux_tickinfo tick;
     unsigned long deadline;
@@ -111,26 +146,26 @@ static int netd_tcp_once(const char *ip, unsigned port,
         return 0;
     if (txlen < 0 || txlen > NETD_TCP_TX_MAX)
         return 0;
-    memset(&r, 0, sizeof r);
-    if (!ip4_parse_dotted(ip, &r.dst))
+    memset(&nbuf.nq.r, 0, sizeof nbuf.nq.r);
+    if (!ip4_parse_dotted(ip, &nbuf.nq.r.dst))
         return 0;
-    r.kind = NETD_REQ_TCP;
-    r.dport = (unsigned short)port;
+    nbuf.nq.r.kind = NETD_REQ_TCP;
+    nbuf.nq.r.dport = (unsigned short)port;
     if (txlen > 0) {
-        memcpy(r.payload, tx, (size_t)txlen);
-        r.plen = txlen;
+        memcpy(nbuf.nq.r.payload, tx, (size_t)txlen);
+        nbuf.nq.r.plen = txlen;
     }
     snprintf(tag, sizeof tag, "t%up%u", port, tagseq++ & 0xFFFFu);
-    strcpy(r.tag, tag);
+    strcpy(nbuf.nq.r.tag, tag);
     strcpy(rpath, netd_tcp_reply_path(tag));
     (void)remove(rpath);
-    n = netd_req_format(&r, nbuf.line, sizeof nbuf.line);
+    n = netd_req_format(&nbuf.nq.r, nbuf.nq.line, sizeof nbuf.nq.line);
     if (n <= 0)
         return 0;
     fd = open(NETD_REQ_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0)
         return 0;
-    if (write(fd, nbuf.line, (unsigned)n) != n) {
+    if (write(fd, nbuf.nq.line, (unsigned)n) != n) {
         close(fd);
         return 0;
     }
@@ -184,7 +219,7 @@ static void diag_status(int status, const char *hdr, unsigned hlen)
 
 static void usage(void)
 {
-    fprintf(stderr, "usage: httpget [-I] [-o outfile] [--direct|--netd] http://host[:port][/path]\n");
+    fprintf(stderr, "usage: httpget [-I | --sha256 hex64] [-o outfile] [--direct|--netd] http://host[:port][/path]\n");
 }
 
 /* The reply goes out with write(), not stdio: the full stdio a program like this links
@@ -192,9 +227,49 @@ static void usage(void)
  * of them). A failed write is noted and reported at the end. */
 static int out_error;
 
+/* --sha256 state; zeroed in main() so a warm respawn starts clean. The
+ * running digest itself is nbuf.hx.sw (initialised on the first body byte). */
+static struct {
+    unsigned char want[32];
+    unsigned char on;           /* 1 armed, 2 hashing, 0 off */
+} sh;
+
+static HG_LC void hs_feed(const void *data, unsigned n)
+{
+    if (sh.on == 1) {
+        sh.on = 2;
+        hg_sha_init(&nbuf.hx.sw);
+    }
+    hg_sha_update(&nbuf.hx.sw, data, n);
+}
+
+/* Settle the digest on every exit path. ok = the transfer completed
+ * cleanly. Returns 1 when the body must be rejected for a digest mismatch
+ * (message already printed); a failed transfer keeps its own message. */
+static HG_LC int hs_verdict(int ok)
+{
+    unsigned char md[32];
+
+    if (!sh.on)
+        return 0;
+    if (sh.on == 1)
+        hs_feed("", 0);         /* an empty body still hashes */
+    sh.on = 0;
+    if (!ok)
+        return 0;
+    hg_sha_final(&nbuf.hx.sw, md);
+    if (memcmp(md, sh.want, 32) != 0) {
+        fputs("httpget: SHA-256 mismatch\n", stderr);
+        return 1;
+    }
+    return 0;
+}
+
 static void put(int fd, const void *data, unsigned n)
 {
     const char *p = data;
+    if (sh.on && n)
+        hs_feed(data, n);
     while (n && !out_error) {
         int k = write(fd, p, n);
         if (k <= 0)
@@ -250,7 +325,7 @@ static int https_get(const char *url, const char *outfile, int headers_only)
     struct cogs_aq_event ev;
     lan_hdrscan_t scan;
     char tmp[LAN_PATH_MAX + 8];
-    int rlen, status = -1, err = 0, out = 1, hlen = 0, hdone = 0;
+    int rlen, status = -1, err = 0, out = 1, hlen = 0, hdone = 0, shabad;
 
     if (cogs_open_default(aq, &port, 0) != 0) {
         fprintf(stderr, "httpget: no A2CoGS card (errno %d)\n", errno);
@@ -338,9 +413,10 @@ static int https_get(const char *url, const char *outfile, int headers_only)
         put(out, nbuf.cx.hdr, (unsigned)hlen);
     if (out_error)
         err = 1;
+    shabad = hs_verdict(!err && status >= 0);
     if (out != 1) {
         close(out);
-        if (!err && status >= 0) {
+        if (!err && !shabad && status >= 0) {
             (void)remove(outfile);
             rename(tmp, outfile);
         } else {
@@ -351,6 +427,8 @@ static int https_get(const char *url, const char *outfile, int headers_only)
         report_out_error(outfile);
         return 1;
     }
+    if (shabad)
+        return 1;
     if (err || status < 0) {
         fprintf(stderr, "httpget: transport error\n");
         return 1;
@@ -389,13 +467,15 @@ int main(int argc, char *argv[])
     const char *url = 0;
     int headers_only = 0, i, status = -1, err = 0;
     char host[LAN_HOST_MAX], path[LAN_PATH_MAX];
-    char spec[LAN_URL_MAX + 8], tmp[LAN_PATH_MAX + 8], hdr[LAN_HDR_MAX];
+    char spec[LAN_URL_MAX + 8], tmp[LAN_PATH_MAX + 8];
+    char *const hdr = nbuf.mx.hdr;
     unsigned hlen = 0;
-    unsigned char *const buf = nbuf.chunk;
+    unsigned char *const buf = nbuf.mx.chunk;
     int out = 1;                /* stdout, or -o's temporary file */
     unsigned port;
     int only = 0;               /* 'd' --direct, 'n' --netd */
 
+    memset(&sh, 0, sizeof sh);
     for (i = 1; i < argc; ++i) {
         char *a = argv[i];
         if (strcmp(a, "-I") == 0)
@@ -406,6 +486,14 @@ int main(int argc, char *argv[])
             only = 'd';
         else if (strcmp(a, "--netd") == 0)
             only = 'n';
+        else if (strcmp(a, "--sha256") == 0) {
+            if (hg_hex_digest(i + 1 < argc ? argv[i + 1] : 0, sh.want) != 0) {
+                fputs("httpget: --sha256 needs 64 hex digits\n", stderr);
+                return 2;
+            }
+            ++i;
+            sh.on = 1;
+        }
         else if (a[0] == '-' && a[1] != '\0') {
             usage();
             return 2;
@@ -416,7 +504,7 @@ int main(int argc, char *argv[])
             return 2;
         }
     }
-    if (!url) {
+    if (!url || (sh.on && headers_only)) {
         usage();
         return 2;
     }
@@ -454,12 +542,12 @@ int main(int argc, char *argv[])
     /* Else the netd path (A2-715): one NETD_REQ_TCP transaction when a
      * daemon is present and the host is an IPv4 literal. */
     if (chip < 0) {
-        char req[NETD_TCP_TX_MAX + 1];
+        char *const req = nbuf.nq.req;
         int resplen = 0, st = 0, er = 0, rc, txlen;
 
-        txlen = snprintf(req, sizeof req, "GET %s HTTP/1.0\r\nHost: %s\r\n\r\n",
+        txlen = snprintf(req, sizeof nbuf.nq.req, "GET %s HTTP/1.0\r\nHost: %s\r\n\r\n",
                          path, host);
-        if (txlen > 0 && txlen < (int)sizeof req) {
+        if (txlen > 0 && txlen < (int)sizeof nbuf.nq.req) {
             rc = netd_tcp_once(host, (unsigned)port,
                                (const unsigned char *)req, txlen,
                                rep.data, &resplen, &st, &er);
@@ -472,7 +560,7 @@ int main(int argc, char *argv[])
                 lan_hdrscan_t scan;
                 unsigned used = 0;
                 int hs;
-                lan_hdrscan_init(&scan, hdr, sizeof hdr - 1);
+                lan_hdrscan_init(&scan, hdr, LAN_HDR_MAX - 1);
                 hs = lan_hdrscan_feed(&scan, rep.data, (unsigned)resplen, &used);
                 hlen = scan.hlen;
                 hdr[hlen] = '\0';
@@ -500,6 +588,8 @@ int main(int argc, char *argv[])
                 }
                 if (out_error)
                     err = 1;
+                if (hs_verdict(!err && status >= 0))
+                    err = 3;            /* digest reject, already reported */
                 if (out != 1) {
                     close(out);
                     if (!err && status >= 0) {
@@ -513,6 +603,8 @@ int main(int argc, char *argv[])
                     report_out_error(outfile);
                     return 1;
                 }
+                if (err == 3)
+                    return 1;
                 if (err || status < 0) {
                     fprintf(stderr, "httpget: transport error\n");
                     return 1;
@@ -557,7 +649,7 @@ int main(int argc, char *argv[])
      * -I prints the captured head. */
     {
         lan_hdrscan_t scan;
-        lan_hdrscan_init(&scan, hdr, sizeof hdr - 1);
+        lan_hdrscan_init(&scan, hdr, LAN_HDR_MAX - 1);
         while (!err && !out_error && !scan.done) {
             int r = reply_read(buf, BUF_MAX);
             unsigned used = 0;
@@ -600,6 +692,8 @@ int main(int argc, char *argv[])
     }
     if (out_error)
         err = 1;
+    if (hs_verdict(!err && status >= 0))
+        err = 3;                        /* digest reject, already reported */
     if (out != 1) {
         close(out);
         if (!err && status >= 0) {
@@ -615,6 +709,8 @@ int main(int argc, char *argv[])
         report_out_error(outfile);
         return 1;
     }
+    if (err == 3)
+        return 1;
     if (err || status < 0) {
         fprintf(stderr, "httpget: transport error\n");
         return 1;
