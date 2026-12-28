@@ -278,6 +278,9 @@ def inetd_const(name):
 # A2-2965: the in-session cadence has three stages keyed on the last traffic:
 # FAST for a bounded window, then MID, then IDLE.  A settled session must reach
 # the MID/IDLE floors, so FAST may not be permanent and no stage may be 0.
+# A2-4052: the settled quiet tier is 8 ticks (133 ms worst first-keystroke wait)
+# to keep interactive telnet echo responsive; keep IDLE strictly above MID and
+# at least 8 ticks so the active-telnet daemon still cannot spin.
 listen_t = inetd_const("INETD_LISTEN_POLL_TICKS")
 fast_t = inetd_const("INETD_SESSION_FAST_TICKS")
 fast_span = inetd_const("INETD_SESSION_ACTIVE_TICKS")
@@ -286,7 +289,8 @@ mid_span = inetd_const("INETD_SESSION_MID_SPAN_TICKS")
 idle_t = inetd_const("INETD_SESSION_IDLE_TICKS")
 ck((None not in (listen_t, fast_t, fast_span, mid_t, mid_span, idle_t)
     and listen_t >= 12 and fast_t >= 2 and fast_span <= 120
-    and mid_t >= 6 and fast_span < mid_span <= 600 and idle_t >= 18),
+    and mid_t >= 6 and fast_span < mid_span <= 600
+    and idle_t >= 8 and idle_t > mid_t),
    "inetd backoff constants keep active-telnet daemon from spinning",
    "listen=%s fast=%s/%s mid=%s/%s idle=%s"
    % (listen_t, fast_t, fast_span, mid_t, mid_span, idle_t))
