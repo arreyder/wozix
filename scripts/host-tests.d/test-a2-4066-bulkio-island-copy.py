@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-# a2-host-only: no (needs build/direct/obj/kbind.inc and a2emu65)
+# a2-host-only: no (needs toolchains/.install/cc65 and a2emu65; no build/)
 """A2-4066 (A2-4063): a2emu65 regression for the bulk copy engine.
 
 Assembles bulkio.s (plain and tmpfs) and the LC bank 1 island (bank1.s)
-from this checkout against build/direct/obj/kbind.inc, then runs the
+from this checkout against the pinned symbol fixture
+os/maux/direct/test/kbind-a2-4066.inc (A2-4071: copied into a temp dir, so
+no build/ tree is read or written), then runs the
 linked bytes under a2emu65 (cycle-accurate W65C02 + Apple //e banking):
 vfs read/write and file read/write, lengths 0..2048, misaligned offsets,
 entry with LC bank 1 and bank 2. Every case checks a byte-exact copy, 16 B
@@ -16,6 +18,7 @@ usage: test-a2-4066-bulkio-island-copy.py [--cycles] [--base-rev REV]
 """
 import argparse
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -26,7 +29,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 CC65 = ROOT / 'toolchains/.install/cc65/bin'
-OBJ = ROOT / 'build/direct/obj'
+KBIND = ROOT / 'os/maux/direct/test/kbind-a2-4066.inc'
+OBJ = None  # temp include dir holding kbind.inc, set in main()
 DIRECT = ROOT / 'os/maux/direct'
 G = 16
 LENS = [0, 1, 2, 3, 4, 5, 7, 16, 31, 32, 145, 146, 255, 256, 257, 511, 512,
@@ -58,6 +62,20 @@ def build(src_dir, out, tmpfs):
     return out
 
 
+A2EMU = None
+
+
+def find_a2emu():
+    p = os.environ.get('A2EMU65')
+    if p and Path(p).is_file():
+        return p
+    p = shutil.which('a2emu65')
+    if p:
+        return p
+    cand = ROOT.parent.parent / 'tools/a2emu65'
+    return str(cand) if cand.is_file() else None
+
+
 def dump(text, region, addr):
     pat = r'^%s:\$%04X:((?: [0-9A-F]{2})+)$' % (region, addr)
     for line in text.splitlines():
@@ -82,7 +100,7 @@ def case(work, drv, var, kind, n, aoff, moff, eb):
     Path(str(tag) + 'p').write_bytes(bytes([
         n & 0xFF, n >> 8, kind, eb, 0, 0, aux & 0xFF, aux >> 8,
         main & 0xFF, main >> 8]))
-    cmd = ['a2emu65', '--load', 'main:0x300:%s' % drv,
+    cmd = [A2EMU, '--load', 'main:0x300:%s' % drv,
            '--load', 'main:0x10:%sp' % tag,
            '--load', 'aux59:%#x:%sa' % (aux - G, tag),
            '--load', 'main:%#x:%sm' % (main - G, tag),
@@ -126,13 +144,15 @@ def main():
     ap.add_argument('--cycles', action='store_true')
     ap.add_argument('--base-rev')
     a = ap.parse_args()
-    if not (OBJ / 'kbind.inc').is_file():
-        sys.exit('FAIL: %s missing; run scripts/build-direct-minix-image.sh'
-                 % (OBJ / 'kbind.inc'))
-    if not shutil.which('a2emu65') or not (CC65 / 'ca65').is_file():
+    global OBJ, A2EMU
+    A2EMU = find_a2emu()
+    if not A2EMU or not (CC65 / 'ca65').is_file():
         sys.exit('FAIL: a2emu65 or cc65 not available')
     with tempfile.TemporaryDirectory(prefix='a2-4066-') as td:
         work = Path(td)
+        OBJ = work / 'inc'
+        OBJ.mkdir()
+        shutil.copyfile(KBIND, OBJ / 'kbind.inc')
         vars_ = [build(DIRECT, work / 'plain', False),
                  build(DIRECT, work / 'tmpfs', True)]
         if a.base_rev:
