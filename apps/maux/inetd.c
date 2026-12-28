@@ -145,24 +145,27 @@ static int is_telnet(const struct inetd_service *svc)
  * 3-stage adaptive cadence keyed on the tick of the last byte either
  * way: every 2 ticks (33 ms) for the first ~1.5 s after traffic
  * (actively typing -- keystroke latency cut 3x vs the old flat
- * 100 ms), then every 6 ticks (100 ms) for ~10 s, then the shared
- * 30-tick (500 ms) quiet cadence the A2-3481 section 3 idle budget
- * allows when the 12/18-tick mix misses the poll floor (preserving
- * the A2-2430 idle-CPU win).  Child output is unaffected (the PTY
- * wait returns the moment it is readable); only the first keystroke
- * after a long quiet spell can wait up to 133 ms for the chip.
- * A2-4052: the quiet tier was 30 ticks (500 ms worst / ~316 ms measured
- * mean echo, A2-4009).  8 ticks bounds the first-keystroke wait at
- * ~133 ms (~67 ms mean) for 7.5 quiet status scans/s instead of 2:
- * per the RFC A2-3481 cycle model (3,500 cycles/scan, n+2 sockets) one
- * quiet session costs ~52k cycles/s (~5% CPU) vs ~21k (~2%).  Still a
- * tiered sleep, never a busy loop; the occupied-listener cadence is
- * separate and unchanged. */
+ * 100 ms), then every 6 ticks (100 ms) for ~10 s, then the quiet
+ * tier.  Child output is unaffected (the PTY wait returns the moment
+ * it is readable); only the first keystroke after a long quiet spell
+ * waits for the chip check.
+ * A2-4052/A2-4115: the quiet tier was 30 ticks (500 ms worst /
+ * ~316 ms measured mean echo, A2-4009).  An initial 8-tick (133 ms)
+ * tier tripped the direct-workstation A2-2430 users=1 idle/poll floor
+ * (82.2% idle, 25.9 SYS_POLL/s vs the 85% / 20/s floor in WP #1515):
+ * 7.5 quiet session scans/s plus the 1/s occupied-listener check is
+ * too many chip polls.  15 ticks (250 ms worst, ~125 ms mean) keeps
+ * 2x the old responsiveness at 4 quiet session scans/s; per the RFC
+ * A2-3481 cycle model (3,500 cycles/scan, n+2 = 3 sockets) that is
+ * 4 * 3 * 3,500 = ~42k cycles/s (~4.1% CPU) for one quiet session vs
+ * ~21k (~2.1%) at 30 ticks, plus the separate unchanged 1/s
+ * occupied-listener check (~10.5k cycles/s).  Still a tiered sleep,
+ * never a busy loop. */
 #define INETD_SESSION_FAST_TICKS 2      /* actively typing: 33 ms */
 #define INETD_SESSION_ACTIVE_TICKS 90   /* fast stage span: ~1.5 s */
 #define INETD_SESSION_MID_TICKS 6       /* recent activity: 100 ms */
 #define INETD_SESSION_MID_SPAN_TICKS 600 /* mid stage span: ~10 s */
-#define INETD_SESSION_IDLE_TICKS 8     /* truly idle: 133 ms (A2-4052) */
+#define INETD_SESSION_IDLE_TICKS 15    /* truly idle: 250 ms (A2-4052/A2-4115) */
 
 /* A2-3525 bounded event relay and quota-aware direct listeners. */
 #define INETD_SESSION_SLOTS 3           /* compiled table slots */

@@ -1599,10 +1599,10 @@ int main(int argc, char **argv)
         }
         cs.stage_ticks = 1000u;         /* quiet ~16 s after last byte */
         printf("cadence: quiet=%u worst=%lu\n", ev_cadence(&cs), worst);
-        /* <=8 ticks (133 ms) and never a 0-tick spin; the quiet tier is
+        /* <=15 ticks (250 ms) and never a 0-tick spin; the quiet tier is
          * the worst case.  Negative control: the pre-fix 30-tick tier
          * must fail the same bound. */
-#define A2_4052_BOUND_OK(w) ((w) >= 2u && (w) <= 8u)
+#define A2_4052_BOUND_OK(w) ((w) >= 2u && (w) <= 15u)
         if (!A2_4052_BOUND_OK(worst) || ev_cadence(&cs) != worst ||
             A2_4052_BOUND_OK(30u))
             bad = 1;
@@ -1611,6 +1611,9 @@ int main(int argc, char **argv)
                 cases[] = { { "2", 0, 2u }, { "1", 0, 2u },
                             { "0", 0, 1u }, { "0", 1, 2u } };
             unsigned k;
+            /* A2-4115/TEST-01: keep an ambient timerless override from
+             * masking the ticked modes under test. */
+            unsetenv("A2_BRIDGE_TIMERLESS");
             for (k = 0; k < sizeof cases / sizeof cases[0]; ++k) {
                 unsigned got;
                 setenv("A2_BRIDGE_TICKMODE", cases[k].mode, 1);
