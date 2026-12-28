@@ -98,6 +98,13 @@
 #define WPU_S1F_STATUS_BUSY 0x40u
 #define WPU_S1F_STATUS_ERR  0x20u
 #define WPU_S1F_STATUS_CODE_MASK 0x1Fu
+/* A2-4003 FW-09: single atomic abort mailbox in abort_pending.
+ * 0 = none, 1 = hardware/plain reset, 2 = busy CTRL.CANCEL.
+ * Encoding kind and pending in one field removes the TOCTOU
+ * between separate pending/status fields. */
+#define WPU_S1F_ABORT_NONE   0u
+#define WPU_S1F_ABORT_RESET  1u
+#define WPU_S1F_ABORT_CANCEL 2u
 
 #define WPU_S1F_CTRL_START 0x80u
 #define WPU_S1F_CTRL_CANCEL 0x04u /* A2-3971: abort job/session, keep modules */
@@ -183,8 +190,9 @@
  *   job_gen, pending_* and bank_assigned_gen/bank_op/bank_len.
  *   Core 0 (worker) owns bank_done_gen, result_gen, worker_ack_gen,
  *   work_out/work_*, and the w_* worker state.
- *   abort_pending is written by Core 1's ISR and cleared by Core 1's
- *   poll; Core 0 reads it only to stop early.
+ *   abort_pending is the single atomic abort mailbox (FW-09):
+ *   written by Core 1's ISR / CTRL paths, exchanged to 0 once by
+ *   Core 1's poll; Core 0 reads it only to stop early.
  * Shared handoff fields use __atomic load/store with acquire/release
  * ordering in wpu_a2pico2_slot1_fast.c.
  */
@@ -241,6 +249,13 @@ typedef struct {
     volatile uint32_t bank_assigned_gen[2];
     volatile uint8_t bank_op[2];
     volatile uint16_t bank_len[2];
+    /* A2-4003 FW-08: per-bank RT abort-generation snapshots,
+     * written by Core 1 alongside bank_op/bank_len at handoff and
+     * copied to the Core-0-private w_rt_* fields at worker pickup,
+     * so a later bank's handoff can never overwrite an in-flight
+     * job's snapshot. */
+    volatile uint32_t bank_rt_reset_gen[2];
+    volatile uint32_t bank_rt_cancel_gen[2];
 
     /* Core-0 completion and ISR abort mailbox. */
     volatile uint32_t bank_done_gen[2];
@@ -293,16 +308,16 @@ typedef struct {
      * in-flight worker job as a runtime command). Reset/cancel
      * invalidation is scalar + generation-tag only: slot images,
      * staging and arena bytes are lazily overwritten, never memset
-     * on the bus path. abort_status is set by CTRL.CANCEL while
-     * BUSY and consumed by s1f_apply_abort (0 = plain reset). */
-    volatile uint8_t abort_status;
+     * on the bus path. The abort kind lives in abort_pending
+     * (WPU_S1F_ABORT_*), consumed by s1f_apply_abort. */
     uint8_t w_rt;
-    /* A2-4002 FW-08: per-job snapshot of rt_reset_gen/rt_cancel_gen
-     * taken by Core 1 in s1f_try_handoff() before the job_gen
-     * release-store. Core 0 reconciles rt_seen_* strictly against
-     * these values, never against the live counters, so an abort
-     * of the in-flight job itself is never swallowed by its own
-     * rt_reconcile_gens() pass. */
+    /* A2-4002/A2-4003 FW-08: Core-0-private copies of this job's
+     * per-bank snapshots (bank_rt_*_gen[bank]), copied at worker
+     * pickup before any worker_ack_gen acknowledgement. Core 0
+     * reconciles rt_seen_* strictly against these values, never
+     * against the live counters or another bank's slot, so an
+     * abort of the in-flight job itself is never swallowed by its
+     * own rt_reconcile_gens() pass. */
     volatile uint32_t w_rt_reset_gen;
     volatile uint32_t w_rt_cancel_gen;
     uint32_t rt_gen;

@@ -783,6 +783,79 @@ static void test_abort_races_and_stale_output(void)
     code = rt_cmd(&f, WPU_S1F_OP_RT_EXEC_CHUNK,
                   (const uint8_t *)"AA", 2, NULL, NULL, NULL);
     CHECK(code == WPU_RT_ERR_BAD_STATE);
+
+    /* A2-4003 FW-09: abort_pending is the single atomic mailbox.
+     * A busy CTRL.CANCEL claims ABORT_CANCEL (2) before poll and
+     * publishes ERR|CANCELLED (0x2F); a pending hardware reset
+     * publishes reset idle STATUS=0x00 and invalidates the module. */
+    {
+        CHECK(rt_load(&f, img, img_len, 0xA270u, 4096u) == WPU_S1F_ERR_OK);
+        wr32(payload, 0xA270u);
+        wr16(payload + 4, 4u);
+        wr16(payload + 6, 0u);
+        memcpy(payload + 8, "AAAA", 4);
+        rt_stage(&f, WPU_S1F_OP_RT_EXEC, payload, 12);
+        wpu_a2pico2_slot1_fast_write(&f, WPU_S1F_REG_CTRL,
+                                     WPU_S1F_CTRL_CANCEL);
+        CHECK(f.abort_pending == WPU_S1F_ABORT_CANCEL);
+        wpu_a2pico2_slot1_fast_poll(&f);
+        drive_quiet(&f);
+        CHECK(f.abort_pending == WPU_S1F_ABORT_NONE);
+        CHECK(rd_status(&f) ==
+              (WPU_S1F_STATUS_ERR | WPU_RT_ERR_CANCELLED));
+
+        rt_stage(&f, WPU_S1F_OP_RT_EXEC, payload, 12);
+        wpu_a2pico2_slot1_fast_irq_abort(&f);
+        CHECK(f.abort_pending == WPU_S1F_ABORT_RESET);
+        wpu_a2pico2_slot1_fast_poll(&f);
+        drive_quiet(&f);
+        CHECK(f.abort_pending == WPU_S1F_ABORT_NONE);
+        CHECK(rd_status(&f) == 0u);
+        code = rt_exec_hdr(&f, WPU_S1F_OP_RT_EXEC, 0xA270u, 4, 0,
+                           (const uint8_t *)"AAAA", 4, &result, NULL,
+                           NULL);
+        CHECK(code == WPU_RT_ERR_NO_MODULE);
+    }
+
+    /* A2-4003 FW-08: 2-bank handoff isolation. Job 1's snapshot
+     * lives in its bank slot; an abort after handoff, before
+     * pickup, is not swallowed by Job 1 (pickup copies bank_a).
+     * Job 2 on the other bank snapshots the bump into bank_b
+     * without touching bank_a or the private copy until pickup,
+     * then reconciles the reset exactly once. */
+    {
+        uint8_t bank_a, bank_b;
+        uint32_t snap_a;
+
+        CHECK(rt_load(&f, img, img_len, 0xA270u, 4096u) == WPU_S1F_ERR_OK);
+        wr32(payload, 0xA270u);
+        wr16(payload + 4, 4u);
+        wr16(payload + 6, 0u);
+        memcpy(payload + 8, "AAAA", 4);
+        rt_stage(&f, WPU_S1F_OP_RT_EXEC, payload, 12);
+        bank_a = f.pending_bank;
+        snap_a = f.bank_rt_reset_gen[bank_a];
+        CHECK(snap_a == f.rt_reset_gen);
+        f.rt_reset_gen = snap_a + 1u; /* abort after handoff */
+        (void)wpu_a2pico2_slot1_fast_worker_step(
+            &f, WPU_RT_WORKER_QUANTUM);
+        CHECK(f.w_rt_reset_gen == snap_a); /* copied at pickup */
+        CHECK(f.rt_seen_reset_gen == snap_a); /* bump not swallowed */
+        wpu_a2pico2_slot1_fast_poll(&f);
+        CHECK(rd_status(&f) == WPU_S1F_STATUS_DONE);
+
+        rt_stage(&f, WPU_S1F_OP_RT_EXEC, payload, 12);
+        bank_b = f.pending_bank;
+        CHECK(bank_b != bank_a);
+        CHECK(f.bank_rt_reset_gen[bank_b] == snap_a + 1u);
+        CHECK(f.bank_rt_reset_gen[bank_a] == snap_a);
+        CHECK(f.w_rt_reset_gen == snap_a); /* still Job 1's copy */
+        drive_quiet(&f);
+        CHECK(f.w_rt_reset_gen == snap_a + 1u); /* copied at pickup */
+        CHECK(f.rt_seen_reset_gen == snap_a + 1u);
+        CHECK(rd_status(&f) ==
+              (WPU_S1F_STATUS_ERR | WPU_RT_ERR_NO_MODULE));
+    }
 }
 
 /* Linked into the test_wpu_a2pico2_slot1_fast binary (SLOT1_FAST_SRC);
