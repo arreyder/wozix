@@ -198,6 +198,18 @@ $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o $(MAUX_SDK)/crt0-lc.o &: $(MAUX_SDK_SRC
 	$(LLVM)/llvm-ar rcsD $(MAUX_SDK)/libmaux.a.tmp $(MAUX_SDK)/llvm/rw.o $(MAUX_SDK)/llvm/ministdio.o $(MAUX_SDK)/llvm/crc16.o $(MAUX_SDK)/llvm/pthread_switch.o $(addprefix $(MAUX_SDK)/llvm/,$(addsuffix .o,$(MAUX_SDK_C) $(MAUX_LLVM_ONLY_C)))
 	mv $(MAUX_SDK)/libmaux.a.tmp $(MAUX_SDK)/libmaux.a
 
+# A2-4082/A2-4090 (GH #75): opt-in fiber waits live outside libmaux.a so its
+# members (and every __maux_lc_build_id hashed from them) stay unchanged.
+# Link $(MAUX_SDK)/libmaux_wait.a explicitly, before the implicit libmaux.a;
+# it carries pthread_wait.o plus a pthread.o variant exporting _pthread_nlive.
+$(MAUX_SDK)/libmaux_wait.a: sdk/maux/common/pthread_wait.c sdk/maux/common/pthread.c sdk/maux/include/pthread_wait.h $(MAUX_SDK)/libmaux.a
+	@mkdir -p $(MAUX_SDK)/llvm-wait
+	$(LLVM)/mos-common-clang $(MAUX_LLVM_CFLAGS) -ffunction-sections -fdata-sections -c -o $(MAUX_SDK)/llvm-wait/pthread_wait.o sdk/maux/common/pthread_wait.c
+	$(LLVM)/mos-common-clang $(MAUX_LLVM_CFLAGS) -DPTHREAD_WAIT_NLIVE -ffunction-sections -fdata-sections -c -o $(MAUX_SDK)/llvm-wait/pthread.o sdk/maux/common/pthread.c
+	rm -f $@.tmp
+	$(LLVM)/llvm-ar rcsD $@.tmp $(MAUX_SDK)/llvm-wait/pthread_wait.o $(MAUX_SDK)/llvm-wait/pthread.o
+	mv $@.tmp $@
+
 .PHONY: maux-sdk maux-apps maux-unix shabench difftest compat packages
 maux-sdk: $(MAUX_SDK)/maux.lib $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0-lc.o ## maux SDK runtime libraries (cc65 + LLVM-MOS)
 MAUX_LLVM := sdk/maux/bin/mos-maux-clang
@@ -240,6 +252,9 @@ $(BIN)/maux-llvm/pthreadconsumer.bin: tests/guest/pthread_consumer.c $(MAUX_HDRS
 $(BIN)/maux-llvm/pthreadconsumersm.bin: tests/guest/pthread_consumer.c $(MAUX_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)
 	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -DPT_STATE_MACHINE -Wl,-Map=$(@:.bin=.map) -o $@ $<
+$(BIN)/maux-llvm/pthreadwaittest.bin: tests/guest/pthread_wait_test.c $(MAUX_HDRS) $(MAUX_SDK)/libmaux_wait.a $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
+	@mkdir -p $(@D)
+	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ $< $(MAUX_SDK)/libmaux_wait.a
 $(BIN)/maux-llvm/pthreadirqtest.bin: tests/guest/pthread_irq_test.c $(MAUX_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)
 	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ $<

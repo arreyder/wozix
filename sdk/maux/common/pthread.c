@@ -271,6 +271,22 @@ static void pt_wait_step(unsigned *spins)
     }
 }
 
+/* A2-4082 (GH #75): runnable fiber count for <pthread_wait.h> idle
+ * aggregation (main counts once pthreads are in use). Compiled only into
+ * the opt-in libmaux_wait.a variant (and host sim) so libmaux.a's
+ * pthread.o -- and every LC build ID hashed from it -- stays unchanged. */
+#if defined(PTHREAD_WAIT_NLIVE) || defined(PTHREAD_HOST_SIM)
+int _pthread_nlive(void)
+{
+    int i, n = 0;
+    pt_ensure_main();
+    for (i = 0; i < PT_MAX; i++)
+        if (pt_pool[i].state == PT_RUNNABLE)
+            n++;
+    return n;
+}
+#endif
+
 int pthread_yield(void)
 {
     int next;
