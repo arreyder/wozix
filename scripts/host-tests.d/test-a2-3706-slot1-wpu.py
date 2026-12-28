@@ -74,21 +74,24 @@ ALL_BINS = TOOLS + ("pkg",)
 # Shipped card binaries (size, sha256) at base 2d309d07 + A2-3761
 # (patch 0015 raw fd 0; crc32 includes A2-3755 512 B chunks/fork guard)
 # + A2-3796 (s1_exec FIFO page/counted rewrite; +96 B text each, 0 B BSS/data)
-# + A2-3896 (sha256sum Slot-1 2048 B aligned stream chunk; +2 B BSS).
+# + A2-3896 (sha256sum Slot-1 2048 B aligned stream chunk; +2 B BSS)
+# + A2-4030/A2-3984 shared WPU plane gate via offload.c (size unchanged).
 # pkg carries the A2-3774 Slot-1 streaming SHA-256 verification integration
 # (2048 B chunks, A2-3869) on the same base.
 PINNED = {
     "sha256sum": (
         38264,
-        "91476328d4d758fbd1fed9222ba659b33fb1bd4ae468292a1dd83114722cb74c",  # pin-ok: A2-3896 shipped /bin/sha256sum provenance refresh
+        "c12ca4b995a4b4ec370653d3e919762b5aae9fcc2acdefb9a540b1574e62c82b",  # pin-ok: A2-4030/A2-3984 shipped /bin/sha256sum provenance refresh
     ),
     "crc32": (
+        # A2-4030/A2-3984: shared WPU plane gate via offload.c (size unchanged).
         18225,
-        "70e830c3e25133140e77dc9f66168c3a08e3f6bd1a847e03885d4bb41cd3ac27",
+        "4251db120a63a9f31ca39c222c971d6c78231cad32318203ebbdfcbac280123f",  # pin-ok: A2-4030/A2-3984 shipped /bin/crc32 provenance refresh
     ),
     "pkg": (
-        45993,
-        "6bfa3fde907ccd85e4e20067eb9b3f3db49951dc1bc5cc6f8ea348f9f04fc6f1",
+        # A2-4030/A2-3984: shared WPU plane gate (+3 B text).
+        45996,
+        "a758a7ec222c4296014cff0dfc5118cc0bfeb2764f4f694b492b454c428481da",  # pin-ok: A2-4030/A2-3984 shipped /bin/pkg provenance refresh
     ),
 }
 
@@ -98,11 +101,11 @@ PINNED = {
 # an LC binary (the "MLC1" + 4-byte id words).  Exact SHA-256 therefore varies
 # between the local repaired HOST toolchain and the bench-b CI
 # /opt/apple2-toolchains compiler even for identical 65C02 code (observed in
-# ci #1224: same 45993 B size, different exact sha256).  Accept the
-# exact PINNED hash above or size 45993 plus SHA-256 with both 4-byte build-id
+# ci #1224: same size, different exact sha256).  Accept the
+# exact PINNED hash above or the pinned size plus SHA-256 with both 4-byte build-id
 # words after MLC1 zeroed; every other byte stays pinned.
 MASKED_LC_PIN = {
-    "pkg": (45993, "c1d90f762843fb8f65b4c1d87458bc9362f102ead4978e15e8aba8a02631f96a"),  # pin-ok: masks only the two 4-byte toolchain/libmaux-derived LC build-id words
+    "pkg": (45996, "fb1dc2e1ef77af1e916678807680b2d8b766eefc055aea75a03802c16edd4b30"),  # pin-ok: masks only the two 4-byte toolchain/libmaux-derived LC build-id words
 }
 
 MAX_CYCLES = 40_000_000

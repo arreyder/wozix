@@ -74,9 +74,10 @@ PINNED = {
         # A2-3796 over A2-3761: base 2d309d07 libmaux + ports/sbase/patches/0015
         # (sha256main sets maux_set_binary(0, 1) for raw binary stdin),
         # plus s1_exec FIFO page/counted rewrite (+96 B text, 0 B BSS/data),
-        # plus A2-3896 Slot-1 streaming 2048 B aligned read chunk (+2 B BSS).
+        # plus A2-3896 Slot-1 streaming 2048 B aligned read chunk (+2 B BSS),
+        # plus A2-4030/A2-3984 shared WPU plane gate via offload.c (size unchanged).
         38264,
-        "91476328d4d758fbd1fed9222ba659b33fb1bd4ae468292a1dd83114722cb74c",  # pin-ok: A2-3896 shipped /bin/sha256sum provenance refresh
+        "c12ca4b995a4b4ec370653d3e919762b5aae9fcc2acdefb9a540b1574e62c82b",  # pin-ok: A2-4030/A2-3984 shipped /bin/sha256sum provenance refresh
     ),
 }
 
