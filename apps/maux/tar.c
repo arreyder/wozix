@@ -90,13 +90,18 @@ static int is_zero_block(const unsigned char *blk)
     return 1;
 }
 
-/* Zero the padding of the last, short block of a file.  Full blocks are
- * written by the read above, so this is a no-op for them (A2-1080: the
- * old loop zeroed every 512-byte block before every read). */
-static void zero_tail(unsigned char *blk, unsigned got)
+/* Zero the padding of the final partial 512-byte block and return the
+ * padded length to write.  Full blocks are written as read, so this is a
+ * no-op for them (A2-1080: the old loop zeroed every 512-byte block before
+ * every read).  A2-3997: return ceil512(got) so the 4096 B create chunks
+ * write only the blocks that actually contain data, never a full 4096 B
+ * block for a short tail or EOF short read. */
+static unsigned zero_tail(unsigned char *blk, unsigned got)
 {
-    if (got < 512)
-        memset(blk + got, 0, 512 - got);
+    unsigned pad = (got + 511U) & ~511U;
+    if (got < pad)
+        memset(blk + got, 0, pad - got);
+    return pad;
 }
 
 static unsigned long header_checksum(const unsigned char *hdr)
@@ -242,7 +247,8 @@ static int archive_path(int outfd, const char *path, unsigned char depth)
             return 1;
         }
         while (rem > 0) {
-            unsigned want = rem > 512 ? 512U : (unsigned)rem;
+            unsigned want = rem > 4096 ? 4096U : (unsigned)rem;
+            unsigned outlen;
             int got;
             got = read_full(fd, tar_blk, want);
             if (got < 0) {
@@ -250,8 +256,8 @@ static int archive_path(int outfd, const char *path, unsigned char depth)
                 close(fd);
                 return 1;
             }
-            zero_tail(tar_blk, (unsigned)got);
-            if (write_full(outfd, tar_blk, 512) < 0) {
+            outlen = zero_tail(tar_blk, (unsigned)got);
+            if (write_full(outfd, tar_blk, outlen) < 0) {
                 fprintf(stderr, "tar: write error\n");
                 close(fd);
                 return 1;
