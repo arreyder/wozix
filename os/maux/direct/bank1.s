@@ -53,6 +53,9 @@ b1_vec:
         jmp     b1_pty_sync            ; $D027 = B1_PTY_SYNC (A2-1381)
         jmp     b1_nice                ; $D02A = B1_NICE (A2-1619)
         jmp     b1_stat                ; $D02D = B1_STAT (A2-3860)
+        .assert * = $D030, error, "B1_BULK_SETUP moved (bulkio.inc)"
+        jmp     b1_bulk_setup          ; $D030 = B1_BULK_SETUP (A2-4063)
+        jmp     b1_bulk_loop           ; $D033 = B1_BULK_LOOP (A2-4063)
 
         .segment "CODE"
         .export b1_dup2_set, b1_dup2, b1_fdstat
@@ -69,6 +72,7 @@ b1_vec:
         .include "bank1_pty.inc"
         .include "bank1_nice.inc"
         .include "bank1_stat.inc"
+        .include "bank1_bulk.inc"
 
 ; PRC_DUP2_SET -- point one fd slot at an already-open object.
 ; IN: K_P_PID / K_P_FD = the destination, K_P_OBJ = the OFT object.

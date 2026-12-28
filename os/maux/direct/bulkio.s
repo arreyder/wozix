@@ -104,35 +104,18 @@ file_copy:
 :       clc
         rts
 
-; Use private operands/length to survive a tick which uses the ordinary
-; kernel copy primitives. IRQs are allowed only after the mapping is live.
-copy:   cpy #0
-        bne :+
-        dec pages
-        bmi @done
-:       ; Start X at -length(low), and compensate both bases once.
-        ; X wraps exactly at the end of the first piece and each full page.
-        tya
-        eor #$FF
-        inc
-        sta first
-        lda K_CPY_PROC,x
-        sec
-        sbc first
-        sta @load+1
-        lda K_CPY_PROC+1,x
-        sbc #0
-        sta @load+2
-        txa
-        eor #2
-        tax
-        lda K_CPY_PROC,x
-        sec
-        sbc first
-        sta @store+1
-        lda K_CPY_PROC+1,x
-        sbc #0
-        sta @store+2
+; A2-4063: the x4-unrolled loop lives in the LC bank 1 island
+; (bank1_bulk.inc). Select bank 1 RAM with I=1, prepare the window there,
+; map it here (the island selects no softswitch), allow IRQs only while the
+; mapping is live, and restore the entry LC bank (RAM read+write either way:
+; this page executes from LC RAM and writes BULK_BANK).
+copy:   lda $C011               ; bit 7 = bank 2 selected on entry
+        pha
+        bit $C08B
+        bit $C08B
+        lda pages
+        jsr B1_BULK_SETUP       ; C=1: zero count; else X = destination
+        bcs @out
         cpx #0
         beq @write
         lda #BULK_READ_AUX
@@ -142,20 +125,15 @@ copy:   cpy #0
 @write: lda #BULK_WRITE_AUX
         sta BULK_MODE
         sta $C005
-@start: ldx first
-        cli
-@load:  lda $FFFF,x
-@store: sta $FFFF,x
-        inx
-        bne @load
-        inc @load+2
-        inc @store+2
-        dec pages
-        bpl @load
+@start: cli
+        jsr B1_BULK_LOOP
         sei
         sta $C002
         sta $C004
         stz BULK_MODE
-@done:  rts
+@out:   pla
+        bpl :+
+        bit $C083
+        bit $C083
+:       rts
 pages:  .byte 0
-first:  .byte 0
