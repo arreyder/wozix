@@ -572,7 +572,10 @@ static struct { unsigned long ticks; } mock_tick = { 1 };
 int maux_tick(struct maux_tickinfo *out)
 {
     if (out) {
-        out->mode = env_on("A2_BRIDGE_TIMERLESS") ? 0 : 2;
+        out->mode = env_on("A2_BRIDGE_TIMERLESS") ? 0
+                    : getenv("A2_BRIDGE_TICKMODE")
+                          ? (unsigned char)atoi(getenv("A2_BRIDGE_TICKMODE"))
+                          : 2;
         out->ticks = ++mock_tick.ticks;
     }
     return 0;
@@ -1581,6 +1584,48 @@ int main(int argc, char **argv)
             expect = argv[++i];
         else if (strcmp(argv[i], "--conf") == 0 && i + 1 < argc)
             conf_path = argv[++i];
+    }
+
+    /* A2-4052: quiet-session cadence ceiling and timer-gated admission. */
+    if (strcmp(expect, "cadence") == 0) {
+        struct ev_session cs;
+        unsigned long t, worst = 0;
+        int bad = 0;
+        memset(&cs, 0, sizeof cs);
+        for (t = 0; t < 2000u; ++t) {
+            cs.stage_ticks = (unsigned)t;
+            if (ev_cadence(&cs) > worst)
+                worst = ev_cadence(&cs);
+        }
+        cs.stage_ticks = 1000u;         /* quiet ~16 s after last byte */
+        printf("cadence: quiet=%u worst=%lu\n", ev_cadence(&cs), worst);
+        /* <=8 ticks (133 ms) and never a 0-tick spin; the quiet tier is
+         * the worst case.  Negative control: the pre-fix 30-tick tier
+         * must fail the same bound. */
+#define A2_4052_BOUND_OK(w) ((w) >= 2u && (w) <= 8u)
+        if (!A2_4052_BOUND_OK(worst) || ev_cadence(&cs) != worst ||
+            A2_4052_BOUND_OK(30u))
+            bad = 1;
+        {
+            static const struct { const char *mode; int expl; unsigned want; }
+                cases[] = { { "2", 0, 2u }, { "1", 0, 2u },
+                            { "0", 0, 1u }, { "0", 1, 2u } };
+            unsigned k;
+            for (k = 0; k < sizeof cases / sizeof cases[0]; ++k) {
+                unsigned got;
+                setenv("A2_BRIDGE_TICKMODE", cases[k].mode, 1);
+                got = ev_session_cap(INETD_DEFAULT_MAX_SESSIONS, cases[k].expl);
+                printf("admit: mode=%s explicit=%d max=%u reserve_ok=%d\n",
+                       cases[k].mode, cases[k].expl, got,
+                       inetd_quota_valid(got, INETD_DEFAULT_RESERVE_SOCKETS));
+                if (got != cases[k].want ||
+                    !inetd_quota_valid(got, INETD_DEFAULT_RESERVE_SOCKETS))
+                    bad = 1;
+            }
+            unsetenv("A2_BRIDGE_TICKMODE");
+        }
+        puts(bad ? "cadence: FAIL" : "cadence: PASS");
+        return bad;
     }
 
     f = fopen(conf_path, "r");

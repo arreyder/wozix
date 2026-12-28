@@ -150,12 +150,19 @@ static int is_telnet(const struct inetd_service *svc)
  * allows when the 12/18-tick mix misses the poll floor (preserving
  * the A2-2430 idle-CPU win).  Child output is unaffected (the PTY
  * wait returns the moment it is readable); only the first keystroke
- * after a long quiet spell can wait up to 500 ms for the chip. */
+ * after a long quiet spell can wait up to 133 ms for the chip.
+ * A2-4052: the quiet tier was 30 ticks (500 ms worst / ~316 ms measured
+ * mean echo, A2-4009).  8 ticks bounds the first-keystroke wait at
+ * ~133 ms (~67 ms mean) for 7.5 quiet status scans/s instead of 2:
+ * per the RFC A2-3481 cycle model (3,500 cycles/scan, n+2 sockets) one
+ * quiet session costs ~52k cycles/s (~5% CPU) vs ~21k (~2%).  Still a
+ * tiered sleep, never a busy loop; the occupied-listener cadence is
+ * separate and unchanged. */
 #define INETD_SESSION_FAST_TICKS 2      /* actively typing: 33 ms */
 #define INETD_SESSION_ACTIVE_TICKS 90   /* fast stage span: ~1.5 s */
 #define INETD_SESSION_MID_TICKS 6       /* recent activity: 100 ms */
 #define INETD_SESSION_MID_SPAN_TICKS 600 /* mid stage span: ~10 s */
-#define INETD_SESSION_IDLE_TICKS 30    /* truly idle: 500 ms (shared quiet) */
+#define INETD_SESSION_IDLE_TICKS 8     /* truly idle: 133 ms (A2-4052) */
 
 /* A2-3525 bounded event relay and quota-aware direct listeners. */
 #define INETD_SESSION_SLOTS 3           /* compiled table slots */
@@ -1387,12 +1394,25 @@ static unsigned long ev_now(void)
     return ev_tickless ? ev_fake_ticks : (unsigned long)clock();
 }
 
+/* A2-4052: RFC A2-3481 section 3 gates the timerless *default* to one
+ * session (no idle-CPU claim without a timer).  The gate is kept but is
+ * no longer silent, and an explicit --max-sessions lifts it: the relay
+ * still sleeps on the VBL-bounded (<=30 frame) SYS_POLL deadline and
+ * services every slot each round, so admission stays bounded. */
+static unsigned ev_session_cap(unsigned max_sessions, int explicit_max)
+{
+    ev_probe_timer();
+    if (ev_tickless && max_sessions > 1u && !explicit_max) {
+        out_str(2, "inetd: timerless: 1 session (--max-sessions 2 overrides)\n");
+        max_sessions = 1u;
+    }
+    return max_sessions;
+}
+
 static int ev_run(int listener, unsigned port, unsigned max_sessions,
                   unsigned reserve_sockets, int once)
 {
     ev_probe_timer();
-    if (ev_tickless && max_sessions > 1u)
-        max_sessions = 1u;
     ev_reset();
     ev_max_sessions = max_sessions;
     ev_reserve_sockets = reserve_sockets;
@@ -1467,7 +1487,7 @@ static void bad_quota(const char *opt, const char *val)
 int main(int argc, char *argv[])
 {
     const char *conf = "/etc/inetd.conf";
-    int once = 0, i, bound = 0, want = AUTO;
+    int once = 0, i, bound = 0, want = AUTO, explicit_max = 0;
     unsigned max_sessions = INETD_DEFAULT_MAX_SESSIONS;
     unsigned reserve_sockets = INETD_DEFAULT_RESERVE_SOCKETS;
     const char *err = 0;
@@ -1500,6 +1520,7 @@ int main(int argc, char *argv[])
                 bad_quota("--max-sessions", val);
                 return 1;
             }
+            explicit_max = 1;
         } else if (strcmp(a, "--reserve-sockets") == 0 ||
                    strncmp(a, "--reserve-sockets=", 18) == 0) {
             if (a[17] == '=')
@@ -1560,9 +1581,7 @@ int main(int argc, char *argv[])
      * the frame count; no elapsed-time budget is claimed on that path),
      * so a stock timerless //e keeps a single-session fallback instead
      * of refusing all transports. */
-    ev_probe_timer();
-    if (ev_tickless && max_sessions > 1u)
-        max_sessions = 1u;
+    max_sessions = ev_session_cap(max_sessions, explicit_max);
 
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);

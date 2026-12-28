@@ -40,6 +40,9 @@ gcc -std=c99 -Wall -Wextra -Werror -O2 \
     -I "$ROOT/apps/maux/test-double/inetd" \
     "$ROOT/apps/maux/inetd_bridge_host_test.c" -o "$BIN"
 
+echo "== A2-4052: quiet cadence ceiling + timer-gated dual-session admission =="
+"$BIN" --expect cadence
+
 echo "== fixed tree: --expect streaming against etc/inetd.conf =="
 rm -f "$MARKER"
 A2_BRIDGE_MARKER="$MARKER" "$BIN" --expect streaming --conf "$ROOT/etc/inetd.conf"
