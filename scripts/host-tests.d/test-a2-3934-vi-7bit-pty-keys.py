@@ -146,12 +146,14 @@ def build_cases():
     add("8bit_insert_del", base, hb(b"iXY\x7f\x1b:wq\r"), hb(b"Xabc\r"))
 
     # Colon prompt erase/NUL and search prompt (normalized through VI_RAWKEY).
-    add("7bit_colon_bs", base, b":wqx\x08\r", base)
-    add("8bit_colon_bs", base, hb(b":wqx\x08\r"), base)
-    add("7bit_colon_del", base, b":wqx\x7f\r", base)
-    add("8bit_colon_del", base, hb(b":wqx\x7f\r"), base)
-    add("7bit_colon_nul_dropped", base, b"iZ\x1b:\x00q!\r", base)
-    add("8bit_colon_nul_dropped", base, hb(b"iZ\x1b:\x00q!\r"), base)
+    # Each case mutates the buffer before saving so saved-file bytes
+    # unconditionally prove the colon command succeeded (A2-3954 EVID-02).
+    add("7bit_colon_bs", base, b"iX\x1b:wqx\x08\r", hb(b"Xabc\r"))
+    add("8bit_colon_bs", base, hb(b"iX\x1b:wqx\x08\r"), hb(b"Xabc\r"))
+    add("7bit_colon_del", base, b"iX\x1b:wqx\x7f\r", hb(b"Xabc\r"))
+    add("8bit_colon_del", base, hb(b"iX\x1b:wqx\x7f\r"), hb(b"Xabc\r"))
+    add("7bit_colon_nul_dropped", base, b"iZ\x1b:\x00wq\r", hb(b"Zabc\r"))
+    add("8bit_colon_nul_dropped", base, hb(b"iZ\x1b:\x00wq\r"), hb(b"Zabc\r"))
     add("7bit_search", hb(b"abc\rXdef\r"),
         b"/Xdef\r" + b"iQ\x1b:wq\r", hb(b"abc\rQXdef\r"))
     add("8bit_search", hb(b"abc\rXdef\r"),

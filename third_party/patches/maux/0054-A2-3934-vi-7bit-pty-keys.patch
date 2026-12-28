@@ -34,16 +34,16 @@ index fbced41..07d5c0a 100644
  * copies VI_DOTBUF's own bytes back. OUT/CLOBBERS unchanged from
  * before: A = key, carry clear = ok / carry set = ^C-or-error;
  * clobbers A, X.
-+*-- 7-BIT INPUT NORMALIZATION (A2-3934, gh#73): telnet PTY slaves
-+*-- deliver 7-bit ASCII ($1B, $3A, $71, $5A, $0D/$0A, ESC [ A..D)
-+*-- while the console delivers Apple II high-ASCII ($9B, $BA, $F1,
-+*-- $DA, $8D, $9B $DB $C1..$C4). Every byte read here is lifted to
-+*-- the high-ASCII form in VI_RDBUF before any compare -- framed
-+*-- arrow detection, command dispatch, insert, prompts, dot-repeat --
++*-- 7-BIT INPUT NORMALIZATION (A2-3934): telnet PTY slaves
++*-- deliver 7-bit ASCII ($1B,$3A,$71,$5A,$0D/$0A, ESC [ A..D)
++*-- console sends Apple II high-ASCII ($9B, $BA, $F1,
++*-- $DA, $8D, $9B $DB $C1..$C4). Every read byte is lifted
++*-- to high-ASCII in VI_RDBUF before any compare -- framed
++*-- arrows, command dispatch, insert, prompts, repeat --
 +*-- so both streams are byte-identical from this choke point on.
-+*-- CR/LF become CR $8D; NUL stays NUL; ERR_INTR/EOF handling above
-+*-- is untouched. (The byte-0 NUL case is retained so a literal NUL
-+*-- never turns into $80 and the terminal/string terminator stays
++*-- CR/LF -> CR $8D; NUL stays NUL; ERR_INTR/EOF above
++*-- is untouched. (Byte-0 NUL stays NUL so a literal NUL
++*-- never becomes $80 and string terminators stay
 +*-- intact.)
  *-- ARROWS ARRIVE FRAMED (2026-09-10): the kernel commits an
  *-- arrow as ONE 3-byte line (tty7.s TTY_COOK_RAW), so this
@@ -61,7 +61,7 @@ index fbced41..07d5c0a 100644
 +            beq   :rk_normcr
 +            cmp   #$0A                  ;7-bit LF -> CR $8D
 +            beq   :rk_normcr
-+            ora   #$80                  ;7-bit ASCII -> high-ASCII
++            ora   #$80                  ;7-bit -> high-ASCII
 +            bra   :rk_normst
 +:rk_normcr  lda   #$8D
 +:rk_normst  sta   VI_RDBUF,x
