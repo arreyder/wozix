@@ -1078,7 +1078,14 @@ static int run_burst(const struct inetd_service *svc)
         if (rx[i] == '\n')
             ++lines;
     close(fd);
-    exited = wait_exit(pid, 5000);
+    /* A2-3952 (pr-qualify #1367): the bridge writes its counts verdict
+     * only after ev_run() returns (~1 s of FIN-drain/reap ticks at
+     * idle).  Under parallel CI load that exit can exceed 5 s, so the
+     * parent SIGKILLed it first and the verdict came back empty
+     * (COUNTS= with no counts line), failing the ratchet check even
+     * though TX batching was correct.  Allow the same 20 s the burst
+     * read above allows; the exited && " ok=1" criteria are unchanged. */
+    exited = wait_exit(pid, 20000);
     if (!exited) {
         kill_hard(pid);
         waitpid(pid, &st, 0);
