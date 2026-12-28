@@ -112,6 +112,7 @@ static void test_boot_contract(void)
     CHECK(rf_boot(c, sram, 0x9999, 1) == RF_BOOT_DROP_CORRUPT);   /* wrong image  */
     CHECK(rf_boot(c, sram, 0x1234, 1) == RF_BOOT_RESTORED);       /* opt-in ok    */
     CHECK(rf_valid_entries(c) == 2 && rf_lookup_block(c, 7, 500) == 1);
+    CHECK(c->ring == 64u);                                       /* past restored end */
     /* battery loss: SRAM zeroed */
     memset(sram, 0, RF_META_BYTES);
     CHECK(rf_boot(c, sram, 0x1234, 1) == RF_BOOT_DROP_CORRUPT && rf_valid_entries(c) == 0);
@@ -154,8 +155,41 @@ static void test_boot_contract(void)
         put32(sram + 12, rf_crc32(sram + 16, n * 20u));
         CHECK(rf_boot(c, sram, 0x1234, 1) == RF_BOOT_DROP_CORRUPT);
     }
+    /* RF-01: forged valid-CRC records with wrapping uint32 zone/nz fields */
+    {
+        static const uint32_t bad_zone[2] = {0xFFFFFFFFu, 0x80000000u};
+        static const uint32_t bad_nz[2] = {1u, 0x80000001u};
+        uint8_t *t = sram + 16;
+        uint32_t n = get32(sram + 8);
+        int k;
+        for (k = 0; k < 2; ++k) {
+            memcpy(sram, copy, RF_META_BYTES);
+            put32(t + 4, bad_zone[k]);
+            put32(t + 8, bad_nz[k]);
+            put32(sram + 12, rf_crc32(sram + 16, n * 20u));
+            CHECK(rf_boot(c, sram, 0x1234, 1) == RF_BOOT_DROP_CORRUPT);
+            CHECK(rf_valid_entries(c) == 0);
+        }
+    }
     free(copy);
     free(sram);
+    free(c);
+}
+
+/* RF-02: even a zero-length event at zone == RF_MAX_ZONES must be ignored */
+static void test_event_bounds(void)
+{
+    rf_cache_t *c = mk(POL_COMBINED, 2048, 64);
+    uint32_t before = c->st.total_cycles;
+
+    ev(c, EV_WRITE, 7, (uint16_t)RF_MAX_ZONES, 0);
+    CHECK(c->inode_gen[7] == 0 && c->st.total_cycles == before);
+    ev(c, EV_READ, 7, (uint16_t)RF_MAX_ZONES, 0);
+    rf_finish(c);
+    CHECK(c->rw_n == 0 && c->st.total_cycles == before);
+    /* highest in-range zone remains accepted */
+    ev(c, EV_WRITE, 7, (uint16_t)(RF_MAX_ZONES - 1u), 1);
+    CHECK(c->inode_gen[7] == 1);
     free(c);
 }
 
@@ -234,6 +268,7 @@ int main(void)
     test_negative_controls();
     test_interrupted_fill();
     test_boot_contract();
+    test_event_bounds();
     test_hw_guard();
     test_policies_and_matrix();
     printf("%s %d/%d checks\n", fails ? "FAIL" : "PASS", checks - fails, checks);

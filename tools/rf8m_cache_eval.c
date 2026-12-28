@@ -308,7 +308,8 @@ void rf_event(rf_cache_t *c, const rf_event_t *ev)
 {
     uint64_t before = c->st.total_cycles;
     uint32_t i;
-    if (ev->inode >= RF_MAX_INODES || (uint32_t)ev->zone + ev->nzones > RF_MAX_ZONES)
+    if (ev->inode >= RF_MAX_INODES || ev->zone >= RF_MAX_ZONES ||
+        (uint32_t)ev->zone + ev->nzones > RF_MAX_ZONES)
         return;
     switch (ev->op) {
     case EV_READ:
@@ -431,7 +432,7 @@ size_t rf_persist(const rf_cache_t *c, uint8_t *sram, uint32_t image_id)
 
 int rf_boot(rf_cache_t *c, const uint8_t *sram, uint32_t image_id, int opt_in)
 {
-    uint32_t n, i;
+    uint32_t n, i, ring_end = RF_GUARD_BLOCKS;
     const uint8_t *t;
     rf_drop_all(c);
     if (!opt_in)
@@ -444,7 +445,8 @@ int rf_boot(rf_cache_t *c, const uint8_t *sram, uint32_t image_id, int opt_in)
     for (i = 0, t = sram + 16; i < n; ++i, t += 20) {
         uint32_t inode = t[2] | (uint32_t)t[3] << 8, zone = get32(t + 4), nz = get32(t + 8);
         if ((t[0] != RF_KIND_BLOCK && t[0] != RF_KIND_EXEC) || t[1] != 0 ||
-            inode >= RF_MAX_INODES || nz == 0 || zone + nz > RF_MAX_ZONES ||
+            inode >= RF_MAX_INODES || nz == 0 || zone >= RF_MAX_ZONES ||
+            nz > RF_MAX_ZONES - zone ||
             rf_hw_check(get32(t + 16), nz * 2u, 1) != RF_OK ||
             get32(t + 16) + nz * 2u > RF_GUARD_BLOCKS + c->cfg.budget_blocks ||
             get32(t + 12) != c->inode_gen[inode])
@@ -466,8 +468,12 @@ int rf_boot(rf_cache_t *c, const uint8_t *sram, uint32_t image_id, int opt_in)
             c->zone_idx[e->zone] = (int32_t)c->nent;
         else
             c->exec_idx[e->inode] = (int32_t)c->nent;
+        if (e->base + e->nblk > ring_end)
+            ring_end = e->base + e->nblk;
         c->nent++;
     }
+    c->ring = ring_end == RF_GUARD_BLOCKS + c->cfg.budget_blocks
+                  ? RF_GUARD_BLOCKS : ring_end;
     return RF_BOOT_RESTORED;
 }
 
