@@ -100,7 +100,7 @@ static void test_discovery_and_errors(void)
     CHECK(wpu_a2pico2_slot1_fast_read(&f, 0) == 'W');
     CHECK(wpu_a2pico2_slot1_fast_read(&f, 1) == 'P');
     CHECK(wpu_a2pico2_slot1_fast_read(&f, 2) == 1u);
-    CHECK(wpu_a2pico2_slot1_fast_read(&f, 3) == WPU_S1F_CAPS);
+    CHECK(wpu_a2pico2_slot1_fast_read(&f, 3) == WPU_S1F_CAPS_RUNTIME); /* A2-3971 */
     /* writes to read-only discovery regs are ignored (no drive change) */
     wpu_a2pico2_slot1_fast_write(&f, 0, 0x00);
     wpu_a2pico2_slot1_fast_write(&f, 1, 0x00);
@@ -654,7 +654,7 @@ static void test_streaming_matrix(void)
                              4096u, 4097u, 16384u, 65536u};
 
     wpu_a2pico2_slot1_fast_reset(&f);
-    CHECK(wpu_a2pico2_slot1_fast_read(&f, WPU_S1F_REG_CAPS) == 0x1Fu);
+    CHECK(wpu_a2pico2_slot1_fast_read(&f, WPU_S1F_REG_CAPS) == WPU_S1F_CAPS_RUNTIME); /* A2-3971: runtime linked in this binary */
     for (k = 0; k < sizeof lens / sizeof lens[0]; k++) {
         unsigned len = lens[k];
         unsigned i;
@@ -1023,6 +1023,10 @@ int main(void)
     test_streaming_oneshot_interleave();
     test_stream_start_while_busy();
     test_stream_bad_publishes_err();
+    {   /* A2-3971: dynamic runtime Slice 1 suite (test_wpu_rt_fast.c). */
+        extern int wpu_rt_fast_test_run(void);
+        failures += wpu_rt_fast_test_run();
+    }
     printf("test_wpu_a2pico2_slot1_fast: %d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;
 }

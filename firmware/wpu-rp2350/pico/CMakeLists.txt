@@ -210,6 +210,7 @@ add_executable(${WPU_SLOT1_EXE}
     main_a2pico2_slot1.c
     ${CMAKE_CURRENT_SOURCE_DIR}/vendor/a2pico/a2pico2.c
     ../src/wpu_a2pico2_slot1_fast.c
+    ../src/wpu_rt_fast.c
     ../wpu_predict.c
     # A2-3603 SAFE-01: bus-safe startup gate consulted before arming.
     ../src/wpu_gpio_safe.c

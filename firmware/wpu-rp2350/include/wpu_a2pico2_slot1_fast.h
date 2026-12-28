@@ -88,9 +88,11 @@
 #define WPU_S1F_CAP_CRC32   0x04u
 #define WPU_S1F_CAP_SHA256  0x08u
 #define WPU_S1F_CAP_STREAM  0x10u /* A2-3684 streaming SHA-256/CRC-32 */
+#define WPU_S1F_CAP_RUNTIME 0x20u /* A2-3971 dynamic runtime ABI v1 (RFC #125) */
 #define WPU_S1F_CAPS \
     (WPU_S1F_CAP_MAILBOX | WPU_S1F_CAP_FIFO | WPU_S1F_CAP_CRC32 | \
      WPU_S1F_CAP_SHA256 | WPU_S1F_CAP_STREAM)
+#define WPU_S1F_CAPS_RUNTIME (WPU_S1F_CAPS | WPU_S1F_CAP_RUNTIME)
 
 #define WPU_S1F_STATUS_DONE 0x80u
 #define WPU_S1F_STATUS_BUSY 0x40u
@@ -98,6 +100,7 @@
 #define WPU_S1F_STATUS_CODE_MASK 0x1Fu
 
 #define WPU_S1F_CTRL_START 0x80u
+#define WPU_S1F_CTRL_CANCEL 0x04u /* A2-3971: abort job/session, keep modules */
 #define WPU_S1F_CTRL_CLEAR 0x02u
 #define WPU_S1F_CTRL_RESET 0x01u
 
@@ -127,6 +130,49 @@
 /* 0x04 is taken by ERR_OVERFLOW (pre-A2-3684 ABI, unchanged), so
  * NO_STREAM takes the next free code. */
 #define WPU_S1F_ERR_NO_STREAM 5u
+/* A2-3971 dynamic runtime error codes (RFC #125 section 3.2.2). */
+#define WPU_RT_ERR_NO_MODULE    6u
+#define WPU_RT_ERR_BAD_STATE    7u
+#define WPU_RT_ERR_BAD_OFFSET   8u
+#define WPU_RT_ERR_TRUNCATED    9u
+#define WPU_RT_ERR_VERIFY       10u
+#define WPU_RT_ERR_FUEL         11u
+#define WPU_RT_ERR_BOUNDS       12u
+#define WPU_RT_ERR_TRAP         13u
+#define WPU_RT_ERR_CAP          14u
+#define WPU_RT_ERR_CANCELLED    15u
+#define WPU_RT_ERR_BAD_PAYLOAD  16u
+#define WPU_RT_ERR_UNSUPPORTED  17u
+
+/* A2-3971 runtime opcodes (RFC #125 section 3.2.1); legacy 1..8 frozen. */
+#define WPU_S1F_OP_RT_INFO        0x10u
+#define WPU_S1F_OP_RT_LOAD_BEGIN  0x11u
+#define WPU_S1F_OP_RT_LOAD_CHUNK  0x12u
+#define WPU_S1F_OP_RT_LOAD_END    0x13u
+#define WPU_S1F_OP_RT_LOAD_ABORT  0x14u
+#define WPU_S1F_OP_RT_EXEC        0x15u
+#define WPU_S1F_OP_RT_EXEC_BEGIN  0x16u
+#define WPU_S1F_OP_RT_EXEC_CHUNK  0x17u
+#define WPU_S1F_OP_RT_EXEC_END    0x18u
+#define WPU_S1F_OP_RT_CANCEL      0x19u
+#define WPU_S1F_OP_RT_UNLOAD      0x1Au
+
+/* A2-3971 frozen INFO descriptor values (RFC #125 section 3.1.3). */
+#define WPU_RT_SIGNATURE              0x54525057u
+#define WPU_RT_ABI_VERSION            0x00000100u
+#define WPU_RT_MAX_MODULE_BYTES       4208u
+#define WPU_RT_MAX_ARENA_BYTES        65536u
+#define WPU_RT_MAX_INSTRUCTION_BUDGET 1000000u
+#define WPU_RT_MAX_STACK_ENTRIES      256u
+#define WPU_RT_MAX_LOAD_CHUNK_BYTES   4096u
+#define WPU_RT_MAX_STREAM_CHUNK_BYTES 4096u
+#define WPU_RT_MAX_EXEC_ONESHOT_BYTES 4088u
+#define WPU_RT_MAX_OUTPUT_BYTES       4096u
+#define WPU_RT_MAX_MODULES            3u
+#define WPU_RT_STREAM_WINDOW_BYTES    4096u
+#define WPU_RT_FEATURE_FLAGS_V1       0x07u
+#define WPU_RT_STAGE_BYTES            4096u
+#define WPU_RT_WORKER_QUANTUM         64u
 
 #define WPU_S1F_MAX_INPUT  4096u
 #define WPU_S1F_MAX_OUTPUT 32u
@@ -142,6 +188,19 @@
  * Shared handoff fields use __atomic load/store with acquire/release
  * ordering in wpu_a2pico2_slot1_fast.c.
  */
+/* A2-3971: one published dynamic-runtime module slot (RAM-only,
+ * generation-tagged; image storage is firmware-owned, never guest RAM). */
+typedef struct {
+    uint32_t module_id;
+    uint32_t generation; /* rt_gen at publish; stale != live rt_gen */
+    uint32_t len;
+    uint32_t mem_ceiling;
+    uint32_t fuel_budget;
+    uint32_t caps;
+    uint8_t loaded;
+    uint8_t image[WPU_RT_MAX_MODULE_BYTES];
+} wpu_rt_slot_t;
+
 typedef struct {
     /* Core-1 staging and visible register state. */
     uint8_t in_buf[2][WPU_S1F_MAX_INPUT];
@@ -226,6 +285,37 @@ typedef struct {
     uint8_t s_crc_active;
     uint32_t s_crc_reset_gen;
     uint32_t s_crc;
+
+    /* A2-3971 dynamic runtime state (RFC #125). Core-1 owns the
+     * scalar control fields between jobs; the Core-0 worker mutates
+     * load/session/output state only while executing an RT job
+     * through the generation-tagged bank handoff (w_rt marks the
+     * in-flight worker job as a runtime command). Reset/cancel
+     * invalidation is scalar + generation-tag only: slot images,
+     * staging and arena bytes are lazily overwritten, never memset
+     * on the bus path. abort_status is set by CTRL.CANCEL while
+     * BUSY and consumed by s1f_apply_abort (0 = plain reset). */
+    uint8_t abort_status;
+    uint8_t w_rt;
+    uint32_t rt_gen;
+    wpu_rt_slot_t rt_slots[WPU_RT_MAX_MODULES];
+    uint32_t rt_evict_cursor;
+    uint8_t rt_load_active;
+    uint32_t rt_load_id;
+    uint32_t rt_load_total;
+    uint32_t rt_load_received;
+    uint8_t rt_load_image[WPU_RT_MAX_MODULE_BYTES];
+    uint8_t rt_exec_active;
+    int8_t rt_exec_slot;
+    uint32_t rt_exec_max_out;
+    uint32_t rt_exec_fuel_left;
+    uint32_t rt_total_in;
+    uint32_t rt_chunk_count;
+    uint8_t rt_arena[WPU_RT_MAX_ARENA_BYTES];
+    uint8_t rt_out[WPU_RT_MAX_OUTPUT_BYTES];
+    uint16_t rt_out_len;
+    uint16_t rt_out_pos;
+    uint8_t rt_out_active;
 } wpu_a2pico2_slot1_fast_t;
 
 void wpu_a2pico2_slot1_fast_reset(wpu_a2pico2_slot1_fast_t *f);
@@ -263,6 +353,27 @@ void wpu_a2pico2_slot1_fast_irq_abort(wpu_a2pico2_slot1_fast_t *f);
  * aborted. Returns nonzero when it did work or owns an active job. */
 int wpu_a2pico2_slot1_fast_worker_step(wpu_a2pico2_slot1_fast_t *f,
                                        uint16_t budget);
+
+/* A2-3971 dynamic runtime (src/wpu_rt_fast.c). All four are linked
+ * into every SRCS build; strong definitions there reference the
+ * wpu-runtime verifier/VM through weak symbols, so a binary that
+ * does not link wpu_verify/wpu_vm_exec_fuel reports unavailable and
+ * fails every RT command closed with WPU_RT_ERR_UNSUPPORTED.
+ * wpu_rt_fast_exec runs on the Core-0 worker path over the handed-off
+ * staged bank, sets work_result/rt_out_* and returns the STATUS
+ * error code to publish (WPU_S1F_ERR_OK for DONE). */
+int wpu_rt_fast_available(void);
+uint32_t wpu_rt_fast_info(uint32_t selector);
+uint8_t wpu_rt_fast_exec(wpu_a2pico2_slot1_fast_t *f, uint8_t op,
+                         const uint8_t *payload, uint32_t len);
+void wpu_rt_fast_on_reset(wpu_a2pico2_slot1_fast_t *f);
+void wpu_rt_fast_idle_cleanup(wpu_a2pico2_slot1_fast_t *f);
+/* Live CAPS value: bit5 only when the runtime is actually linked. */
+static inline uint8_t wpu_a2pico2_slot1_fast_caps(void)
+{
+    return (uint8_t)(WPU_S1F_CAPS |
+                     (wpu_rt_fast_available() ? WPU_S1F_CAP_RUNTIME : 0u));
+}
 
 /* One-shot SHA-256 (FIPS 180-4) over a staged buffer; exposed for tests. */
 void wpu_s1f_sha256(const uint8_t *msg, uint16_t len, uint8_t out[32]);

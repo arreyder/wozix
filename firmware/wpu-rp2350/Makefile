@@ -28,6 +28,7 @@ SRCS = $(SRCDIR)/wpu_crc.c \
        $(SRCDIR)/wpu_board_a2pico2.c \
        $(SRCDIR)/wpu_a2pico2_slot1.c \
        $(SRCDIR)/wpu_a2pico2_slot1_fast.c \
+       $(SRCDIR)/wpu_rt_fast.c \
        $(SRCDIR)/wpu_a2pico2_slot1_rom.c \
        $(SRCDIR)/wpu_board_cogs.c \
        $(SRCDIR)/wpu_board_cogs_open.c \
@@ -70,8 +71,9 @@ SLOT1_FW_ARMED_CFLAGS = -DWPU_A2PICO2_SLOT1_ARMED=1 -DWPU_SLOT1_ACTIVITY_LED=1 $
 # A2-3798 / gh#50: bounded $C180-$C186 executable slot-ROM template.
 SLOT1_ROM_SRC = tests/test_wpu_a2pico2_slot1_rom.c
 SLOT1_FW_EXEC_CFLAGS = -DWPU_A2PICO2_SLOT1_ARMED=1 -DWPU_A2PICO2_SLOT1_EXEC_ROM=1 $(SLOT1_FW_CFLAGS)
-SLOT1_FAST_SRC = tests/test_wpu_a2pico2_slot1_fast.c
-SLOT1_FAST_CFLAGS = -I$(INCDIR) -I. -I../../sdk/maux/include
+SLOT1_FAST_SRC = tests/test_wpu_a2pico2_slot1_fast.c tests/test_wpu_rt_fast.c
+SLOT1_FAST_CFLAGS = -I$(INCDIR) -I. -I../../sdk/maux/include -I$(RT_DIR)/include
+SLOT1_FAST_RT_DEPS = $(RT_DIR)/src/wpu_verify.c $(RT_DIR)/src/wpu_vm.c
 # A2-3672: standalone Slot-1 WPU offload bench binary at $0800, host 65C02
 # simulator + real Slot-1 fast-plane model, and fallback differential test.
 CC65_DIR ?= ../../toolchains/.install/cc65/bin
@@ -298,7 +300,7 @@ test-plain: $(SRCS) $(TEST_SRC) $(HDRS) $(PROF_SRC) $(PROF_HDRS) \
 	    -o $(BUILD)/test_wpu_a2pico2_slot1_fw_exec_plain
 	$(BUILD)/test_wpu_a2pico2_slot1_fw_exec_plain
 	@echo "== armed Slot-1 fast plane tests (plain) =="
-	$(CC) $(CFLAGS) $(SLOT1_FAST_CFLAGS) $(SRCS) wpu_mmio.c wpu_predict.c uov_verify.c $(SLOT1_FAST_SRC) \
+	$(CC) $(CFLAGS) $(SLOT1_FAST_CFLAGS) $(SRCS) wpu_mmio.c wpu_predict.c uov_verify.c $(SLOT1_FAST_RT_DEPS) $(SLOT1_FAST_SRC) \
 	    -o $(BUILD)/test_wpu_a2pico2_slot1_fast_plain
 	$(BUILD)/test_wpu_a2pico2_slot1_fast_plain
 	@echo "== W5500 SPI seam tests (plain) =="
@@ -381,7 +383,7 @@ test-sanitize: $(SRCS) $(TEST_SRC) $(HDRS) $(PROF_SRC) $(PROF_HDRS) \
 	    ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 \
 	        $(BUILD)/test_w5500_spi_san && \
 	    $(CC) $(CFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all \
-	        $(SLOT1_FAST_CFLAGS) $(SRCS) wpu_mmio.c wpu_predict.c uov_verify.c $(SLOT1_FAST_SRC) \
+	        $(SLOT1_FAST_CFLAGS) $(SRCS) wpu_mmio.c wpu_predict.c uov_verify.c $(SLOT1_FAST_RT_DEPS) $(SLOT1_FAST_SRC) \
 	        -o $(BUILD)/test_wpu_a2pico2_slot1_fast_san && \
 	    ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 \
 	        $(BUILD)/test_wpu_a2pico2_slot1_fast_san && \

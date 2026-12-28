@@ -180,7 +180,7 @@ static void wpu_shadow_init(void)
     g_shadow_idle[WPU_S1F_REG_ID0] = WPU_S1F_ID0;
     g_shadow_idle[WPU_S1F_REG_ID1] = WPU_S1F_ID1;
     g_shadow_idle[WPU_S1F_REG_SLOT] = WPU_S1F_SLOT;
-    g_shadow_idle[WPU_S1F_REG_CAPS] = WPU_S1F_CAPS;
+    g_shadow_idle[WPU_S1F_REG_CAPS] = wpu_a2pico2_slot1_fast_caps();
     __atomic_store_n(&g_active_shadow, g_shadow_idle, __ATOMIC_RELEASE);
 }
 
@@ -212,7 +212,7 @@ static void wpu_shadow_fill_from_fast(uint8_t *dst,
     dst[WPU_S1F_REG_ID0] = WPU_S1F_ID0;
     dst[WPU_S1F_REG_ID1] = WPU_S1F_ID1;
     dst[WPU_S1F_REG_SLOT] = WPU_S1F_SLOT;
-    dst[WPU_S1F_REG_CAPS] = WPU_S1F_CAPS;
+    dst[WPU_S1F_REG_CAPS] = wpu_a2pico2_slot1_fast_caps();
     dst[WPU_S1F_REG_STATUS] = f->status;
     dst[WPU_S1F_REG_CTRL] = f->last_ctrl;
     dst[WPU_S1F_REG_FIFO] = (uint8_t)__atomic_load_n(&g_fifo_next, __ATOMIC_RELAXED);
@@ -368,7 +368,7 @@ static void __time_critical_func(wpu_reset_handler)(bool asserted)
          * reset fall edge (SMs are disabled until the rise re-inits). */
         pio_interrupt_clear(pio0, WPU_PIO_IRQ_WRITE);
         /* Post-reset reads must immediately see the clean reset-idle
-         * shadow (ID0='W', ID1='P', SLOT=1, CAPS=0x1F, STATUS=0). */
+         * shadow (ID0='W', ID1='P', SLOT=1, CAPS=0x1F|RUNTIME, STATUS=0). */
         wpu_shadow_lock();
         __atomic_store_n(&g_out_pos, 0u, __ATOMIC_RELAXED);
         __atomic_store_n(&g_fifo_next, 0u, __ATOMIC_RELAXED);
@@ -802,7 +802,7 @@ static void __attribute__((noreturn)) wpu_selftest_run(void)
 {
     static const uint16_t reg_addr[4] = {0x090u, 0x091u, 0x092u, 0x093u};
     static const uint8_t reg_expect[4] = {
-        WPU_S1F_ID0, WPU_S1F_ID1, WPU_S1F_SLOT, WPU_S1F_CAPS
+        WPU_S1F_ID0, WPU_S1F_ID1, WPU_S1F_SLOT, wpu_a2pico2_slot1_fast_caps()
     };
     uint8_t got[4] = {0u, 0u, 0u, 0u};
 

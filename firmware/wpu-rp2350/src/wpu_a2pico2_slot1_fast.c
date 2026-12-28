@@ -21,6 +21,29 @@ static uint32_t s1f_crc32_update(uint32_t crc, const uint8_t *buf, uint16_t len)
     return crc;
 }
 
+/* A2-3971: weak runtime stubs. Strong definitions live in
+ * wpu_rt_fast.c (linked via SRCS); binaries that compile this file
+ * alone (slot1 sim) fail RT commands closed UNSUPPORTED and never
+ * advertise CAPS bit5. */
+int wpu_rt_fast_available(void) __attribute__((weak));
+int wpu_rt_fast_available(void) { return 0; }
+uint32_t wpu_rt_fast_info(uint32_t selector) __attribute__((weak));
+uint32_t wpu_rt_fast_info(uint32_t selector) { (void)selector; return 0u; }
+uint8_t wpu_rt_fast_exec(wpu_a2pico2_slot1_fast_t *f, uint8_t op,
+                         const uint8_t *payload, uint32_t len)
+    __attribute__((weak));
+uint8_t wpu_rt_fast_exec(wpu_a2pico2_slot1_fast_t *f, uint8_t op,
+                         const uint8_t *payload, uint32_t len)
+{
+    (void)f; (void)op; (void)payload; (void)len;
+    return WPU_RT_ERR_UNSUPPORTED;
+}
+void wpu_rt_fast_on_reset(wpu_a2pico2_slot1_fast_t *f) __attribute__((weak));
+void wpu_rt_fast_on_reset(wpu_a2pico2_slot1_fast_t *f) { (void)f; }
+void wpu_rt_fast_idle_cleanup(wpu_a2pico2_slot1_fast_t *f)
+    __attribute__((weak));
+void wpu_rt_fast_idle_cleanup(wpu_a2pico2_slot1_fast_t *f) { (void)f; }
+
 static void s1f_sha256_block(uint32_t h[8], const uint8_t *p);
 static const uint32_t s1f_h0[8] = {0x6a09e667u,0xbb67ae85u,0x3c6ef372u,0xa54ff53au,
                                   0x510e527fu,0x9b05688cu,0x1f83d9abu,0x5be0cd19u};
@@ -89,6 +112,9 @@ static void s1f_clear_control(wpu_a2pico2_slot1_fast_t *f)
     f->pending_op = 0;
     f->pending_len = 0;
     f->stream_op = 0; /* no open stream survives control clear */
+    f->rt_out_len = 0;
+    f->rt_out_pos = 0;
+    f->rt_out_active = 0; /* scalar only; buffers lazily overwritten */
     /* job_gen is intentionally left for the worker to acknowledge and
      * release its bank; try_handoff waits for worker_ack_gen before it
      * overwrites job_gen with a newer generation (no orphaned bank). */
@@ -102,6 +128,18 @@ static void s1f_apply_abort(wpu_a2pico2_slot1_fast_t *f)
      * may be partially absorbed, but its tag no longer matches. */
     s1f_reset_gen_bump(f);
     s1f_clear_control(f);
+    /* A2-3971: a plain reset generation-invalidates modules and
+     * discards load/session (scalar paths only); a pending
+     * CTRL.CANCEL instead preserves published modules (idle
+     * cleanup) and publishes ERR|CANCELLED (RFC section 3.4.3). */
+    if (f->abort_status != 0u)
+        wpu_rt_fast_idle_cleanup(f);
+    else
+        wpu_rt_fast_on_reset(f);
+    if (f->abort_status != 0u) {
+        f->status = f->abort_status;
+        f->abort_status = 0;
+    }
     f->resets++;
     __atomic_store_n(&f->abort_pending, 0u, __ATOMIC_RELEASE);
 }
@@ -114,6 +152,9 @@ static void s1f_fail(wpu_a2pico2_slot1_fast_t *f, uint8_t code)
     f->result = 0;
     f->out_len = 0;
     f->out_pos = 0;
+    f->rt_out_len = 0;
+    f->rt_out_pos = 0;
+    f->rt_out_active = 0; /* no partial output drainable on ERR */
 }
 
 /* Hand an accepted START to Core 0 once its input bank is not owned by
@@ -156,10 +197,27 @@ static int s1f_is_stream_op(uint8_t op)
     return op >= WPU_S1F_OP_SHA256_INIT && op <= WPU_S1F_OP_CRC32_FINAL;
 }
 
+static int s1f_is_rt_op(uint8_t op)
+{
+    return op >= WPU_S1F_OP_RT_INFO && op <= WPU_S1F_OP_RT_UNLOAD;
+}
+
 static void s1f_begin(wpu_a2pico2_slot1_fast_t *f)
 {
+    /* A2-3971: CTRL.START with OP=RT_INFO is an explicit no-op
+     * (RFC #125 section 3.1.3): last_ctrl already recorded it;
+     * STATUS/RESULT/OUT_LEN/FIFO/module/session/output untouched. */
+    if (f->op == WPU_S1F_OP_RT_INFO)
+        return;
+    if (f->op > WPU_S1F_OP_RT_UNLOAD && f->op < 0x20u) {
+        /* Reserved v1 runtime opcodes 0x1B..0x1F fail closed
+         * without mutating state (legacy gaps 0x09..0x0F below
+         * keep the frozen NO_OP behavior). */
+        s1f_fail(f, WPU_RT_ERR_UNSUPPORTED);
+        return;
+    }
     if (f->op != WPU_S1F_OP_CRC32 && f->op != WPU_S1F_OP_SHA256 &&
-        !s1f_is_stream_op(f->op)) {
+        !s1f_is_stream_op(f->op) && !s1f_is_rt_op(f->op)) {
         s1f_fail(f, WPU_S1F_ERR_NO_OP);
         return;
     }
@@ -315,7 +373,15 @@ static void s1f_worker_ack_stale(wpu_a2pico2_slot1_fast_t *f, uint32_t gen)
 static void s1f_worker_finalize(wpu_a2pico2_slot1_fast_t *f)
 {
     f->work_err = 0;
-    if (f->w_stream_bad ||
+    if (f->w_rt) {
+        /* A2-3971: whole runtime command over the handed-off bank
+         * on the worker path (verify/VM never run on Core 1). The
+         * stale check below still gates result_gen publication, so
+         * an abort landing during execution never publishes DONE. */
+        f->work_err = wpu_rt_fast_exec(f, f->w_op,
+                                       f->in_buf[f->w_bank], f->w_len);
+        f->work_out_len = 0;
+    } else if (f->w_stream_bad ||
         f->w_op == WPU_S1F_OP_SHA256_INIT ||
         f->w_op == WPU_S1F_OP_SHA256_UPDATE ||
         f->w_op == WPU_S1F_OP_CRC32_INIT ||
@@ -419,6 +485,14 @@ static int s1f_worker_advance(wpu_a2pico2_slot1_fast_t *f, uint16_t budget)
         s1f_worker_release(f);
         return 1;
     }
+    if (f->w_rt) {
+        /* Runtime commands are not byte-absorb jobs: execute the
+         * whole staged payload once (Slice-1 host model; the
+         * 64-instruction cooperative quantum bounds cancel latency
+         * between worker steps, not inside one VM invocation). */
+        s1f_worker_finalize(f);
+        return 1;
+    }
     if (f->w_consumed < f->w_len) {
         const uint8_t *src = &f->in_buf[f->w_bank][f->w_consumed];
         n = (uint16_t)(f->w_len - f->w_consumed);
@@ -504,6 +578,7 @@ int wpu_a2pico2_slot1_fast_worker_step(wpu_a2pico2_slot1_fast_t *f,
      * the guest ABI because s1f_begin's shadow gates it first,
      * but a mid-flight abort must still never publish a digest. */
     f->w_stream_bad = 0;
+    f->w_rt = s1f_is_rt_op(f->w_op) ? 1 : 0;
     if (f->w_op == WPU_S1F_OP_SHA256_INIT) {
         memcpy(f->s_sha_h, s1f_h0, sizeof f->s_sha_h);
         f->s_sha_used = 0;
@@ -557,23 +632,34 @@ void wpu_a2pico2_slot1_fast_poll(wpu_a2pico2_slot1_fast_t *f)
          * also fail ERR_NO_STREAM at begin instead of reaching
          * the worker again. */
         uint32_t code = f->work_err;
-        f->stream_op = 0;
+        if (!f->w_rt)
+            f->stream_op = 0; /* RT errors never kill a legacy stream */
         f->out_len = 0;
         f->out_pos = 0;
-        f->result = 0;
+        /* RT errors publish the WPU_ERR_* detail in RESULT (RFC
+         * section 3.2.2); legacy stream errors keep result 0. */
+        f->result = f->w_rt ? f->work_result : 0u;
         __sync_synchronize();
         f->computing = 0;
         f->status = (uint8_t)(WPU_S1F_STATUS_ERR |
                               (code & WPU_S1F_STATUS_CODE_MASK));
         return;
     }
-    len = f->work_out_len;
-    if (len > WPU_S1F_MAX_OUTPUT)
-        len = WPU_S1F_MAX_OUTPUT;
-    for (i = 0; i < len; i++)
-        f->out_buf[i] = f->work_out[i];
-    f->out_len = len;
-    f->out_pos = 0;
+    if (f->w_rt) {
+        /* Runtime output was published into rt_out by the worker;
+         * OUT_LEN mirrors it and FIFO reads drain rt_out. */
+        f->out_len = f->rt_out_active ? f->rt_out_len : 0;
+        f->out_pos = 0;
+    } else {
+        f->rt_out_active = 0;
+        len = f->work_out_len;
+        if (len > WPU_S1F_MAX_OUTPUT)
+            len = WPU_S1F_MAX_OUTPUT;
+        for (i = 0; i < len; i++)
+            f->out_buf[i] = f->work_out[i];
+        f->out_len = len;
+        f->out_pos = 0;
+    }
     f->result = f->work_result;
     __sync_synchronize();
     f->computing = 0;
@@ -633,18 +719,42 @@ void wpu_a2pico2_slot1_fast_write(wpu_a2pico2_slot1_fast_t *f, unsigned reg,
             f->op = val;
         break;
     case WPU_S1F_REG_LENLO:
-        if (!f->computing)
+        if (!f->computing) {
             f->in_len = (uint16_t)((f->in_len & 0xFF00u) | val);
+            if (f->op == WPU_S1F_OP_RT_INFO)
+                f->result = wpu_rt_fast_info(f->in_len);
+        }
         break;
     case WPU_S1F_REG_LENHI:
-        if (!f->computing)
+        if (!f->computing) {
             f->in_len = (uint16_t)((f->in_len & 0x00FFu) | ((uint16_t)val << 8));
+            if (f->op == WPU_S1F_OP_RT_INFO)
+                f->result = wpu_rt_fast_info(f->in_len);
+        }
         break;
     case WPU_S1F_REG_CTRL:
         f->last_ctrl = val;
         if ((val & WPU_S1F_CTRL_RESET) != 0u) {
+            f->abort_status = 0;
             (void)s1f_gen_bump(f);
             s1f_apply_abort(f);
+        } else if ((val & WPU_S1F_CTRL_CANCEL) != 0u) {
+            /* Priority RESET > CANCEL > CLEAR > START (RFC #125
+             * section 3.4.3). Busy: abort at the next poll publish
+             * point as ERR|CANCELLED, modules preserved. Idle:
+             * RT_CANCEL-equivalent cleanup published DONE|OK. */
+            if (f->computing) {
+                f->abort_status =
+                    (uint8_t)(WPU_S1F_STATUS_ERR | WPU_RT_ERR_CANCELLED);
+                (void)s1f_gen_bump(f);
+                __atomic_store_n(&f->abort_pending, 1u, __ATOMIC_RELEASE);
+            } else {
+                wpu_rt_fast_idle_cleanup(f);
+                f->status = WPU_S1F_STATUS_DONE;
+                f->result = 0;
+                f->out_len = 0;
+                f->out_pos = 0;
+            }
         } else if ((val & WPU_S1F_CTRL_CLEAR) != 0u) {
             if (f->computing)
                 break; /* CLEAR ignored while BUSY; RESET aborts */
@@ -654,6 +764,7 @@ void wpu_a2pico2_slot1_fast_write(wpu_a2pico2_slot1_fast_t *f, unsigned reg,
             f->out_len = 0;
             f->out_pos = 0;
             f->result = 0;
+            wpu_rt_fast_idle_cleanup(f); /* CLEAR idle aborts RT session */
         } else if ((val & WPU_S1F_CTRL_START) != 0u) {
             if (!f->computing)
                 s1f_begin(f); /* START ignored while BUSY */
@@ -673,12 +784,18 @@ uint8_t wpu_a2pico2_slot1_fast_read(wpu_a2pico2_slot1_fast_t *f, unsigned reg)
     case WPU_S1F_REG_ID0: return WPU_S1F_ID0;
     case WPU_S1F_REG_ID1: return WPU_S1F_ID1;
     case WPU_S1F_REG_SLOT: return WPU_S1F_SLOT;
-    case WPU_S1F_REG_CAPS: return WPU_S1F_CAPS;
+    case WPU_S1F_REG_CAPS:
+        return wpu_a2pico2_slot1_fast_caps();
     case WPU_S1F_REG_STATUS: return f->status;
     case WPU_S1F_REG_CTRL: return f->last_ctrl;
     case WPU_S1F_REG_FIFO:
         if (f->computing)
             return 0; /* no output is published until DONE */
+        if (f->rt_out_active) {
+            if (f->rt_out_pos < f->rt_out_len)
+                return f->rt_out[f->rt_out_pos++];
+            return 0;
+        }
         if (f->out_pos < f->out_len)
             return f->out_buf[f->out_pos++];
         return 0;
