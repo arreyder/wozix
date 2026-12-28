@@ -250,11 +250,43 @@ class Message:
         return MESSAGES[self.type_name]
 
 
+# Per-type encode fields (mirrors decode). Unknown kwargs fail closed
+# instead of being silently dropped, so a typo'd field name can never
+# produce a wire frame the caller did not intend (A2-2614).
+_ENCODE_FIELDS = {
+    "Tversion": {"msize", "version"}, "Rversion": {"msize", "version"},
+    "Tauth": {"afid", "uname", "aname"},
+    "Rauth": {"aqid"},
+    "Tattach": {"fid", "afid", "uname", "aname"},
+    "Rattach": {"qid"},
+    "Rerror": {"ename"}, "Terror": {"ename"},
+    "Tflush": {"oldtag"},
+    "Rflush": set(),
+    "Twalk": {"fid", "newfid", "wnames"},
+    "Rwalk": {"wqlids"},
+    "Topen": {"fid", "mode"},
+    "Ropen": {"qid", "iounit"}, "Rcreate": {"qid", "iounit"},
+    "Tcreate": {"fid", "name", "perm", "mode"},
+    "Tread": {"fid", "offset", "count"},
+    "Rread": {"data"},
+    "Twrite": {"fid", "offset", "data"},
+    "Rwrite": {"count"},
+    "Tclunk": {"fid"}, "Tremove": {"fid"}, "Tstat": {"fid"},
+    "Rclunk": set(), "Rremove": set(), "Rwstat": set(),
+    "Rstat": {"stat"},
+    "Twstat": {"fid", "stat"},
+}
+
+
 def encode_message(type_name: str, tag: int, **kw) -> bytes:
     """Encode a message. Keyword args are per-type (see decode)."""
     if not isinstance(type_name, str) or type_name not in MESSAGES:
         raise ProtocolError(f"unknown message type {type_name}")
     _check_uint(tag, 16, "tag")
+    unknown = set(kw) - _ENCODE_FIELDS[type_name]
+    if unknown:
+        raise ProtocolError(
+            f"{type_name} unknown field(s): {sorted(unknown)}")
     tid = MESSAGES[type_name]
 
     def req(name):
@@ -513,6 +545,17 @@ class InMemoryServer:
                     f"path component {part!r} escapes server root: {path!r}")
         return parts
 
+    @staticmethod
+    def _check_helper_data(data) -> bytes:
+        if not isinstance(data, (bytes, bytearray, memoryview)):
+            raise ValueError(
+                f"file data must be bytes-like, got {type(data).__name__}")
+        size = data.nbytes if isinstance(data, memoryview) else len(data)
+        if size > MAX_FILE_SIZE:
+            raise ValueError(
+                f"file data exceeds MAX_FILE_SIZE {MAX_FILE_SIZE}")
+        return bytes(data)
+
     def add_dir(self, path: str) -> _Node:
         """Create a directory path like 'a/b' (parents must exist)."""
         node = self.root
@@ -522,6 +565,9 @@ class InMemoryServer:
                 child = self._node(part, True, 0o755)
                 child.parent = node
                 node.children[part] = child
+            elif not child.is_dir:
+                raise ValueError(
+                    f"path component {part!r} is not a directory")
             node = child
         return node
 
@@ -529,18 +575,33 @@ class InMemoryServer:
         parts = self._confined_parts(path)
         if not parts:
             raise ValueError("file path must name a file under the root")
+        data = self._check_helper_data(data)
         parent = self.add_dir("/".join(parts[:-1])) if len(parts) > 1 \
             else self.root
-        node = self._node(parts[-1], False)
+        name = parts[-1]
+        if name in parent.children:
+            raise ValueError(f"path already exists: {path!r}")
+        node = self._node(name, False)
         node.data = bytearray(data)
         node.parent = parent
-        parent.children[parts[-1]] = node
+        parent.children[name] = node
         return node
 
     def read_file(self, path: str) -> bytes:
+        parts = self._confined_parts(path)
+        if not parts:
+            raise ValueError("file path must name a file under the root")
         node = self.root
-        for part in self._confined_parts(path):
-            node = node.children[part]
+        for part in parts:
+            if not node.is_dir:
+                raise ValueError(
+                    f"path component {part!r} is not a directory")
+            child = node.children.get(part)
+            if child is None:
+                raise ValueError(f"file not found: {path!r}")
+            node = child
+        if node.is_dir:
+            raise ValueError(f"path is a directory: {path!r}")
         return bytes(node.data)
 
     # -- dispatch ----------------------------------------------------------

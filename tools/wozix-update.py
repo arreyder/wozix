@@ -51,6 +51,7 @@ import importlib.util
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -67,6 +68,11 @@ FULL_BLOCKS = IMAGE_SIZE // BLOCK_SIZE  # 32,768 blocks at 512 B
 SHA256_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 COMMIT_RE = re.compile(r"\A[0-9a-f]{40}\Z")
 MAX_MANIFEST_BYTES = 1 << 20
+MAX_EPOCH = 2**32
+MAX_VERSION_CHARS = 128
+MAX_NAME_CHARS = 255
+MAX_ERROR_CHARS = 512
+MAX_KEY_FILE_BYTES = 64 * 1024
 TOP_KEYS = {"schema", "product", "release", "target", "image", "chunk_size", "chunks", "signature"}
 RELEASE_KEYS = {"commit", "source_date_epoch", "version"}
 TARGET_KEYS = {"unit", "device"}
@@ -80,6 +86,142 @@ SYSUPDATE_TOOL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "wozix
 
 class Fail(Exception):
     """A refusal or a verification failure: exit 1."""
+
+
+def _short_repr(value, limit=80):
+    """Bounded, exception-safe repr for untrusted manifest/CLI values."""
+    if isinstance(value, bool):
+        return repr(value)
+    if isinstance(value, int) and value.bit_length() > 63:
+        return "<int %d bits>" % value.bit_length()
+    if isinstance(value, str):
+        text = repr(value)
+    elif isinstance(value, (bytes, bytearray)):
+        text = "%s(%d bytes)" % (type(value).__name__, len(value))
+    elif isinstance(value, (list, tuple)):
+        text = "[%s]" % ", ".join(_short_repr(v, 40) for v in value[:5])
+        if len(value) > 5:
+            text += "... (%d items)" % len(value)
+        return text if len(text) <= limit else text[:limit] + "..."
+    elif isinstance(value, dict):
+        text = "<dict %d keys>" % len(value)
+    else:
+        try:
+            text = repr(value)
+        except Exception:
+            text = "<unrepresentable>"
+    return text if len(text) <= limit else text[:limit] + "..."
+
+
+def _short_keys(keys):
+    """Sorted unknown/missing key names, bounded to five entries."""
+    try:
+        ordered = sorted(keys, key=lambda k: str(k))
+    except Exception:
+        ordered = list(keys)
+    parts = []
+    for key in ordered[:5]:
+        if isinstance(key, str):
+            parts.append(key if len(key) <= 40 else key[:40] + "...")
+        else:
+            parts.append(_short_repr(key, 40))
+    text = ", ".join(parts)
+    if len(ordered) > 5:
+        text += ", ... (%d keys)" % len(ordered)
+    return text
+
+
+def _short_text(text, limit=MAX_ERROR_CHARS):
+    try:
+        text = str(text)
+    except Exception:
+        text = "<unprintable error>"
+    return text if len(text) <= limit else text[:limit] + "... (truncated)"
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        self.print_usage(sys.stderr)
+        self.exit(2, "%s: error: %s\n" % (self.prog, _short_text(message, MAX_ERROR_CHARS)))
+
+
+def _bounded_int_arg(text):
+    """Parse a signed decimal integer without int() on unbounded CLI text."""
+    if (not isinstance(text, str) or len(text) > 24
+            or not re.fullmatch(r"[+-]?[0-9]+", text)):
+        raise argparse.ArgumentTypeError("invalid integer value (bounded decimal digits)")
+    digits = text.lstrip("+-").lstrip("0") or "0"
+    if len(digits) > 10:
+        raise argparse.ArgumentTypeError("invalid integer value (out of range)")
+    return int(text)
+
+
+def _open_regular_file(path, label, max_bytes=None):
+    """Open a regular file without blocking on FIFOs/devices and bound reads."""
+    try:
+        path = os.fspath(path)
+    except TypeError:
+        path = None
+    if not isinstance(path, str) or not path:
+        raise Fail("%s path must be a non-empty path string" % label)
+    fd = None
+    try:
+        st = os.stat(path)
+        if not stat.S_ISREG(st.st_mode):
+            raise Fail("%s %s is not a regular file" % (label, path))
+        if max_bytes is not None and st.st_size > max_bytes:
+            raise Fail("%s exceeds %d bytes" % (label, max_bytes))
+        flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+        fd = os.open(path, flags)
+        st2 = os.fstat(fd)
+        if not stat.S_ISREG(st2.st_mode):
+            raise Fail("%s %s is not a regular file" % (label, path))
+        if max_bytes is not None and st2.st_size > max_bytes:
+            raise Fail("%s exceeds %d bytes" % (label, max_bytes))
+        fh = os.fdopen(fd, "rb")
+        fd = None
+        return fh
+    except Fail:
+        raise
+    except (OSError, ValueError) as exc:
+        raise Fail("cannot read %s %s: %s" % (
+            label, _short_text(path, 160), _short_text(exc, 160)))
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _read_bounded_regular(path, label, max_bytes):
+    try:
+        with _open_regular_file(path, label, max_bytes) as fh:
+            raw = fh.read(max_bytes + 1)
+    except Fail:
+        raise
+    except (OSError, ValueError) as exc:
+        raise Fail("cannot read %s %s: %s" % (
+            label, _short_text(path, 160), _short_text(exc, 160)))
+    if len(raw) > max_bytes:
+        raise Fail("%s exceeds %d bytes" % (label, max_bytes))
+    return raw
+
+
+def _validate_regular_file(path, label, max_bytes=None):
+    with _open_regular_file(path, label, max_bytes):
+        pass
+
+
+def _validate_key_file(path, label):
+    _validate_regular_file(path, label, MAX_KEY_FILE_BYTES)
+
+
+def _validate_ed25519_spki(der, label):
+    prefix = bytes.fromhex("302a300506032b6570032100")
+    if len(der) != len(prefix) + 32 or not der.startswith(prefix):
+        raise Fail("%s is not an Ed25519 SPKI key" % label)
+    return hashlib.sha256(der).hexdigest()
 
 
 # --- canonical JSON --------------------------------------------------------
@@ -134,11 +276,12 @@ def _atomic_write_bytes(path, data, mode=0o644):
 
 def emit_error(exc, args):
     """Refusal diagnostics: --json emits {"error","error_type"} on stderr."""
+    text = _short_text(exc)
     if getattr(args, "json", False):
-        err = {"error": str(exc), "error_type": type(exc).__name__}
+        err = {"error": text, "error_type": type(exc).__name__}
         print(canonical(err).decode("ascii"), file=sys.stderr)
     else:
-        print("wozix-update: %s" % exc, file=sys.stderr)
+        print("wozix-update: %s" % text, file=sys.stderr)
 
 
 def sign_payload(manifest):
@@ -150,7 +293,7 @@ def _json_no_duplicates(pairs):
     out = {}
     for key, value in pairs:
         if key in out:
-            raise ValueError("duplicate JSON key %r" % key)
+            raise ValueError("duplicate JSON key %s" % _short_repr(key))
         out[key] = value
     return out
 
@@ -160,15 +303,14 @@ def _json_reject_constant(name):
 
 
 def _load_json_manifest(path):
+    raw = _read_bounded_regular(path, "manifest", MAX_MANIFEST_BYTES)
     try:
-        with open(path, "rb") as fh:
-            raw = fh.read(MAX_MANIFEST_BYTES + 1)
-        if len(raw) > MAX_MANIFEST_BYTES:
-            raise ValueError("manifest exceeds %d bytes" % MAX_MANIFEST_BYTES)
         manifest = json.loads(raw, object_pairs_hook=_json_no_duplicates,
                               parse_constant=_json_reject_constant)
-    except (OSError, ValueError, UnicodeDecodeError) as exc:
-        raise Fail("cannot read manifest %s: %s" % (path, exc))
+    except RecursionError:
+        raise Fail("manifest is not valid JSON: nesting too deep")
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise Fail("manifest is not valid JSON: %s" % _short_text(exc, 200))
     _need(isinstance(manifest, dict), "manifest must be a JSON object")
     return manifest
 
@@ -212,7 +354,7 @@ def _run_sysupdate(args):
             detail = err["error"]
         if detail.startswith("FAIL: "):
             detail = detail[6:]
-        raise Fail(detail or "manifest/2 tool refused (rc=%d)" % proc.returncode)
+        raise Fail(_short_text(detail) or "manifest/2 tool refused (rc=%d)" % proc.returncode)
     return proc.stdout
 
 
@@ -235,7 +377,7 @@ def manifest_chunks(manifest):
 
 def sha256_file(path, chunk=1 << 20):
     h = hashlib.sha256()
-    with open(path, "rb") as fh:
+    with _open_regular_file(path, "image") as fh:
         for blk in iter(lambda: fh.read(chunk), b""):
             h.update(blk)
     return h.hexdigest()
@@ -243,7 +385,7 @@ def sha256_file(path, chunk=1 << 20):
 
 def chunk_hashes(path, size, chunk_size):
     out = []
-    with open(path, "rb") as fh:
+    with _open_regular_file(path, "image") as fh:
         index = 0
         while True:
             data = fh.read(chunk_size)
@@ -262,32 +404,53 @@ def chunk_hashes(path, size, chunk_size):
 def _openssl():
     exe = os.environ.get("OPENSSL", "openssl")
     try:
-        subprocess.run([exe, "version"], check=True, capture_output=True)
-    except (OSError, subprocess.CalledProcessError) as exc:
-        raise Fail("openssl is required for Ed25519 (OPENSSL=%s): %s" % (exe, exc))
+        subprocess.run([exe, "version"], check=True, capture_output=True, timeout=15)
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+        raise Fail("openssl is required for Ed25519 (OPENSSL=%s): %s"
+                   % (exe, _short_text(exc, 160)))
     return exe
 
 
 def _openssl_detail(proc):
-    return (proc.stderr.decode("utf-8", "replace").strip()
-            or "openssl rc=%d" % proc.returncode)
+    return _short_text(proc.stderr.decode("utf-8", "replace").strip()
+                       or "openssl rc=%d" % proc.returncode, 200)
+
+
+def _run_openssl(argv, label):
+    try:
+        return subprocess.run(argv, capture_output=True, timeout=30)
+    except subprocess.TimeoutExpired:
+        raise Fail("%s timed out" % label)
+    except OSError as exc:
+        raise Fail("%s failed: %s" % (label, _short_text(exc, 160)))
 
 
 def openssl_sign(key_path, payload):
+    _validate_key_file(key_path, "signing key")
     exe = _openssl()
+    pub = _run_openssl([exe, "pkey", "-in", key_path, "-pubout", "-outform", "DER"],
+                       "signing")
+    if pub.returncode:
+        raise Fail("signing failed with %s: %s" % (key_path, _openssl_detail(pub)))
+    _validate_ed25519_spki(pub.stdout, "signing key %s" % key_path)
     with tempfile.TemporaryDirectory(prefix="wozix-update-sign.") as tmp:
         inp, outp = os.path.join(tmp, "in"), os.path.join(tmp, "sig")
         with open(inp, "wb") as fh:
             fh.write(payload)
-        proc = subprocess.run([exe, "pkeyutl", "-sign", "-rawin", "-inkey", key_path,
-                               "-in", inp, "-out", outp], capture_output=True)
+        proc = _run_openssl([exe, "pkeyutl", "-sign", "-rawin", "-inkey", key_path,
+                             "-in", inp, "-out", outp], "signing")
         if proc.returncode:
             raise Fail("signing failed with %s: %s" % (key_path, _openssl_detail(proc)))
         with open(outp, "rb") as fh:
-            return fh.read()
+            sig = fh.read()
+        if len(sig) != 64:
+            raise Fail("signing failed with %s: signature is %d bytes (not Ed25519)"
+                       % (key_path, len(sig)))
+        return sig
 
 
 def openssl_verify(pub_path, payload, signature):
+    _validate_key_file(pub_path, "public key")
     exe = _openssl()
     with tempfile.TemporaryDirectory(prefix="wozix-update-verify.") as tmp:
         inp, sig = os.path.join(tmp, "in"), os.path.join(tmp, "sig")
@@ -295,18 +458,19 @@ def openssl_verify(pub_path, payload, signature):
             fh.write(payload)
         with open(sig, "wb") as fh:
             fh.write(signature)
-        proc = subprocess.run([exe, "pkeyutl", "-verify", "-rawin", "-pubin", "-inkey", pub_path,
-                               "-in", inp, "-sigfile", sig], capture_output=True)
+        proc = _run_openssl([exe, "pkeyutl", "-verify", "-rawin", "-pubin", "-inkey", pub_path,
+                             "-in", inp, "-sigfile", sig], "verify")
         return proc.returncode == 0
 
 
 def key_id_of(pub_path):
+    _validate_key_file(pub_path, "public key")
     exe = _openssl()
-    proc = subprocess.run([exe, "pkey", "-pubin", "-in", pub_path, "-outform", "DER"],
-                          capture_output=True)
+    proc = _run_openssl([exe, "pkey", "-pubin", "-in", pub_path, "-outform", "DER"],
+                        "public key")
     if proc.returncode:
         raise Fail("bad public key %s: %s" % (pub_path, _openssl_detail(proc)))
-    return hashlib.sha256(proc.stdout).hexdigest()
+    return _validate_ed25519_spki(proc.stdout, "public key %s" % pub_path)
 
 
 # --- schema ----------------------------------------------------------------
@@ -320,18 +484,18 @@ def _check_keys(d, keys, where):
     _need(isinstance(d, dict), "%s must be an object" % where)
     extra = set(d) - keys
     missing = keys - set(d) - ({"version"} if where == "release" else set())
-    _need(not extra, "%s has unknown key(s): %s" % (where, ", ".join(sorted(extra))))
-    _need(not missing, "%s is missing key(s): %s" % (where, ", ".join(sorted(missing))))
+    _need(not extra, "%s has unknown key(s): %s" % (where, _short_keys(extra)))
+    _need(not missing, "%s is missing key(s): %s" % (where, _short_keys(missing)))
 
 
 def validate_manifest(m):
     _need(isinstance(m, dict), "manifest must be a JSON object")
     extra = set(m) - TOP_KEYS
     missing = TOP_KEYS - set(m) - {"signature"}
-    _need(not extra, "manifest has unknown top-level key(s): %s" % ", ".join(sorted(extra)))
-    _need(not missing, "manifest is missing top-level key(s): %s" % ", ".join(sorted(missing)))
-    _need(m["schema"] == SCHEMA, "unsupported schema %r (want %r)" % (m["schema"], SCHEMA))
-    _need(m["product"] == PRODUCT, "unsupported product %r (want %r)" % (m["product"], PRODUCT))
+    _need(not extra, "manifest has unknown top-level key(s): %s" % _short_keys(extra))
+    _need(not missing, "manifest is missing top-level key(s): %s" % _short_keys(missing))
+    _need(m["schema"] == SCHEMA, "unsupported schema %s (want %r)" % (_short_repr(m["schema"]), SCHEMA))
+    _need(m["product"] == PRODUCT, "unsupported product %s (want %r)" % (_short_repr(m["product"]), PRODUCT))
 
     def is_int(value):
         return isinstance(value, int) and not isinstance(value, bool)
@@ -339,42 +503,47 @@ def validate_manifest(m):
     _check_keys(m["release"], RELEASE_KEYS, "release")
     _need(isinstance(m["release"]["commit"], str) and COMMIT_RE.match(m["release"]["commit"]),
           "release.commit must be a full 40-hex git SHA")
-    _need(is_int(m["release"]["source_date_epoch"]) and m["release"]["source_date_epoch"] >= 0,
-          "release.source_date_epoch must be a non-negative integer")
+    _need(is_int(m["release"]["source_date_epoch"])
+          and 0 <= m["release"]["source_date_epoch"] < MAX_EPOCH,
+          "release.source_date_epoch must be a non-negative u32 integer")
     if "version" in m["release"]:
-        _need(isinstance(m["release"]["version"], str) and m["release"]["version"],
-              "release.version must be a non-empty string")
+        _need(isinstance(m["release"]["version"], str) and m["release"]["version"]
+              and len(m["release"]["version"]) <= MAX_VERSION_CHARS,
+              "release.version must be a non-empty string of at most %d chars" % MAX_VERSION_CHARS)
 
     _check_keys(m["target"], TARGET_KEYS, "target")
     unit = m["target"]["unit"]
-    _need(is_int(unit), "target.unit must be %d (Drive 4), got %r" % (TARGET_UNIT, unit))
+    _need(is_int(unit), "target.unit must be %d (Drive 4), got %s" % (TARGET_UNIT, _short_repr(unit)))
     if unit == 1:
         raise Fail("refusing update target unit 1 (A2BENCH boot volume)")
-    _need(unit == TARGET_UNIT, "target.unit must be %d (Drive 4), got %r" % (TARGET_UNIT, unit))
+    _need(unit == TARGET_UNIT, "target.unit must be %d (Drive 4), got %s" % (TARGET_UNIT, _short_repr(unit)))
     _need(m["target"]["device"] == TARGET_DEVICE,
-          "target.device must be %r, got %r" % (TARGET_DEVICE, m["target"]["device"]))
+          "target.device must be %r, got %s" % (TARGET_DEVICE, _short_repr(m["target"]["device"])))
 
     _check_keys(m["image"], IMAGE_KEYS, "image")
-    _need(isinstance(m["image"]["name"], str) and m["image"]["name"], "image.name must be a non-empty string")
+    _need(isinstance(m["image"]["name"], str) and m["image"]["name"]
+          and len(m["image"]["name"]) <= MAX_NAME_CHARS,
+          "image.name must be a non-empty string of at most %d chars" % MAX_NAME_CHARS)
     _need(is_int(m["image"]["size"]) and m["image"]["size"] == IMAGE_SIZE,
-          "image.size must be %d, got %r" % (IMAGE_SIZE, m["image"]["size"]))
+          "image.size must be %d, got %s" % (IMAGE_SIZE, _short_repr(m["image"]["size"])))
     _need(isinstance(m["image"]["sha256"], str) and SHA256_RE.match(m["image"]["sha256"]),
           "image.sha256 must be 64 lowercase hex")
 
     _need(is_int(m["chunk_size"]) and m["chunk_size"] == CHUNK_SIZE,
-          "chunk_size must be %d, got %r" % (CHUNK_SIZE, m["chunk_size"]))
+          "chunk_size must be %d, got %s" % (CHUNK_SIZE, _short_repr(m["chunk_size"])))
     chunks = m["chunks"]
     want = (IMAGE_SIZE + CHUNK_SIZE - 1) // CHUNK_SIZE
     _need(isinstance(chunks, list) and len(chunks) == want,
-          "chunks must hold exactly %d entries, got %r" % (want, len(chunks) if isinstance(chunks, list) else chunks))
+          "chunks must hold exactly %d entries, got %s"
+          % (want, _short_repr(len(chunks) if isinstance(chunks, list) else chunks)))
     for i, c in enumerate(chunks):
         _check_keys(c, CHUNK_KEYS, "chunks[%d]" % i)
         _need(is_int(c["index"]) and c["index"] == i,
-              "chunks[%d].index is %r (gap or reorder)" % (i, c["index"]))
+              "chunks[%d].index is %s (gap or reorder)" % (i, _short_repr(c["index"])))
         _need(is_int(c["offset"]) and c["offset"] == i * CHUNK_SIZE,
-              "chunks[%d].offset is %r" % (i, c["offset"]))
+              "chunks[%d].offset is %s" % (i, _short_repr(c["offset"])))
         _need(is_int(c["size"]) and c["size"] == min(CHUNK_SIZE, IMAGE_SIZE - i * CHUNK_SIZE),
-              "chunks[%d].size is %r" % (i, c["size"]))
+              "chunks[%d].size is %s" % (i, _short_repr(c["size"])))
         _need(isinstance(c["sha256"], str) and SHA256_RE.match(c["sha256"]),
               "chunks[%d].sha256 must be 64 lowercase hex" % i)
 
@@ -401,7 +570,8 @@ def cmd_pack(args):
     if args.unit == 1:
         raise Fail("refusing to build an update for unit 1 (A2BENCH boot volume)")
     if args.unit != TARGET_UNIT:
-        raise Fail("only Drive 4 (unit %d) is a supported update target, got %r" % (TARGET_UNIT, args.unit))
+        raise Fail("only Drive 4 (unit %d) is a supported update target, got %s"
+                   % (TARGET_UNIT, _short_repr(args.unit)))
     if not COMMIT_RE.match(args.commit or ""):
         raise Fail("--commit must be a full 40-hex git SHA")
     epoch = args.source_date_epoch
@@ -410,13 +580,19 @@ def cmd_pack(args):
         if env_epoch is None:
             raise Fail("--source-date-epoch (or $SOURCE_DATE_EPOCH) is required")
         try:
+            if (not isinstance(env_epoch, str) or len(env_epoch) > 24
+                    or not re.fullmatch(r"[+-]?[0-9]+", env_epoch)):
+                raise ValueError
             epoch = int(env_epoch)
-        except ValueError:
+        except (ValueError, TypeError):
             raise Fail("SOURCE_DATE_EPOCH must be an integer")
-    if epoch < 0:
-        raise Fail("--source-date-epoch must be non-negative")
-    if args.version is not None and (not isinstance(args.version, str) or not args.version):
-        raise Fail("--version must be a non-empty string")
+    if isinstance(epoch, bool) or not isinstance(epoch, int) or not 0 <= epoch < MAX_EPOCH:
+        raise Fail("--source-date-epoch must be a non-negative u32")
+    if (args.version is not None
+            and (not isinstance(args.version, str) or not args.version
+                 or len(args.version) > MAX_VERSION_CHARS)):
+        raise Fail("--version must be a non-empty string of at most %d chars"
+                   % MAX_VERSION_CHARS)
     if args.out is not None and not args.out:
         raise Fail("--out must be a non-empty path")
     if not os.path.isfile(args.image):
@@ -435,11 +611,10 @@ def cmd_pack(args):
         if args.slot is None or args.rollback_index is None:
             raise Fail("--slot and --rollback-index are both required for a signed A/B manifest/2")
         if args.slot not in SLOTS:
-            raise Fail("--slot must be A or B for a signed A/B manifest/2, got %r" % (args.slot,))
+            raise Fail("--slot must be A or B for a signed A/B manifest/2, got %s"
+                       % _short_repr(args.slot))
         if isinstance(args.rollback_index, bool) or not 0 <= args.rollback_index < 2**32:
             raise Fail("--rollback-index must be a u32 for a signed A/B manifest/2")
-        if epoch >= 2**32:
-            raise Fail("--source-date-epoch must be a u32 for a signed A/B manifest/2")
         if not args.signing_key:
             raise Fail("signed A/B manifest/2 pack requires --signing-key")
         if args.keyring is not None and not args.keyring:
@@ -493,11 +668,12 @@ def cmd_pack(args):
             raise Fail("--signing-key must be a non-empty path")
         if not os.path.isfile(args.signing_key):
             raise Fail("no such signing key: %s" % args.signing_key)
+        _validate_key_file(args.signing_key, "signing key")
         sig = openssl_sign(args.signing_key, sign_payload(manifest))
         with tempfile.TemporaryDirectory(prefix="wozix-update-pub.") as tmp:
             pub = os.path.join(tmp, "pub.pem")
-            proc = subprocess.run([_openssl(), "pkey", "-in", args.signing_key, "-pubout", "-out", pub],
-                                  capture_output=True)
+            proc = _run_openssl([_openssl(), "pkey", "-in", args.signing_key, "-pubout", "-out", pub],
+                                "signing key")
             if proc.returncode:
                 raise Fail("bad signing key %s: %s" % (args.signing_key, _openssl_detail(proc)))
             key_id = key_id_of(pub)
@@ -568,6 +744,7 @@ def cmd_verify(args):
             raise Fail("manifest is signed but no --pubkey was given (cannot establish trust)")
         if not os.path.isfile(args.pubkey):
             raise Fail("no such public key: %s" % args.pubkey)
+        _validate_key_file(args.pubkey, "public key")
         if key_id_of(args.pubkey) != sig["key_id"]:
             raise Fail("signature key_id does not match the supplied --pubkey")
         if not openssl_verify(args.pubkey, sign_payload(manifest), base64.b64decode(sig["value"])):
@@ -687,19 +864,19 @@ def cmd_diff(args):
 
 
 def main(argv=None):
-    p = argparse.ArgumentParser(prog="wozix-update.py", description=__doc__.splitlines()[0])
+    p = _Parser(prog="wozix-update.py", description=__doc__.splitlines()[0])
     sub = p.add_subparsers(dest="cmd", required=True)
 
     pk = sub.add_parser("pack", help="build a deterministic signed release manifest")
     pk.add_argument("--image", required=True)
     pk.add_argument("--commit", required=True, help="exact 40-hex main commit")
-    pk.add_argument("--source-date-epoch", type=int, default=None)
+    pk.add_argument("--source-date-epoch", type=_bounded_int_arg, default=None)
     pk.add_argument("--version", default=None)
-    pk.add_argument("--unit", type=int, default=TARGET_UNIT)
+    pk.add_argument("--unit", type=_bounded_int_arg, default=TARGET_UNIT)
     pk.add_argument("--signing-key", default=None)
     pk.add_argument("--out", default=None)
     pk.add_argument("--slot", default=None, help="A or B: emit signed A/B manifest/2")
-    pk.add_argument("--rollback-index", type=int, default=None,
+    pk.add_argument("--rollback-index", type=_bounded_int_arg, default=None,
                     help="anti-rollback index for signed A/B manifest/2")
     pk.add_argument("--keyring", default=None,
                     help="host keyring trust policy for signed A/B manifest/2")

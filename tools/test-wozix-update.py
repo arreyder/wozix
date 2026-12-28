@@ -328,6 +328,64 @@ class PureHostUnitTests(unittest.TestCase):
             wu.manifest_chunks(bad)
         self.assertIn("drive4", str(cm.exception))
 
+    def test_explicit_bounds_constants_and_manifest_limits(self):
+        self.assertEqual(wu.MAX_EPOCH, 2 ** 32)
+        self.assertEqual(wu.MAX_VERSION_CHARS, 128)
+        self.assertEqual(wu.MAX_NAME_CHARS, 255)
+        self.assertEqual(wu.MAX_ERROR_CHARS, 512)
+        self.assertEqual(wu.MAX_KEY_FILE_BYTES, 64 * 1024)
+
+        m = valid_v1()
+        m["release"]["source_date_epoch"] = wu.MAX_EPOCH - 1
+        m["release"]["version"] = "v" * wu.MAX_VERSION_CHARS
+        m["image"]["name"] = "n" * wu.MAX_NAME_CHARS
+        wu.validate_manifest(m)
+
+        for mutate, frag in (
+            (lambda d: d["release"].__setitem__(
+                "source_date_epoch", wu.MAX_EPOCH), "source_date_epoch"),
+            (lambda d: d["release"].__setitem__("source_date_epoch", -1),
+             "source_date_epoch"),
+            (lambda d: d["release"].__setitem__(
+                "version", "v" * (wu.MAX_VERSION_CHARS + 1)), "version"),
+            (lambda d: d["image"].__setitem__(
+                "name", "n" * (wu.MAX_NAME_CHARS + 1)), "image.name"),
+            (lambda d: d.__setitem__("schema", "s" * 5000), "schema"),
+            (lambda d: d.__setitem__("x" * 3000, 1), "unknown"),
+            (lambda d: d["target"].__setitem__("unit", 10 ** 1000),
+             "target.unit"),
+        ):
+            bad = valid_v1()
+            mutate(bad)
+            with self.assertRaises(wu.Fail) as cm:
+                wu.validate_manifest(bad)
+            self.assertIn(frag, str(cm.exception))
+            self.assertLessEqual(len(str(cm.exception)), wu.MAX_ERROR_CHARS + 16)
+
+        shortened = wu._short_text("E" * 5000)
+        self.assertLessEqual(len(shortened), wu.MAX_ERROR_CHARS + 16)
+        self.assertGreaterEqual(len(shortened), wu.MAX_ERROR_CHARS)
+        self.assertIn("truncated", shortened)
+        self.assertLessEqual(len(wu._short_repr(10 ** 5000)), 80)
+
+    def test_emit_error_bounds_json_and_text_diagnostics(self):
+        import contextlib
+        import io
+
+        for json_mode in (False, True):
+            args = type("Args", (), {"json": json_mode})()
+            buf = io.StringIO()
+            with contextlib.redirect_stderr(buf):
+                wu.emit_error(wu.Fail("E" * 5000), args)
+            text = buf.getvalue()
+            self.assertNotIn("E" * 600, text)
+            self.assertLessEqual(len(text.encode("ascii")), 1024)
+            if json_mode:
+                doc = json.loads(text)
+                self.assertEqual(set(doc), {"error", "error_type"})
+                self.assertLessEqual(len(doc["error"]),
+                                     wu.MAX_ERROR_CHARS + 16)
+
 
 class AssetTestCase(unittest.TestCase):
     @classmethod
@@ -957,6 +1015,265 @@ class SignedABCliTests(AssetTestCase):
             same = run(["diff", "--old", m1o, "--new", m2o, "--json"])
             self.assertEqual(same.returncode, 0, same.stderr)
             self.assertEqual(json.loads(same.stdout)["changed_chunks"], 0)
+
+
+class HardeningBoundsCliTests(AssetTestCase):
+    def test_key_file_size_bound_and_regular_file_guard(self):
+        with tempfile.TemporaryDirectory(prefix="a2-2691-keybound-") as d:
+            exact = os.path.join(d, "exact.pem")
+            over = os.path.join(d, "over.pem")
+            with open(exact, "wb") as fh:
+                fh.write(b"x" * wu.MAX_KEY_FILE_BYTES)
+            with open(over, "wb") as fh:
+                fh.write(b"x" * (wu.MAX_KEY_FILE_BYTES + 1))
+            wu._validate_key_file(exact, "signing key")
+            with self.assertRaisesRegex(wu.Fail, "exceeds"):
+                wu._validate_key_file(over, "signing key")
+            with self.assertRaisesRegex(wu.Fail, "not a regular file"):
+                wu._validate_key_file(d, "signing key")
+            r = run(["pack", "--image", self.img, "--commit", COMMIT,
+                     "--source-date-epoch", EPOCH, "--signing-key", over,
+                     "--out", os.path.join(d, "out.json")])
+            self.assertEqual(r.returncode, 1)
+            self.assertEqual(r.stdout, "")
+            self.assertIn("exceeds", r.stderr)
+            self.assertNotIn("Traceback", r.stderr)
+            self.assertLessEqual(len(r.stderr.encode()), 1600)
+            m1 = os.path.join(d, "m1.json")
+            self.assertEqual(self.pack1(m1, key=self.rel).returncode, 0)
+            r = run(["verify", "--manifest", m1, "--image", self.img,
+                     "--pubkey", over])
+            self.assertEqual(r.returncode, 1)
+            self.assertEqual(r.stdout, "")
+            self.assertIn("exceeds", r.stderr)
+            self.assertNotIn("Traceback", r.stderr)
+
+    def test_cli_epoch_version_and_bounded_diagnostics(self):
+        with tempfile.TemporaryDirectory(prefix="a2-2691-clibounds-") as d:
+            ver128 = os.path.join(d, "ver128.json")
+            p = self.pack1(ver128, extra=["--version", "v" * wu.MAX_VERSION_CHARS])
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertEqual(read_json(ver128)["release"]["version"],
+                             "v" * wu.MAX_VERSION_CHARS)
+            r = self.pack1(os.path.join(d, "ver129.json"),
+                           extra=["--version", "v" * (wu.MAX_VERSION_CHARS + 1)])
+            self.assertEqual(r.returncode, 1)
+            self.assertEqual(r.stdout, "")
+            self.assertIn("--version", r.stderr)
+            self.assertNotIn("Traceback", r.stderr)
+            r = run(["pack", "--image", self.img, "--commit", COMMIT,
+                     "--source-date-epoch", str(wu.MAX_EPOCH),
+                     "--out", os.path.join(d, "epoch.json")])
+            self.assertEqual(r.returncode, 1)
+            self.assertEqual(r.stdout, "")
+            self.assertIn("--source-date-epoch", r.stderr)
+            r = run(["pack", "--image", self.img, "--commit", COMMIT,
+                     "--out", os.path.join(d, "env-epoch.json")],
+                    )
+            self.assertEqual(r.returncode, 1)
+            r = run(["pack", "--image", self.img, "--commit", COMMIT,
+                     "--source-date-epoch", "1", "--version", "v" * 5000,
+                     "--out", os.path.join(d, "longver.json"), "--json"])
+            self.assertEqual(r.returncode, 1)
+            self.assertEqual(r.stdout, "")
+            self.assertNotIn("Traceback", r.stderr)
+            self.assertLessEqual(len(r.stderr.encode()), 1024)
+            doc = json.loads(r.stderr)
+            self.assertEqual(set(doc), {"error", "error_type"})
+            self.assertLessEqual(len(doc["error"]), wu.MAX_ERROR_CHARS + 16)
+            self.assertIn("--version", doc["error"])
+            # Huge integer CLI literals are rejected as usage (exit 2),
+            # never expanded or echoed in full.
+            huge = "9" * 5000
+            for args in (
+                ["pack", "--image", self.img, "--commit", COMMIT,
+                 "--source-date-epoch", huge, "--out", os.path.join(d, "x.json")],
+                ["pack", "--image", self.img, "--commit", COMMIT,
+                 "--source-date-epoch", EPOCH, "--unit", huge,
+                 "--out", os.path.join(d, "y.json")],
+            ):
+                r = run(args)
+                self.assertEqual(r.returncode, 2)
+                self.assertEqual(r.stdout, "")
+                self.assertLessEqual(len(r.stderr.encode()), 1600)
+                self.assertNotIn("9" * 64, r.stderr)
+                self.assertNotIn("Traceback", r.stderr)
+
+    def test_x25519_pubkey_rejected_as_not_ed25519(self):
+        with tempfile.TemporaryDirectory(prefix="a2-2691-keytype-") as d:
+            seed = hashlib.sha256(b"a2-2691-x25519").digest()
+            der = bytes.fromhex(
+                "302e020100300506032b656e04220420") + seed
+            p = subprocess.run([OPENSSL, "pkey", "-inform", "DER",
+                                "-outform", "PEM"], input=der,
+                               check=True, capture_output=True)
+            key = os.path.join(d, "x.pem")
+            pub = os.path.join(d, "x.pub")
+            with open(key, "wb") as fh:
+                fh.write(p.stdout)
+            subprocess.run([OPENSSL, "pkey", "-in", key, "-pubout",
+                            "-out", pub], check=True, capture_output=True)
+            with self.assertRaisesRegex(wu.Fail, "Ed25519"):
+                wu.key_id_of(pub)
+            m1 = os.path.join(d, "m1.json")
+            self.assertEqual(self.pack1(m1, key=self.rel).returncode, 0)
+            r = run(["verify", "--manifest", m1, "--image", self.img,
+                     "--pubkey", pub])
+            self.assertEqual(r.returncode, 1)
+            self.assertEqual(r.stdout, "")
+            self.assertIn("Ed25519", r.stderr)
+
+    def test_regular_file_io_respects_bounds_and_fifos(self):
+        with tempfile.TemporaryDirectory(prefix="a2-2691-io-") as d:
+            fifo = os.path.join(d, "input.fifo")
+            os.mkfifo(fifo)
+            r = run(["verify", "--manifest", fifo, "--image", self.img,
+                     "--allow-unsigned"])
+            self.assertEqual(r.returncode, 1)
+            self.assertEqual(r.stdout, "")
+            self.assertIn("not a regular file", r.stderr)
+            big = os.path.join(d, "big.json")
+            with open(big, "wb") as fh:
+                fh.write(b" " * (wu.MAX_MANIFEST_BYTES + 1))
+            r = run(["verify", "--manifest", big, "--image", self.img,
+                     "--allow-unsigned"])
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("exceeds", r.stderr)
+            array = os.path.join(d, "array.json")
+            with open(array, "wb") as fh:
+                fh.write(b"[]")
+            r = run(["verify", "--manifest", array, "--image", self.img,
+                     "--allow-unsigned"])
+            self.assertEqual(r.returncode, 1)
+            self.assertEqual(r.stdout, "")
+            self.assertNotIn("Traceback", r.stderr)
+            self.assertIn("manifest must be a JSON object", r.stderr)
+            # Deeply nested objects exercise the JSON parser's recursion
+            # limit on recursive scanners (CPython <=3.13) and decode to a
+            # non-manifest object on iterative scanners (CPython 3.14+).
+            deep = os.path.join(d, "deep.json")
+            with open(deep, "wb") as fh:
+                fh.write(b'{"a":' * 2000 + b"1" + b"}" * 2000)
+            r = run(["verify", "--manifest", deep, "--image", self.img,
+                     "--allow-unsigned"])
+            self.assertEqual(r.returncode, 1)
+            self.assertEqual(r.stdout, "")
+            self.assertNotIn("Traceback", r.stderr)
+            self.assertTrue(
+                "nesting too deep" in r.stderr or "unknown top-level key" in r.stderr,
+                r.stderr)
+
+    def test_deep_json_recursion_error_handler_is_deterministic(self):
+        with tempfile.TemporaryDirectory(prefix="a2-4045-deepjson-") as d:
+            deep = os.path.join(d, "deep.json")
+            with open(deep, "wb") as fh:
+                fh.write(b'{"a":' * 2000 + b"1" + b"}" * 2000)
+            orig_loads = wu.json.loads
+
+            def recursive_scanner_limit(*args, **kwargs):
+                raise RecursionError("simulated recursive scanner limit")
+
+            wu.json.loads = recursive_scanner_limit
+            try:
+                with self.assertRaisesRegex(wu.Fail, "nesting too deep"):
+                    wu._load_json_manifest(deep)
+            finally:
+                wu.json.loads = orig_loads
+
+    def test_missing_and_unreadable_files_fail_closed_without_traceback(self):
+        with tempfile.TemporaryDirectory(prefix="a2-4045-iofail-") as d:
+            missing = os.path.join(d, "missing.json")
+            r = run(["verify", "--manifest", missing, "--image", self.img,
+                     "--allow-unsigned"])
+            self.assertEqual(r.returncode, 1)
+            self.assertEqual(r.stdout, "")
+            self.assertNotIn("Traceback", r.stderr)
+            self.assertIn("cannot read manifest", r.stderr)
+            rj = run(["verify", "--manifest", missing, "--image", self.img,
+                      "--allow-unsigned", "--json"])
+            self.assertEqual(rj.returncode, 1)
+            self.assertEqual(rj.stdout, "")
+            self.assertNotIn("Traceback", rj.stderr)
+            doc = json.loads(rj.stderr)
+            self.assertEqual(set(doc), {"error", "error_type"})
+            self.assertEqual(doc["error_type"], "Fail")
+            self.assertIn("cannot read manifest", doc["error"])
+
+            for call in (
+                lambda: wu._open_regular_file(missing, "manifest"),
+                lambda: wu._read_bounded_regular(
+                    missing, "manifest", wu.MAX_MANIFEST_BYTES),
+                lambda: wu._load_json_manifest(missing),
+                lambda: wu.key_id_of(missing),
+                lambda: wu.openssl_sign(missing, b"payload"),
+                lambda: wu.openssl_verify(missing, b"payload", b"\x00" * 64),
+            ):
+                with self.assertRaisesRegex(wu.Fail, "cannot read"):
+                    call()
+            too_long = os.path.join(d, "x" * 300)
+            with self.assertRaisesRegex(wu.Fail, "cannot read"):
+                wu._open_regular_file(too_long, "manifest")
+
+            if os.geteuid() == 0:
+                return
+            locked_manifest = os.path.join(d, "locked.json")
+            with open(locked_manifest, "wb") as fh:
+                fh.write(b"{}")
+            os.chmod(locked_manifest, 0)
+            locked_key = os.path.join(d, "locked.pub")
+            with open(locked_key, "wb") as fh:
+                fh.write(read_bytes(self.rel_pub))
+            os.chmod(locked_key, 0)
+            locked_priv = os.path.join(d, "locked.pem")
+            with open(locked_priv, "wb") as fh:
+                fh.write(read_bytes(self.rel))
+            os.chmod(locked_priv, 0)
+            try:
+                r = run(["verify", "--manifest", locked_manifest,
+                         "--image", self.img, "--allow-unsigned"])
+                self.assertEqual(r.returncode, 1)
+                self.assertEqual(r.stdout, "")
+                self.assertNotIn("Traceback", r.stderr)
+                self.assertIn("cannot read manifest", r.stderr)
+                rj = run(["verify", "--manifest", locked_manifest,
+                          "--image", self.img, "--allow-unsigned", "--json"])
+                self.assertEqual(rj.returncode, 1)
+                self.assertEqual(rj.stdout, "")
+                self.assertNotIn("Traceback", rj.stderr)
+                doc = json.loads(rj.stderr)
+                self.assertEqual(doc["error_type"], "Fail")
+                self.assertIn("cannot read manifest", doc["error"])
+
+                m1 = os.path.join(d, "m1.json")
+                self.assertEqual(self.pack1(m1, key=self.rel).returncode, 0)
+                rk = run(["verify", "--manifest", m1, "--image", self.img,
+                          "--pubkey", locked_key])
+                self.assertEqual(rk.returncode, 1)
+                self.assertEqual(rk.stdout, "")
+                self.assertNotIn("Traceback", rk.stderr)
+                self.assertIn("cannot read public key", rk.stderr)
+                rkj = run(["verify", "--manifest", m1, "--image", self.img,
+                           "--pubkey", locked_key, "--json"])
+                self.assertEqual(rkj.returncode, 1)
+                self.assertEqual(rkj.stdout, "")
+                self.assertNotIn("Traceback", rkj.stderr)
+                doc = json.loads(rkj.stderr)
+                self.assertEqual(doc["error_type"], "Fail")
+                self.assertIn("cannot read public key", doc["error"])
+
+                for call in (
+                    lambda: wu._load_json_manifest(locked_manifest),
+                    lambda: wu.key_id_of(locked_key),
+                    lambda: wu.openssl_sign(locked_priv, b"payload"),
+                    lambda: wu.openssl_verify(
+                        locked_key, b"payload", b"\x00" * 64),
+                ):
+                    with self.assertRaisesRegex(wu.Fail, "cannot read"):
+                        call()
+            finally:
+                os.chmod(locked_manifest, 0o600)
+                os.chmod(locked_key, 0o600)
+                os.chmod(locked_priv, 0o600)
 
 
 class JsonOutputTests(AssetTestCase):

@@ -57,6 +57,14 @@ MAX_DATA = 64
 MAX_TIMEOUT_MS = 3_600_000
 MAX_TIMEOUT_S = MAX_TIMEOUT_MS / 1000.0
 MAX_DELAY_MS = 3_600_000
+MAX_TEXT_CHARS = 2048
+MAX_EVENTS = 2048
+MAX_FRAMES = 4096
+MAX_MOCK_REPLIES = 4096
+MAX_CHECKSUM_ITEMS = 65536
+MAX_RETRIES = 1000
+MAX_INT_DIGITS = 64
+MAX_FRAME_BYTES = MAX_DATA + 6
 
 CMD_GET_INFO = 0x01
 CMD_SEND_KB_GENERAL_DATA = 0x02
@@ -176,6 +184,10 @@ def _mouse_buttons(buttons):
 
 def checksum(data):
     if isinstance(data, (bytes, bytearray, memoryview)):
+        size = _bytes_like_size(data)
+        if size > MAX_CHECKSUM_ITEMS:
+            raise ValueError(
+                f"checksum data too long: {size} bytes (max {MAX_CHECKSUM_ITEMS})")
         return sum(bytes(data)) & 0xFF
     if isinstance(data, (str, int)) or isinstance(data, bool):
         raise ValueError(
@@ -188,8 +200,13 @@ def checksum(data):
             f"checksum data must be bytes-like or byte iterable, "
             f"got {type(data).__name__}") from exc
     total = 0
+    count = 0
     for item in iterator:
+        if count >= MAX_CHECKSUM_ITEMS:
+            raise ValueError(
+                f"checksum data too long: exceeds {MAX_CHECKSUM_ITEMS} items")
         total += _byte(item, "checksum data byte")
+        count += 1
     return total & 0xFF
 
 
@@ -202,6 +219,13 @@ def _coerce_bytes(data, exc_type, what="data"):
     if isinstance(data, (bytes, bytearray, memoryview)):
         return bytes(data)
     raise exc_type(f"{what} must be bytes-like, got {type(data).__name__}")
+
+
+def _bytes_like_size(data):
+    """Byte length of bytes-like input (memoryview uses nbytes)."""
+    if isinstance(data, memoryview):
+        return data.nbytes
+    return len(data)
 
 
 def _coerce_expected_addr(value):
@@ -217,7 +241,8 @@ def _strict_int(text):
     """argparse int type: optional sign + ASCII digits only (no ``1_0``)."""
     stripped = str(text).strip()
     digits = stripped[1:] if stripped[:1] in "+-" else stripped
-    if not digits or not digits.isascii() or not digits.isdigit():
+    if (not digits or len(digits) > MAX_INT_DIGITS
+            or not digits.isascii() or not digits.isdigit()):
         raise argparse.ArgumentTypeError(f"expected an integer: {text!r}")
     return int(stripped, 10)
 
@@ -227,6 +252,10 @@ def encode_frame(cmd, data=b"", addr=DEFAULT_ADDR):
     cmd = _byte(cmd, "command")
     addr = _byte(addr, "address")
     if isinstance(data, (bytes, bytearray, memoryview)):
+        size = _bytes_like_size(data)
+        if size > MAX_DATA:
+            raise ValueError(
+                f"frame data too long: {size} bytes (max {MAX_DATA})")
         payload = bytes(data)
     else:
         if isinstance(data, (str, int)) or isinstance(data, bool):
@@ -260,6 +289,11 @@ def encode_frame(cmd, data=b"", addr=DEFAULT_ADDR):
 
 def decode_packet(buf):
     """(addr, cmd, data) for one whole checked frame, else FrameError."""
+    if isinstance(buf, (bytes, bytearray, memoryview)):
+        size = _bytes_like_size(buf)
+        if size > MAX_FRAME_BYTES:
+            raise FrameError(
+                f"frame too long: {size} bytes (max {MAX_FRAME_BYTES})")
     buf = _coerce_bytes(buf, FrameError, "frame")
     if len(buf) < 6:
         raise FrameError(f"frame too short: {len(buf)} bytes")
@@ -568,6 +602,9 @@ def parse_key_name(name):
 def text_to_events(text):
     if not isinstance(text, str):
         raise ValueError(f"text must be str, got {type(text).__name__}")
+    if len(text) > MAX_TEXT_CHARS:
+        raise ValueError(
+            f"text too long: {len(text)} chars (max {MAX_TEXT_CHARS})")
     events = []
     for ch in text:
         events.extend(char_to_events(ch))
@@ -589,7 +626,11 @@ def events_to_frames(events, allow_reset_combo=False):
         raise ValueError(
             "events must be an iterable of (modifier, key) pairs") from exc
     frames = []
+    event_count = 0
     for event in iterator:
+        if event_count >= MAX_EVENTS:
+            raise ValueError(f"too many events: exceeds {MAX_EVENTS}")
+        event_count += 1
         if not isinstance(event, (tuple, list)) or len(event) != 2:
             raise ValueError(
                 f"event must be a (modifier, key) pair, got {event!r}")
@@ -724,6 +765,9 @@ class SerialTransport:
             total = length + 6
             if len(buf) < total:
                 continue
+            if len(buf) > total:
+                raise DeviceError(
+                    f"malformed reply from {self.path}: trailing {len(buf) - total} bytes")
             frame = buf[:total]
             try:
                 return validate_reply(frame, cmd)
@@ -761,14 +805,17 @@ class MockSerialTransport:
                 or isinstance(replies, bool)):
             raise ValueError("replies must be an iterable of bytes-like frames")
         try:
-            reply_items = list(replies)
+            reply_iterator = iter(replies)
         except TypeError as exc:
             raise ValueError(
                 "replies must be an iterable of bytes-like frames") from exc
         self.written = []
-        self.replies = [
-            _coerce_bytes(reply, ValueError, "mock reply")
-            for reply in reply_items]
+        self.replies = []
+        for reply in reply_iterator:
+            if len(self.replies) >= MAX_MOCK_REPLIES:
+                raise ValueError(
+                    f"too many mock replies: exceeds {MAX_MOCK_REPLIES}")
+            self.replies.append(_coerce_bytes(reply, ValueError, "mock reply"))
         self.auto_ack = auto_ack
         self.fail_after = fail_after
         self.fail_write = fail_write
@@ -847,6 +894,8 @@ def send_frames(transport, frames, delay_ms=0, log=None, retries=0):
         raise ValueError("log must be callable or None")
     if isinstance(retries, bool) or not isinstance(retries, int) or retries < 0:
         raise ValueError("retries must be an integer >= 0")
+    if retries > MAX_RETRIES:
+        raise ValueError(f"retries must be <= {MAX_RETRIES}")
     if (isinstance(frames, (str, bytes, bytearray, memoryview))
             or isinstance(frames, bool)):
         raise ValueError("frames must be an iterable of frame bytes")
@@ -857,6 +906,8 @@ def send_frames(transport, frames, delay_ms=0, log=None, retries=0):
             "frames must be an iterable of frame bytes") from exc
     ordered = []
     for frame in iterator:
+        if len(ordered) >= MAX_FRAMES:
+            raise ValueError(f"too many frames: exceeds {MAX_FRAMES}")
         frame = _coerce_bytes(frame, ValueError, "frame")
         try:
             cmd, _ = decode_frame(frame)
@@ -897,7 +948,8 @@ def _parse_pair(spec, name):
     for part in parts:
         text = part.strip()
         digits = text[1:] if text[:1] in "+-" else text
-        if not digits or not digits.isascii() or not digits.isdigit():
+        if (not digits or len(digits) > MAX_INT_DIGITS
+                or not digits.isascii() or not digits.isdigit()):
             raise ValueError(f"{name} expects two integers: {spec!r}")
         values.append(int(text, 10))
     return values[0], values[1]
@@ -910,6 +962,11 @@ def _unescape_text(text):
     silently typing the raw characters (Python's unicode_escape codec
     otherwise preserves unknown escapes such as ``\\q``).
     """
+    if not isinstance(text, str):
+        raise ValueError(f"text must be str, got {type(text).__name__}")
+    if len(text) > MAX_TEXT_CHARS:
+        raise ValueError(
+            f"text too long: {len(text)} chars (max {MAX_TEXT_CHARS})")
     if "\\" not in text:
         return text
 
@@ -1044,6 +1101,8 @@ def main(argv=None):
             frames.extend(mouse_click_frames(button))
         for steps in args.mouse_wheel:
             frames.append(mouse_rel_frame(0, 0, 0, steps))
+        if len(frames) > MAX_FRAMES:
+            raise ValueError(f"too many frames: exceeds {MAX_FRAMES}")
     except Refused as exc:
         return _cli_error(exc, 1, json_mode)
     except ValueError as exc:

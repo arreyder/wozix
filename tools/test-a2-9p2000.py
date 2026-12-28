@@ -255,6 +255,78 @@ class CodecTests(unittest.TestCase):
             "Tclunk", 0xFFFE, fid=p9.NOFID))
         self.assertEqual((m.tag, m.fields["fid"]), (0xFFFE, p9.NOFID))
 
+    def test_encode_unknown_kwargs_fail_closed(self):
+        valid = {
+            "Tversion": (0xFFFF, dict(msize=8192, version="9P2000")),
+            "Rflush": (1, {}), "Rclunk": (1, {}), "Rremove": (1, {}),
+            "Rwstat": (1, {}), "Tclunk": (1, dict(fid=1)),
+            "Rwrite": (1, dict(count=3)), "Rerror": (1, dict(ename="e")),
+            "Topen": (1, dict(fid=1, mode=0)),
+            "Twrite": (1, dict(fid=1, offset=0, data=b"x")),
+            "Rstat": (1, dict(stat=p9.Stat())),
+        }
+        for type_name, (tag, kw) in valid.items():
+            with self.assertRaises(p9.ProtocolError, msg=type_name):
+                p9.encode_message(type_name, tag, bogus_field=1, **kw)
+            p9.encode_message(type_name, tag, **kw)
+        with self.assertRaises(p9.ProtocolError) as cm:
+            p9.encode_message("Tversion", 0xFFFF, msize=8192,
+                              version="9P2000", mszie=8192)
+        self.assertIn("unknown field", str(cm.exception))
+        with self.assertRaises(p9.ProtocolError):
+            p9.encode_message("Rflush", 1, extra=None)
+
+    def test_host_helper_file_data_bounds(self):
+        srv = p9.InMemoryServer()
+        for bad in (5, True, "abc", None, [1, 2]):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                srv.add_file("bad", bad)
+        self.assertEqual(srv.root.children, {})
+        srv.add_file("ok", memoryview(b"xy"))
+        srv.add_file("ok2", bytearray(b"z"))
+        self.assertEqual(srv.read_file("ok"), b"xy")
+        self.assertEqual(srv.read_file("ok2"), b"z")
+        with self.assertRaisesRegex(ValueError, "already exists"):
+            srv.add_file("ok", b"new")
+        self.assertEqual(srv.read_file("ok"), b"xy")
+        srv.add_dir("d")
+        srv.add_file("d/x", b"x")
+        with self.assertRaisesRegex(ValueError, "already exists"):
+            srv.add_file("d/x", b"y")
+        with self.assertRaisesRegex(ValueError, "already exists"):
+            srv.add_file("d", b"z")
+        srv.add_file("f", b"f")
+        for call in (lambda: srv.add_dir("f/sub"),
+                     lambda: srv.add_dir("f"),
+                     lambda: srv.add_file("f/sub", b"x"),
+                     lambda: srv.read_file("f/sub")):
+            with self.assertRaisesRegex(ValueError, "not a directory"):
+                call()
+        with self.assertRaisesRegex(ValueError, "directory"):
+            srv.read_file("d")
+        with self.assertRaisesRegex(ValueError, "not found"):
+            srv.read_file("missing")
+        with self.assertRaises(ValueError):
+            srv.read_file("")
+        # MAX_FILE_SIZE bounds validated helper file data fail-closed.
+        orig = p9.MAX_FILE_SIZE
+        try:
+            p9.MAX_FILE_SIZE = 4
+            capped = p9.InMemoryServer()
+            with self.assertRaisesRegex(ValueError, "MAX_FILE_SIZE"):
+                capped.add_file("big", b"12345")
+            with self.assertRaisesRegex(ValueError, "MAX_FILE_SIZE"):
+                capped.add_file("bigba", bytearray(b"12345"))
+            with self.assertRaisesRegex(ValueError, "MAX_FILE_SIZE"):
+                capped.add_file("bigmv", memoryview(b"12345678").cast("Q"))
+            self.assertEqual(capped.root.children, {})
+            capped.add_file("edge", b"1234")
+            capped.add_file("edgemv", memoryview(b"1234").cast("I"))
+            self.assertEqual(capped.read_file("edge"), b"1234")
+            self.assertEqual(capped.read_file("edgemv"), b"1234")
+        finally:
+            p9.MAX_FILE_SIZE = orig
+
     def test_main_json_output(self):
         import json
         import subprocess

@@ -836,5 +836,142 @@ class A2_2394HardeningTest(unittest.TestCase):
         self.assertNotIn("Traceback", r.stderr)
 
 
+class CountingIterable:
+    def __init__(self, count, value):
+        self.count = count
+        self.value = value
+        self.consumed = 0
+
+    def __iter__(self):
+        for _ in range(self.count):
+            self.consumed += 1
+            yield self.value
+
+
+class PayloadBoundsHardeningTest(unittest.TestCase):
+    """Explicit payload/input size bounds for the CH9329 host driver."""
+
+    def test_checksum_bounds(self):
+        limit = m.MAX_CHECKSUM_ITEMS
+        self.assertEqual(m.checksum(b"\x00" * limit), 0)
+        self.assertEqual(m.checksum([2, 3, 4]), 9)
+        self.assertEqual(m.checksum(CountingIterable(3, 2)), 6)
+        for bad in (bytes(limit + 1), bytearray(limit + 1),
+                    memoryview(bytes(limit + 1))):
+            with self.assertRaisesRegex(ValueError, "checksum data too long"):
+                m.checksum(bad)
+        over = CountingIterable(limit + 100, 1)
+        with self.assertRaisesRegex(ValueError, "checksum data too long"):
+            m.checksum(over)
+        self.assertEqual(over.consumed, limit + 1)
+
+    def test_frame_payload_and_decode_bounds(self):
+        payload = b"\xff" * m.MAX_DATA
+        frame = m.encode_frame(m.CMD_SEND_CUSTOM_HID_DATA, payload, addr=0xFF)
+        self.assertEqual(len(frame), m.MAX_FRAME_BYTES)
+        self.assertEqual(m.decode_packet(frame),
+                         (0xFF, m.CMD_SEND_CUSTOM_HID_DATA, payload))
+        for bad in (payload + b"\x00", bytearray(payload) + b"\x00",
+                    memoryview(payload + b"\x00")):
+            with self.assertRaisesRegex(ValueError, "frame data too long"):
+                m.encode_frame(m.CMD_SEND_CUSTOM_HID_DATA, bad)
+        huge = b"\x57\xab" + b"\x00" * (m.MAX_FRAME_BYTES - 1)
+        self.assertEqual(len(huge), m.MAX_FRAME_BYTES + 1)
+        for buf in (huge, bytearray(huge), memoryview(huge)):
+            with self.assertRaisesRegex(m.FrameError, "frame too long"):
+                m.decode_packet(buf)
+        with self.assertRaisesRegex(m.FrameError, "frame too long"):
+            m.decode_report_frame(huge)
+        with self.assertRaisesRegex(m.DeviceError, "frame too long"):
+            m.validate_reply(huge, m.CMD_SEND_KB_GENERAL_DATA)
+
+    def test_text_and_event_bounds(self):
+        for bad in (None, 5, b"A", ["A"]):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                m._unescape_text(bad)
+        too_long = "A" * (m.MAX_TEXT_CHARS + 1)
+        with self.assertRaisesRegex(ValueError, "text too long"):
+            m._unescape_text(too_long)
+        with self.assertRaisesRegex(ValueError, "text too long"):
+            m.text_to_events(too_long)
+        self.assertEqual(len(m.text_to_events("a" * m.MAX_TEXT_CHARS)),
+                         m.MAX_TEXT_CHARS)
+        over = CountingIterable(m.MAX_EVENTS + 10, (0, 0x04))
+        with self.assertRaisesRegex(ValueError, "too many events"):
+            m.events_to_frames(over)
+        self.assertEqual(over.consumed, m.MAX_EVENTS + 1)
+        frames = m.events_to_frames([(0, 0x04)] * m.MAX_EVENTS)
+        self.assertEqual(len(frames), m.MAX_FRAMES)
+        self.assertEqual(len(m.events_to_frames([(0, 0x04)])), 2)
+
+    def test_send_frames_retry_and_frame_bounds(self):
+        frame = m.encode_frame(m.CMD_GET_INFO, b"")
+        mock = m.MockSerialTransport()
+        over = CountingIterable(m.MAX_FRAMES + 10, frame)
+        with self.assertRaisesRegex(ValueError, "too many frames"):
+            m.send_frames(mock, over)
+        self.assertEqual(over.consumed, m.MAX_FRAMES + 1)
+        self.assertEqual(mock.written, [])
+        with self.assertRaisesRegex(ValueError, "retries"):
+            m.send_frames(mock, [frame], retries=m.MAX_RETRIES + 1)
+        self.assertEqual(mock.written, [])
+        self.assertEqual(m.send_frames(mock, [frame],
+                                       retries=m.MAX_RETRIES), [frame])
+        self.assertEqual(mock.written, [frame])
+
+    def test_mock_reply_queue_bound(self):
+        reply = m.encode_frame(0x82, b"\x00")
+        exact = m.MockSerialTransport(replies=[reply] * m.MAX_MOCK_REPLIES)
+        self.assertEqual(len(exact.replies), m.MAX_MOCK_REPLIES)
+        self.assertEqual(exact.read_frame(0x02), b"\x00")
+        over = CountingIterable(m.MAX_MOCK_REPLIES + 10, reply)
+        with self.assertRaisesRegex(ValueError, "too many mock replies"):
+            m.MockSerialTransport(replies=over)
+        self.assertEqual(over.consumed, m.MAX_MOCK_REPLIES + 1)
+
+    def test_integer_literal_and_cli_input_bounds(self):
+        zero_pad = "0" * (m.MAX_INT_DIGITS + 1)
+        with self.assertRaises(Exception):
+            m._strict_int(zero_pad)
+        self.assertEqual(m._strict_int("0" * m.MAX_INT_DIGITS), 0)
+        with self.assertRaises(ValueError):
+            m._parse_pair(zero_pad + ",0", "--mouse-move")
+        self.assertEqual(
+            m._parse_pair("0" * m.MAX_INT_DIGITS + ",12", "--mouse-move"),
+            (0, 12))
+        r = run_cli("--json", "--dry-run", "--delay-ms", zero_pad, "A")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertEqual(r.stdout, "")
+        self.assertNotIn("Traceback", r.stderr)
+        doc = json.loads(r.stderr)
+        self.assertFalse(doc["ok"])
+        self.assertEqual(doc["exit_code"], 2)
+        self.assertIn("--delay-ms", doc["error"])
+        r = run_cli("--json", "--dry-run", "A" * (m.MAX_TEXT_CHARS + 1))
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertEqual(r.stdout, "")
+        self.assertNotIn("Traceback", r.stderr)
+        doc = json.loads(r.stderr)
+        self.assertFalse(doc["ok"])
+        self.assertEqual(doc["exit_code"], 2)
+        self.assertIn("text too long", doc["error"])
+
+    def test_serial_reply_rejects_trailing_bytes(self):
+        cmd = m.CMD_SEND_KB_GENERAL_DATA
+        reply = m.encode_frame((cmd | m.REPLY_OK_MASK) & 0xFF, b"\x00")
+        master, slave = pty.openpty()
+        try:
+            transport = m.SerialTransport(os.ttyname(slave), timeout=1.0)
+            try:
+                os.write(master, reply + b"\x99")
+                with self.assertRaisesRegex(m.DeviceError, "trailing"):
+                    transport.read_frame(cmd)
+            finally:
+                transport.close()
+        finally:
+            os.close(master)
+            os.close(slave)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

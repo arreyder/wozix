@@ -120,6 +120,36 @@ class CodecTests(unittest.TestCase):
         with self.assertRaises(p9.ProtocolError):
             p9.encode_message("Tflush", p9.NOTAG, oldtag=1)
 
+    def test_encode_unknown_kwargs_fail_closed(self):
+        with self.assertRaises(p9.ProtocolError) as cm:
+            p9.encode_message("Tversion", p9.NOTAG, msize=8192,
+                              version="9P2000", bogus=1)
+        self.assertIn("unknown field", str(cm.exception))
+        with self.assertRaises(p9.ProtocolError):
+            p9.encode_message("Rflush", 1, unexpected=None)
+        with self.assertRaises(p9.ProtocolError):
+            p9.encode_message("Tclunk", 1, fid=1, extr=2)
+        # Valid fields still encode exactly through the strict facade.
+        raw = p9.encode_message("Tclunk", 1, fid=1)
+        self.assertEqual(raw, frame(120, 1, u32(1)))
+        # File-data helper bounds are inherited from the canonical impl.
+        srv = p9.InMemoryServer()
+        for bad in (5, True, "abc", None):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                srv.add_file("bad", bad)
+        self.assertEqual(srv.root.children, {})
+        srv.add_file("ok", bytearray(b"xy"))
+        with self.assertRaisesRegex(ValueError, "already exists"):
+            srv.add_file("ok", b"z")
+        orig = p9._impl.MAX_FILE_SIZE
+        try:
+            p9._impl.MAX_FILE_SIZE = 2
+            with self.assertRaisesRegex(ValueError, "MAX_FILE_SIZE"):
+                srv.add_file("big", b"123")
+        finally:
+            p9._impl.MAX_FILE_SIZE = orig
+        self.assertEqual(srv.read_file("ok"), b"xy")
+
     def test_attach_and_walk_exact_wire(self):
         raw = p9.encode_message(
             "Tattach", 7, fid=1, afid=p9.NOFID, uname="u", aname="/")
