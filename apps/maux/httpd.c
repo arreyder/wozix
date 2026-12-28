@@ -228,7 +228,7 @@ static HTTPD_LC void snapshot(struct httpd_snap *s, int with_tmpfs)
 #define CLIENTS 3
 #ifndef HTTPD_IDLE
 #define HTTPD_IDLE (15UL * 60)
-#define HTTPD_LIMIT (45UL * 60)
+#define HTTPD_LIMIT (300UL * 60)
 #endif
 
 enum phase { READING, PREPARING, WRITING, DRAINING };

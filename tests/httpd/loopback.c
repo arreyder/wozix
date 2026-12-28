@@ -14,17 +14,35 @@
 #include "httpd_core.h"
 
 #define HTTPD_HOST
+/* The real-time churn gate uses accelerated timeouts (the trickle client
+ * relies on the 3 s hard cap).  The synthetic limit regression builds with
+ * -DHTTPD_LIMIT_TEST so it exercises the production httpd limits instead. */
+#ifndef HTTPD_LIMIT_TEST
 #define HTTPD_IDLE 90UL
 #define HTTPD_LIMIT 180UL
+#endif
 #define NET_FD(id) ((int)(id))
 #define NET_POLL_FIN 16
 #define NET_POLL_ERR 8
 #define NET_POLL_NVAL 128
 
 struct maux_tickinfo { unsigned long ticks; };
-static int selected, opened, closed, writes, retries, drains;
+static int selected, opened, closed, retries, drains;
+#ifndef HTTPD_LIMIT_TEST
+static int writes;
+#endif
 static int delayed = -1;
 static volatile sig_atomic_t stop;
+
+#ifdef HTTPD_LIMIT_TEST
+/* A2-3998: deterministic 8192 B serial-gateway response timing regression. */
+#define SYNTH_FRAME 192u
+#define SYNTH_CAP 8292u
+static unsigned char synth_out[SYNTH_CAP];
+static size_t synth_len;
+static int synth_count, synth_shutdown, synth_polled;
+static int synth_frame_sizes[64];
+#endif
 
 static int maux_tick(struct maux_tickinfo *t)
 {
@@ -130,6 +148,15 @@ static int net_read(void *buf, unsigned n)
 }
 static int net_write(const void *buf, unsigned n)
 {
+#ifdef HTTPD_LIMIT_TEST
+    unsigned take = n > SYNTH_FRAME ? SYNTH_FRAME : n;
+    assert(synth_count < (int)(sizeof synth_frame_sizes / sizeof synth_frame_sizes[0]));
+    assert(synth_len + take <= sizeof synth_out);
+    memcpy(synth_out + synth_len, buf, take);
+    synth_len += take;
+    synth_frame_sizes[synth_count++] = (int)take;
+    return (int)take;
+#else
     assert(fcntl(selected, F_GETFL) & O_NONBLOCK);
     if (++writes % 7 == 0) {
         ++retries;
@@ -137,10 +164,23 @@ static int net_write(const void *buf, unsigned n)
         return -1;
     }
     return write(selected, buf, n > 37 ? 37 : n);
+#endif
 }
-static int net_shutdown_write(void) { return shutdown(selected, SHUT_WR); }
+static int net_shutdown_write(void)
+{
+#ifdef HTTPD_LIMIT_TEST
+    ++synth_shutdown;
+    return 0;
+#else
+    return shutdown(selected, SHUT_WR);
+#endif
+}
 static int net_poll(void)
 {
+#ifdef HTTPD_LIMIT_TEST
+    ++synth_polled;
+    return NET_POLL_FIN;
+#else
     ++drains;
     /* Defer one FIN so the test detects immediate close after shutdown. */
     if (drains == 1) {
@@ -150,6 +190,7 @@ static int net_poll(void)
     if (selected == delayed)
         delayed = -1;
     return NET_POLL_FIN;
+#endif
 }
 static void net_close(void)
 {
@@ -171,8 +212,126 @@ static int host_poll(struct pollfd *fds, nfds_t n, int ms)
 #define poll host_poll
 #include "../../apps/maux/httpd.c"
 
+#ifdef HTTPD_LIMIT_TEST
+/* A2-3998: drive the real step()/respond() state machine with a synthetic
+ * 60 Hz clock.  The 8192 B file plus 100 B header is 47 frames (192 B max,
+ * ending 192,192,192,64).  59 ticks/frame stays under HTTPD_IDLE while the
+ * last frame lands past the old 45 s (2700 tick) hard limit. */
+static int limit_regression(void)
+{
+    char dir[] = "/tmp/wozix-3998-httpd-limit-XXXXXX";
+    char path[sizeof dir + 16];
+    unsigned char body[8192];
+    struct client c;
+    int fd = -1, i, ok = 1, request_len;
+    unsigned long now = 0;
+
+    memset(&c, 0, sizeof c);
+    c.file = -1;
+    assert(HTTPD_IDLE > 59UL);
+    if (!mkdtemp(dir)) {
+        perror("mkdtemp");
+        return 1;
+    }
+    if (snprintf(path, sizeof path, "%s/big.bin", dir) >= (int)sizeof path) {
+        fprintf(stderr, "limit regression: temp path too long\n");
+        ok = 0;
+    }
+    if (ok) {
+        fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (fd < 0) {
+            perror("open");
+            ok = 0;
+        }
+    }
+    if (ok) {
+        for (i = 0; i < (int)sizeof body; ++i)
+            body[i] = (unsigned char)(32 + (i * 7 + i / 64) % 95);
+        if (write(fd, body, sizeof body) != (ssize_t)sizeof body) {
+            perror("write");
+            ok = 0;
+        }
+    }
+    if (fd >= 0) {
+        close(fd);
+        fd = -1;
+    }
+    if (ok) {
+        docroot = dir;
+        c.fd = 1;
+        c.started = c.progress = 0;
+        c.phase = READING;
+        request_len = snprintf(c.buf, sizeof c.buf,
+                               "GET /big.bin HTTP/1.0\r\nHost: loopback\r\n\r\n");
+        if (request_len <= 0 || request_len >= (int)sizeof c.buf) {
+            fprintf(stderr, "limit regression: bad request length\n");
+            ok = 0;
+        } else {
+            c.len = request_len;
+            if (respond(&c, 0, 0, 0) < 0 || c.phase != WRITING || c.file < 0 ||
+                c.left != (long)sizeof body) {
+                fprintf(stderr, "limit regression: respond failed\n");
+                ok = 0;
+            }
+        }
+    }
+    if (ok) {
+        for (i = 0; i < 47; ++i) {
+            now = (unsigned long)i * 59UL;
+            if (step(&c, POLLOUT, 0, now) < 0) {
+                fprintf(stderr, "limit regression: FAIL at frame %d (now=%lu, sent %zu/%d bytes)\n",
+                        i, now, synth_len, (int)SYNTH_CAP);
+                ok = 0;
+                break;
+            }
+        }
+    }
+    if (ok && (c.phase != DRAINING || c.file >= 0 || synth_shutdown != 1 ||
+               synth_len != SYNTH_CAP || synth_count != 47)) {
+        fprintf(stderr, "limit regression: FAIL after 47 frames (phase=%d, sent=%zu, frames=%d, shutdown=%d)\n",
+                (int)c.phase, synth_len, synth_count, synth_shutdown);
+        ok = 0;
+    }
+    if (ok) {
+        for (i = 0; i < synth_count; ++i) {
+            int want = i == 0 ? 100 : ((i % 10 == 0 || i == 46) ? 64 : 192);
+            if (synth_frame_sizes[i] != want) {
+                fprintf(stderr, "limit regression: FAIL frame %d is %d, want %d\n",
+                        i, synth_frame_sizes[i], want);
+                ok = 0;
+                break;
+            }
+        }
+    }
+    if (ok && (memcmp(synth_out, "HTTP/1.0 200 OK\r\n", 17) != 0 ||
+               memcmp(synth_out + 100, body, sizeof body) != 0)) {
+        fprintf(stderr, "limit regression: FAIL response bytes differ\n");
+        ok = 0;
+    }
+    if (ok && (step(&c, 0, 0, now) != -1 || synth_polled != 1)) {
+        fprintf(stderr, "limit regression: FAIL DRAINING FIN path\n");
+        ok = 0;
+    }
+    if (c.file >= 0)
+        close(c.file);
+    if (fd >= 0)
+        close(fd);
+    unlink(path);
+    rmdir(dir);
+    if (!ok)
+        return 1;
+    printf("limit regression: %d frames / %zu bytes through now=%lu (limit=%lu), DRAINING OK\n",
+           synth_count, synth_len, now, (unsigned long)HTTPD_LIMIT);
+    return 0;
+}
+#endif
+
 int main(int argc, char **argv)
 {
+#ifdef HTTPD_LIMIT_TEST
+    if (argc == 1)
+        return limit_regression();
+#endif
     struct sockaddr_in addr = {0};
     socklen_t len = sizeof addr;
     maux_slab_info info;
