@@ -54,6 +54,7 @@
 #define SLOT_SIG_W5100     10  /* WIZnet W5100: Uthernet II / A2retroNET */
 #define SLOT_SIG_MB        11  /* 6522 VIA: Mockingboard / A2FPGA virtual MB */
 #define SLOT_SIG_NSC       12  /* Dallas DS1216E No-Slot Clock (ROMXe clock) */
+#define SLOT_SIG_RAMFACTOR 13  /* AE RamFactor / Slinky Memory Expansion (SmartPort family) */
 
 /* The compact names the `top -c` Slots: row uses for the kernel's published
  * slot classes (0 none; 1 CoGS, 2 W5100, 3 NSC in kstat.h).  Kept as macros
@@ -78,6 +79,7 @@ static inline const char *slot_sig_name(unsigned id)
     case SLOT_SIG_W5100:     return "Uthernet II (W5100)";
     case SLOT_SIG_MB:        return "Mockingboard";
     case SLOT_SIG_NSC:       return "No-Slot Clock (DS1216E)";
+    case SLOT_SIG_RAMFACTOR: return "RamFactor (Slinky)";
     default:                 return "none";
     }
 }

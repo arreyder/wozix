@@ -36,6 +36,13 @@
  * the No-Slot Clock (DS1216E) read through the documented pattern, printed only when a
  * chip answers.
  *
+ * A2-4041/A2-4044: a SmartPort card whose ROM page carries the RamFactor
+ * markers for DIP-1 OFF ($FA=$AE $FB=$01 $FE=$4F, CRC $945A, printed
+ * "RamFactor (Slinky)") or DIP-1 ON AE 1.04 ($FA=$11 $FB=$01 $FE=$4F
+ * $FF=$4E, CRC $853F, printed "RamFactor (AE 1.04)") is recognised by pure
+ * ROM reads only (lss_ramfactor): the $C080 + slot*16 register window is
+ * never read or written for it.
+ *
  * A2-3775: a ROM-less slot is probed for a WPU read-only (ID bytes at +0..+3,
  * no register writes) after the A2CoGS +5 ID guard. The A2CoGS ID $A2 at +5
  * skips the WPU/W5100/VIA probes because +0 is the CoGS DATA FIFO. -v decodes
@@ -247,8 +254,21 @@ int main(int argc, char **argv)
             tf_puts(1, " free, ");
             tf_u32(1, (unsigned)ks.banks_lazy);
             tf_puts(1, " lazy (SYS_KSTAT)\n");
+            /* A2-4046: read-only aux summary from the same SYS_KSTAT
+             * snapshot only -- banks_total is the kernel's probed
+             * distinct aux bank count (incl. bank 0), each bank 64 KiB
+             * physical (free.c). It is NOT a physical card capacity:
+             * on a 64-bank RamWorks SYS_KSTAT reports 63 (a2945), so
+             * never add a reserved-bank constant. $C073 untouched. */
+            tf_puts(1, "aux      ");
+            tf_u32(1, (unsigned)ks.banks_total * 64u);
+            tf_puts(1, " KiB (");
+            tf_u32(1, (unsigned)ks.banks_total);
+            tf_puts(1, ks.banks_total == 1 ? " bank, SYS_KSTAT)\n"
+                                            : " banks, SYS_KSTAT)\n");
         } else {
             tf_puts(1, "banks    unknown (SYS_KSTAT unavailable)\n");
+            tf_puts(1, "aux      unknown (SYS_KSTAT unavailable)\n");
         }
     }
     if (verbose) {
@@ -265,7 +285,7 @@ int main(int argc, char **argv)
         unsigned char b01 = 0, b03 = 0, b05 = 0, b07 = 0, b0b = 0, b0c = 0;
         unsigned char cogs_id = 0, cogs_ver = 0, cogs_sta = 0, wpu_caps = 0;
         unsigned type = LSS_NONE, rtr = 0, rcr = 0, wpu = LSS_WPU_NONE;
-        int internal = 0, softsp = 0, a2pico2 = 0, cogs = 0, w5100 = 0, via = 0;
+        int internal = 0, softsp = 0, a2pico2 = 0, ramfactor = 0, cogs = 0, w5100 = 0, via = 0;
         int cogs_guard = 0;
 
         if (slot == 3 && (C017 & 0x80) == 0) {
@@ -281,15 +301,18 @@ int main(int argc, char **argv)
                 b01 = slot_rd(p, 1);    /* only inside the matched pattern */
                 type = lss_classify(b01, b03, b05, b07, b0b, b0c);
             }
-            if (type == LSS_SMARTPORT)
+            if (type == LSS_SMARTPORT) {
                 softsp = lss_softsp(p);
+                if (!softsp)
+                    ramfactor = lss_ramfactor(p);   /* A2-4041: ROM reads only */
+            }
         }
         /* A2-1477 (A2-1373): a CoGS answers with ID $A2 in slot 3 (its registers are
          * not hidden by the 80-column ROM) and in a SmartPort slot whose ROM is not
          * the softSP. The probe reads +1/+5/+6 only, never DATA. */
-        if (internal || (type == LSS_SMARTPORT && !softsp))
+        if (!ramfactor && (internal || (type == LSS_SMARTPORT && !softsp)))
             cogs = cogs_present(slot, &cogs_id, &cogs_ver, &cogs_sta);
-        if (type == LSS_SMARTPORT && !softsp && !cogs)
+        if (type == LSS_SMARTPORT && !softsp && !ramfactor && !cogs)
             a2pico2 = lss_a2pico2(p);
         /* A2-3775: a ROM-less slot (or slot 3 under the 80-column ROM) may be a
          * WPU. Read +5 first: on a CoGS that is ID $A2, while +0 is its DATA
@@ -332,6 +355,10 @@ int main(int argc, char **argv)
                 tf_puts(1, "Uthernet II (W5100)");
             else if (via)
                 tf_puts(1, "Mockingboard");
+            else if (ramfactor == LSS_RAMFACTOR_AE)
+                tf_puts(1, "RamFactor (AE 1.04)");
+            else if (ramfactor == LSS_RAMFACTOR_SLINKY)
+                tf_puts(1, "RamFactor (Slinky)");
             else
                 tf_puts(1, lss_name(type));
             if (softsp)
@@ -391,6 +418,21 @@ int main(int argc, char **argv)
             tf_puts(1, "a2pico2  slot ");
             tf_u32(1, slot);
             tf_puts(1, "  A2Pico2 SmartPort ROM (crc B67E / tag)\n");
+        }
+        if (verbose && ramfactor) {
+            tf_puts(1, "ramfactor slot ");
+            tf_u32(1, slot);
+            tf_puts(1, ramfactor == LSS_RAMFACTOR_AE
+                          ? "  RamFactor (AE 1.04) sig FA "
+                          : "  RamFactor (Slinky) sig FA ");
+            tf_hex8u(1, slot_rd(p, 0xFA));
+            tf_puts(1, " FB ");
+            tf_hex8u(1, slot_rd(p, 0xFB));
+            tf_puts(1, " FE ");
+            tf_hex8u(1, slot_rd(p, 0xFE));
+            tf_puts(1, " FF ");
+            tf_hex8u(1, slot_rd(p, 0xFF));
+            tf_puts(1, " (read-only)\n");
         }
         if (verbose && wpu) {
             char caps_text[64];

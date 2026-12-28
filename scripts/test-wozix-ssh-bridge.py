@@ -205,10 +205,13 @@ class RawBackend:
                 with self.lock:
                     self.raw += data
         finally:
-            try:
-                conn.close()
-            except OSError:
-                pass
+            # close() owns the socket once _stop is set: it drains inbound
+            # bytes before closing so the peer sees a clean FIN (below).
+            if not self._stop:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
 
     def seen(self, pattern):
         with self.lock:
@@ -248,15 +251,29 @@ class RawBackend:
             # "connection reset" (exit 1) about one run in four.  Shut the write
             # side first, then drain: the peer sees a clean EOF and the test's
             # guest-close check is deterministic.
+            # A2-4051: the drain must also outlast a slow bridge start under
+            # CI load -- one 0.2 s recv timeout is not enough (WP #1459,
+            # 1/55 'guest close exits 0' rc=1): the bridge may not have sent
+            # its startup bytes, let alone seen our FIN, within 0.2 s.  Drain
+            # until the peer closes its side (recv == b'') or a generous
+            # deadline passes, so no unread bytes remain at close().
             try:
                 c.shutdown(socket.SHUT_WR)
             except OSError:
                 pass
             try:
-                while c.recv(4096):
-                    pass
+                c.settimeout(0.5)
             except OSError:
                 pass
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                try:
+                    if not c.recv(4096):
+                        break
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
             try:
                 c.close()
             except OSError:

@@ -30,6 +30,7 @@
 #define LSS_W5100     SLOT_SIG_W5100
 #define LSS_MB        SLOT_SIG_MB
 #define LSS_NSC       SLOT_SIG_NSC
+#define LSS_RAMFACTOR SLOT_SIG_RAMFACTOR
 
 static inline const char *lss_name(unsigned type)
 {
@@ -270,6 +271,46 @@ static int lss_a2pico2(const volatile unsigned char *page)
         }
     }
     return 0;
+}
+
+/* ---- A2-4041/A2-4044: the RamFactor / Slinky Memory Expansion page -----
+ *
+ * The bench A2Heaven RamFactor 8M is a SmartPort-family card
+ * ($Cn01/$Cn03/$Cn05/$Cn07 = $20 $00 $03 $00) in BOTH DIP-1 positions
+ * (captured on a2e0 Slot 7, 2026-12-28; $FC/$FD = $00 in both):
+ *   DIP-1 OFF (Slinky):    $FA=$AE $FB=$01 $FE=$4F $FF=$DB, CRC-16 $945A
+ *   DIP-1 ON  (AE 1.04):   $FA=$11 $FB=$01 $FE=$4F $FF=$4E, CRC-16 $853F
+ * lss_ramfactor returns 0 = none, 1 = Slinky (DIP-1 OFF), 2 = AE 1.04
+ * (DIP-1 ON).  Every read here is a plain read of the card's own
+ * $Cn00-$CnFF ROM page: no register in the $C080 + slot*16 window is read
+ * or written, so an active RAM disk / Slinky pointer is never disturbed.
+ * A generic SmartPort page, a SoftSP page, and the A2Pico2 page (CRC
+ * $B67E / tags) do not match.  Pure: the page is the only input. */
+#define LSS_RAMFACTOR_CRC 0x945Au        /* DIP-1 OFF (Slinky) */
+#define LSS_RAMFACTOR_AE_CRC 0x853Fu     /* DIP-1 ON (AE 1.04) */
+#define LSS_RAMFACTOR_NONE 0
+#define LSS_RAMFACTOR_SLINKY 1
+#define LSS_RAMFACTOR_AE 2
+
+__attribute__((noinline, used))
+static int lss_ramfactor(const volatile unsigned char *page)
+{
+    unsigned crc;
+
+    if (page[0x01] != 0x20 || page[0x03] != 0x00 || page[0x05] != 0x03 ||
+        page[0x07] != 0x00)
+        return 0;
+    if (lss_softsp(page) || lss_a2pico2(page))
+        return 0;
+    if (page[0xFA] == 0x11 && page[0xFB] == 0x01 && page[0xFE] == 0x4F &&
+        page[0xFF] == 0x4E)
+        return LSS_RAMFACTOR_AE;
+    if (page[0xFA] == 0xAE && page[0xFB] == 0x01 && page[0xFE] == 0x4F)
+        return LSS_RAMFACTOR_SLINKY;
+    crc = lss_crc16(page, 256);
+    if (crc == LSS_RAMFACTOR_AE_CRC)
+        return LSS_RAMFACTOR_AE;
+    return crc == LSS_RAMFACTOR_CRC ? LSS_RAMFACTOR_SLINKY : 0;
 }
 
 /* ---- A2-3775: read-only WPU detection and dynamic CAPS decode -----------

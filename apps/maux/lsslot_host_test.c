@@ -616,6 +616,110 @@ int main(void)
         check(!lss_a2pico2(page), "a2pico2: tags are case-sensitive");
     }
 
+    /* ---- A2-4041: the RamFactor / Slinky Memory Expansion page ---- */
+    {
+        unsigned char page[256];
+        unsigned i, j, solved = 0;
+
+        /* exact captured signature triple, non-matching CRC is fine */
+        memset(page, 0, sizeof page);
+        page[0x01] = 0x20; page[0x03] = 0x00; page[0x05] = 0x03; page[0x07] = 0x00;
+        page[0xFA] = 0xAE; page[0xFB] = 0x01; page[0xFC] = 0x00; page[0xFD] = 0x00;
+        page[0xFE] = 0x4F; page[0xFF] = 0xDB;
+        check(lss_ramfactor(page) == LSS_RAMFACTOR_SLINKY,
+              "ramfactor: DIP-1 OFF $FA/$FB/$FE triple recognised as Slinky (1)");
+        check(slot_sig_name(LSS_RAMFACTOR) != 0 &&
+              slot_sig_name(LSS_RAMFACTOR)[0] == 'R', "ramfactor: registry name");
+
+        /* generic SmartPort: signature only, no triple, no CRC -> not it */
+        memset(page, 0, sizeof page);
+        page[0x01] = 0x20; page[0x03] = 0x00; page[0x05] = 0x03; page[0x07] = 0x00;
+        check(!lss_ramfactor(page), "ramfactor: generic SmartPort is not it");
+        page[0xFA] = 0xAE; page[0xFB] = 0x01; page[0xFE] = 0x00;
+        check(!lss_ramfactor(page), "ramfactor: $FE != $4F is not it");
+        page[0xFE] = 0x4F; page[0xFA] = 0x00;
+        check(!lss_ramfactor(page), "ramfactor: $FA != $AE is not it");
+
+        /* Disk II family byte $07=$3C with the triple present -> not it */
+        page[0xFA] = 0xAE; page[0x07] = 0x3C;
+        check(!lss_ramfactor(page), "ramfactor: Disk II signature is not it");
+
+        /* SoftSP page: SmartPort signature + tag, no triple -> softSP, not RamFactor */
+        memset(page, 0, sizeof page);
+        page[0x01] = 0x20; page[0x03] = 0x00; page[0x05] = 0x03; page[0x07] = 0x00;
+        memcpy(page + 0xF0, "6ASoftSP", 8);
+        check(lss_softsp(page) && !lss_ramfactor(page),
+              "ramfactor: A2Pico softSP page is not it");
+
+        /* CRC-only route: SmartPort signature, page solved to CRC $945A */
+        memset(page, 0, sizeof page);
+        page[0x01] = 0x20; page[0x03] = 0x00; page[0x05] = 0x03; page[0x07] = 0x00;
+        for (i = 0; i < 256 && !solved; i++) {
+            page[0x10] = (unsigned char)i;
+            for (j = 0; j < 256; j++) {
+                page[0x11] = (unsigned char)j;
+                if (lss_crc16(page, 256) == LSS_RAMFACTOR_CRC) {
+                    solved = 1;
+                    break;
+                }
+            }
+        }
+        check(solved, "ramfactor: a page was solved to the $945A CRC (fixture sanity)");
+        check(lss_ramfactor(page) == LSS_RAMFACTOR_SLINKY,
+              "ramfactor: the $945A CRC page is recognised as Slinky (1)");
+        check(!lss_a2pico2(page), "ramfactor: the $945A page is not A2Pico2");
+        page[0x40] ^= 0x01;
+        check(!lss_ramfactor(page), "ramfactor: one bit off the CRC and no triple is not it");
+
+        /* A2-4044: DIP-1 ON AE 1.04 signature ($11 $01 $4F $4E), mode 2 */
+        memset(page, 0, sizeof page);
+        page[0x01] = 0x20; page[0x03] = 0x00; page[0x05] = 0x03; page[0x07] = 0x00;
+        page[0xFA] = 0x11; page[0xFB] = 0x01; page[0xFC] = 0x00; page[0xFD] = 0x00;
+        page[0xFE] = 0x4F; page[0xFF] = 0x4E;
+        check(lss_ramfactor(page) == LSS_RAMFACTOR_AE,
+              "ramfactor: DIP-1 ON $FA/$FB/$FE/$FF recognised as AE 1.04 (2)");
+        check(!lss_a2pico2(page), "ramfactor: the AE 1.04 page is not A2Pico2");
+        page[0xFF] = 0xDB;
+        check(!lss_ramfactor(page), "ramfactor: AE $FA with $FF=$DB is not it");
+        page[0xFF] = 0x4E; page[0xFA] = 0xAE;
+        check(lss_ramfactor(page) == LSS_RAMFACTOR_SLINKY,
+              "ramfactor: $FA=$AE stays Slinky even with $FF=$4E");
+        page[0xFA] = 0x11; page[0xFE] = 0x00;
+        check(!lss_ramfactor(page), "ramfactor: AE $FE != $4F is not it");
+        page[0xFE] = 0x4F; page[0x07] = 0x3C;
+        check(!lss_ramfactor(page), "ramfactor: AE with Disk II signature is not it");
+        page[0x07] = 0x00;
+
+        /* A2-4044 negative controls: SoftSP / A2Pico2 tags beat a triple */
+        memcpy(page + 0xF0, "6ASoftSP", 8);
+        check(lss_softsp(page) && !lss_ramfactor(page),
+              "ramfactor: SoftSP tag beats the AE triple");
+        memset(page + 0xF0, 0, 8);
+        memcpy(page + 0x40, "A2Pico", 6);
+        check(lss_a2pico2(page) && !lss_ramfactor(page),
+              "ramfactor: A2Pico2 tag beats the AE triple");
+
+        /* A2-4044 CRC-only route: page solved to CRC $853F, no triple */
+        memset(page, 0, sizeof page);
+        page[0x01] = 0x20; page[0x03] = 0x00; page[0x05] = 0x03; page[0x07] = 0x00;
+        solved = 0;
+        for (i = 0; i < 256 && !solved; i++) {
+            page[0x10] = (unsigned char)i;
+            for (j = 0; j < 256; j++) {
+                page[0x11] = (unsigned char)j;
+                if (lss_crc16(page, 256) == LSS_RAMFACTOR_AE_CRC) {
+                    solved = 1;
+                    break;
+                }
+            }
+        }
+        check(solved, "ramfactor: a page was solved to the $853F CRC (fixture sanity)");
+        check(lss_ramfactor(page) == LSS_RAMFACTOR_AE,
+              "ramfactor: the $853F CRC page is recognised as AE 1.04 (2)");
+        page[0x40] ^= 0x01;
+        check(!lss_ramfactor(page), "ramfactor: one bit off the $853F CRC is not it");
+    }
+
     /* ---- A2-3775: read-only WPU detection and dynamic CAPS decode ---- */
     {
         unsigned char caps, b[4];
