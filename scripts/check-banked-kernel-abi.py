@@ -170,6 +170,11 @@ _BANK1_RES_RE = re.compile(
     r'^[0-9A-F]{6}r\s+\d+\s+'
     r'(?:(?:[0-9A-F]{2}|rr)(?: (?:[0-9A-F]{2}|rr))*\s+)?'
     r'(?:[\w@]+:\s+)?\.res\s+(\$[0-9A-Fa-f]+|\d+)\s*(?:;.*)?$')
+_BANK1_BYTE_RE = re.compile(
+    r'^[0-9A-F]{6}r\s+\d+\s+'
+    r'((?:[0-9A-F]{2}|rr)(?: (?:[0-9A-F]{2}|rr))*)\s+'
+    r'(?:[\w@]+:\s+)?\.byte\b')
+
 _BANK1_INSTR_RE = re.compile(
     r'^[0-9A-F]{6}r\s+\d+\s+'
     r'(?:((?:[0-9A-F]{2}|rr)(?: (?:[0-9A-F]{2}|rr))*)\s+)?'
@@ -199,6 +204,16 @@ def walk_bank1_listing(listing, start, code_offset):
             continue
         if '.res' in line and re.match(r'^[0-9A-F]{6}r\s+\d+\s+', line):
             raise SystemExit('bank1: unparsable .res row: %r' % line)
+        m = _BANK1_BYTE_RE.match(line)
+        if m:
+            toks = m.group(1).split()
+            raw = bytes.fromhex(''.join(t if t != 'rr' else '00' for t in toks))
+            entries.append((pc, raw, '.byte', toks))
+            pc += len(raw)
+            continue
+        if (re.match(r'^[0-9A-F]{6}r\s+\d+\s+', line)
+                and re.search(r'(?:^|\s)\.byte\b', line.split(';')[0])):
+            raise SystemExit('bank1: unparsable .byte row: %r' % line)
         m = _BANK1_INSTR_RE.match(line)
         if not m or not m.group(1):
             continue
@@ -318,7 +333,7 @@ def self_test_synthetic():
             return
         raise SystemExit('banked ABI: self-test %s did not fail' % label)
 
-    require(bank1_code_offset() == 48, 'default vector offset')
+    require(bank1_code_offset() == 3 * len(BANK1_VECTORS), 'default vector offset')
     require(bank1_code_offset(('A', 'B', 'C')) == 9, '3-vector offset')
     # A2-1526: a bare worktree must get an actionable build hint, not a
     # FileNotFoundError traceback.
@@ -358,7 +373,17 @@ def self_test_synthetic():
                       '00D00Br  1  60     rts', ''])
     entries3 = walk_bank1_listing(lst3, start, bank1_code_offset(tuple(sym3)))
     require(entries3[3][0] == start + 9, '3-vector CODE pc $%04X' % entries3[3][0])
-    print('  self-test synthetic: vector-derived offset, .res, bne@label PASS')
+    # `.byte` storage rows advance the walk by their emitted bytes; one the
+    # walker cannot parse is a hard failure, never a silent skip.
+    lst_b = lst3.replace('00D00Br  1  60     rts',
+                         '00D00Br  1  01 02  cells: .byte 1, 2\n'
+                         '00D00Dr  1  60     rts')
+    entries_b = walk_bank1_listing(lst_b, start, 9)
+    require([e[2] for e in entries_b[-2:]] == ['.byte', 'rts']
+            and entries_b[-1][0] == start + 13, '.byte row lost')
+    expect_fail(lambda: walk_bank1_listing(lst_b.replace('01 02  cells', '01 ??  cells'),
+                                           start, 9), 'unparsable .byte row')
+    print('  self-test synthetic: vector-derived offset, .res, .byte, bne@label PASS')
 
 
 def self_test(sym, flat, image, listing):

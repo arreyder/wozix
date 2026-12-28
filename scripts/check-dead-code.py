@@ -283,48 +283,90 @@ def parse_merlin(path):
     return records, labels, spans, code_spans, edges, tramp_roots
 
 
+BANK1_DATA_DIRECTIVES = frozenset(
+    '.byte .byt .word .addr .dbyt .dword .res .asciiz .incbin '
+    '.lobytes .hibytes .bankbytes .faraddr'.split())
+BANK1_CHEAP_RE = re.compile(r'@[A-Za-z0-9_]+')
+
+
+def split_bank1_line(body):
+    """Split a ca65 listing body into (label or None, statement tokens).
+
+    The body leads with the emitted bytes (`4C rr rr  jmp ...`, `60 foo:
+    rts`); those go first so that an inline label is seen as a label.
+    """
+    toks = body.split()
+    while toks and re.fullmatch(r'[0-9A-Fa-f]{2}|rr', toks[0]):
+        toks.pop(0)
+    lm = toks and re.match(r'^(@?[A-Za-z_][A-Za-z0-9_]*):(?!=)(.*)$', toks[0])
+    if not lm:
+        return None, toks
+    rest = lm.group(2)
+    return lm.group(1), ([rest] if rest else []) + toks[1:]
+
+
 def parse_bank1(path):
     """Return (labels, edges, exports) for a ca65 listing.
 
-    Two passes: ca65 emits forward references (`jmp b1_pool_rd` before the
-    label is defined), so the symbol set must exist before edges are
-    resolved. `@local:` cheap labels are anonymous branch targets and are
-    not symbols; they do not break the enclosing routine's edges.
+    Each label opens a basic block. `edges` holds named references plus
+    fallthrough into the next label. `@local` blocks are nodes named
+    `global@wozix.invalid`; they are not reported as symbols. Instructions after
+    rts/rti/jmp/bra with no label in between belong to no block, so they
+    contribute neither references nor fallthrough (A2-4022). Two passes:
+    ca65 emits forward references, so the symbol set must exist first.
     """
-    bodies = []
+    lines = []
     with open(path, errors='replace') as fh:
         for line in fh:
             body = line.split(';', 1)[0]
             m = re.match(r'^[0-9A-F]{6}r?\s+\d+\s+(.*)$', body)
             if m:
-                bodies.append(m.group(1).strip())
+                lines.append(split_bank1_line(m.group(1)))
 
     labels = {}
     exports = set()
-    for s in bodies:
-        if s.startswith('.export'):
-            for tok in LABEL_TOKEN_RE.findall(s):
-                if tok != 'export':
-                    exports.add(tok)
-            continue
-        lm = re.match(r'^([A-Za-z_][A-Za-z0-9_]*):', s)
-        if lm:
-            labels.setdefault(lm.group(1), len(labels))
+    for label, toks in lines:
+        if label and not label.startswith('@'):
+            labels.setdefault(label, len(labels))
+        if toks and toks[0] == '.export':
+            for tok in LABEL_TOKEN_RE.findall(' '.join(toks[1:])):
+                exports.add(tok)
 
     edges = collections.defaultdict(set)
-    cur = None
-    for s in bodies:
-        if s.startswith('.export'):
+    scope = ''      # last global label, the namespace of @locals
+    node = None     # block that owns the current line; None = unreachable
+    falls = False   # can execution run off the current line into a label?
+    for label, toks in lines:
+        if label:
+            if label.startswith('@'):
+                name = scope + label
+            else:
+                name = scope = label
+            if node and falls and name != node:
+                edges[node].add(name)
+            node = name
+            falls = True
+        if not toks or not node:
             continue
-        lm = re.match(r'^([A-Za-z_][A-Za-z0-9_]*):', s)
-        if lm:
-            cur = lm.group(1)
-            s = s[lm.end():].strip()
-        if cur and s:
-            for m2 in LABEL_TOKEN_RE.finditer(s):
-                tok = m2.group(0)
-                if (tok in labels or tok in exports) and tok != cur:
-                    edges[cur].add(tok)
+        op = toks[0].lower()
+        data = op in BANK1_DATA_DIRECTIVES
+        if not data and (op.startswith('.') or toks[1:2] in (['='], [':='])):
+            continue    # .assert/.segment/equates: no code, no references
+        operand = ' '.join(toks[1:])
+        for local in BANK1_CHEAP_RE.findall(operand):
+            edges[node].add(scope + local)
+        for tok in LABEL_TOKEN_RE.findall(BANK1_CHEAP_RE.sub(' ', operand)):
+            if (tok in labels or tok in exports) and tok != node:
+                edges[node].add(tok)
+        if data:
+            # A data block keeps its references (jump tables) but never
+            # falls into the next label.
+            falls = False
+        elif op in ('rts', 'rti', 'jmp', 'bra'):
+            falls = False
+            node = None
+        else:
+            falls = True
     return labels, edges, exports
 
 
@@ -438,7 +480,7 @@ def analyze(listing, bank1, glue_dir, min_size):
 
     b_labels, b_edges, b_exports = parse_bank1(bank1)
     b_roots = set(b_exports) if b_exports else set(b_labels)
-    b_live = reach(b_roots, b_edges)
+    b_live = reach(b_roots, b_edges) & set(b_labels)
     for tok in b_labels:
         if tok in b_live:
             continue
@@ -607,6 +649,48 @@ ca65 V2.19 - selftest
 000004r 2  60                   rts
 000005r 2               b1_dead:
 000005r 2  60                   rts
+000006r 1                       .export b1_ft
+000006r 2               b1_ft:
+000006r 2  A9 00                lda     #0
+000008r 2               b1_ft_tail:
+000008r 2  60                   rts
+00000Ar 1                       .export b1_dd, b1_il
+00000Ar 2               b1_dd:
+00000Ar 2  A9 00                lda     #0
+00000Cr 2  60                   rts
+00000Dr 2  00                   b1_dd_cell: .byte 0
+00000Er 2               b1_dead_data:
+00000Er 2  60                   rts
+00000Fr 2               b1_il:
+00000Fr 2  A9 00                lda     #0
+000011r 2  60                   b1_il_end: rts
+000012r 2               b1_dead_inline:
+000012r 2  60                   rts
+000013r 1                       .export b1_cf
+000013r 2               b1_cf:
+000013r 2  F0 rr                beq     @out
+000015r 2  4C rr rr             jmp     b1_cf_table
+000018r 2               @out:
+000018r 2  20 rr rr             jsr     b1_cf_local
+00001Br 2  60                   rts
+00001Cr 2  A9 01                b1_dead_il: lda #1
+00001Er 2               b1_dead_after_il:
+00001Er 2  60                   rts
+00001Fr 2  20 rr rr             jsr     b1_dead_ref
+000022r 2  A9 00                lda     #0
+000024r 2               b1_dead_after_code:
+000024r 2  60                   rts
+000025r 2               b1_dead_ref:
+000025r 2  60                   rts
+000026r 2               b1_cf_local:
+000026r 2  A9 00                lda     #0
+000028r 2                       .assert * < $E000, error
+000028r 2               b1_cf_past_assert:
+000028r 2  60                   rts
+000029r 2               b1_cf_table:
+000029r 2  rr rr                .addr   b1_cf_entry
+00002Br 2               b1_cf_entry:
+00002Br 2  60                   rts
 """
 
 
@@ -656,6 +740,20 @@ def self_test():
             failures.append('unreachable island label was not caught')
         if 'b1_entry' in names or 'b1_helper' in names:
             failures.append('exported island entry falsely flagged')
+        if 'b1_ft_tail' in names:
+            failures.append('fallthrough-only island label falsely flagged')
+        if 'b1_dead_data' not in names:
+            failures.append('dead label after rts + .byte data was not caught')
+        if 'b1_dead_inline' not in names:
+            failures.append('dead label after inline label: rts was not caught')
+        for tok in ('b1_dead_il', 'b1_dead_after_il', 'b1_dead_after_code',
+                    'b1_dead_ref'):
+            if tok not in names:
+                failures.append('code after rts kept %s live' % tok)
+        for tok in ('b1_cf_local', 'b1_cf_past_assert', 'b1_cf_table',
+                    'b1_cf_entry'):
+            if tok in names:
+                failures.append('@local/.assert/jump-table flow lost %s' % tok)
         # Exit-code control: the synthetic listing must fail the gate.
         import io
         rc = check(listing, bank1, os.path.join(tmp, 'glue'), 16, None,
@@ -669,7 +767,9 @@ def self_test():
         print('check-dead-code: SELF-TEST PASS '
               '(injected 32 B dead routine caught; comment-only FAKE_REF stayed '
               'dead; reachable routines clean; island export control; '
-              'KSEG_CALL/B1_CALL trampoline targets rooted)')
+              'KSEG_CALL/B1_CALL trampoline targets rooted; island fallthrough control; '
+              'dead-after-data, dead-after-inline-rts and dead-code-after-rts '
+              'controls; @local/.assert/jump-table flow)')
         return 0
 
 

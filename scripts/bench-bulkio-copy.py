@@ -8,7 +8,7 @@ profile cycles for the Language Card page (and ioshim when it exists) are the
 hotspot cycles; the dumped buffers must match the source bytes exactly and
 must be identical between runs.
 
-usage: scripts/bench-bulkio-copy.py [--base-rev 39f65a0] [--tmpfs] [--json OUT]
+usage: scripts/bench-bulkio-copy.py [--base-rev HEAD] [--tmpfs] [--json OUT]
 """
 import argparse
 import json
@@ -26,7 +26,7 @@ IOSHIM_SRC = ROOT / 'os/maux/direct/ioshim.s'
 DRIVER_SRC = ROOT / 'os/maux/direct/test/bulkio_bench.s'
 
 VFS_LENGTHS = [1, 2, 3, 7, 8, 9, 15, 16, 31, 32, 63, 64, 80, 96, 100, 102,
-               127, 128, 200, 255]
+               127, 128, 192, 200, 224, 255]
 FILE_LENGTHS = [256, 257, 300, 512, 1024]
 
 
@@ -145,7 +145,7 @@ def one_case(a2emu, driver, page, ioshim, kind, low, high, length, work, tag):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--base-rev', default='39f65a0')
+    parser.add_argument('--base-rev', default='HEAD')
     parser.add_argument('--opt-src', type=Path, default=PAGE_SRC,
                         help='engine source for the optimized variant')
     parser.add_argument('--tmpfs', action=argparse.BooleanOptionalAction,

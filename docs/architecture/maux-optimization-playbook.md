@@ -140,7 +140,7 @@ IRQ-masked call. Add it to the Proven table only after a matched benchmark.
 | **Outline cache refill while retaining the victim index** | HOST | Ordinary hits saved over 15%, but linking added 221 B and left 240 B of Bank 59 headroom. Carrying the slot pointer through refill removed the repeated index-to-address calculations and brought the linked image below the base size. | A2-1039 (HOST linked profiles) |
 | **Mirror scheduler readiness in a flat PID bitmap** | HOST | A six-byte bitmap reuses the existing poll masks. The fixture-seeded lookup saved 20.88–31.94% and left 69 B flat below `PT_HOLD`. That leaves 6 B for lifecycle code within the 63 B floor. The lookup fixture excludes bitmap maintenance. The existing `LSEG2` call path cannot serve the tick-context writers. | A2-1039 (HOST linked profiles and writer audit) |
 | **Manual `sysmon_uptime` formatter replacing `snprintf`** | HOST | A2-1082 HOST mos-sim proved the hand-written `%lu:%02u:%02u` **42% slower** than the SDK libc `snprintf` (1,289,240,466 vs 905,493,123 cycles, 12 vals ×20000, identical output): the bounds-checked manual loop loses to the optimized libc formatter on this once-per-frame path. Reverted before commit; do not retry a bounds-checked manual uptime formatter without a leaner design. | A2-1082 (HOST, `scripts/bench-tui-redraw.py` guard row) |
-| **Operand-unrolled `bulkio.s` copy loop** | HOST + EMU | The A2-1033 `_shape` hotspot is 3,267 single-page copies of 91–102 B average (the page-advance `inc` count equals the call count in all five windows). A ×4/×8 self-modified `lda/sta abs,x` unroll needs 16–32 extra operand stores (~64–128 cycles) and 8–16 operand increments per page, so the 12.25–12.75 cyc/B steady state is largely eaten by per-call patching: modeled ≈ 7–12% for the observed sizes (a regression below ~32 B), below the 15% bar. The 256-B LC page cannot hold even the ×4 body without relocating the pre-flip callers, and `LSEG2` is ABI-floor reserved. | A2-1057 (measured 15.0 cyc/B + ~177 cycles/call baseline with `scripts/bench-bulkio-copy.py`; A2-1033 `ranked`/`annotated` windows) |
+| **Operand-unrolled `bulkio.s` copy loop** | HOST + EMU | The A2-1033 `_shape` hotspot is 3,267 single-page copies of 91–102 B average (the page-advance `inc` count equals the call count in all five windows). A ×4/×8 self-modified `lda/sta abs,x` unroll needs 16–32 extra operand stores (~64–128 cycles) and 8–16 operand increments per page, so the 12.25–12.75 cyc/B steady state is largely eaten by per-call patching: modeled ≈ 7–12% for the observed sizes (a regression below ~32 B), below the 15% bar. The 256-B LC page cannot hold even the ×4 body without relocating the pre-flip callers, and `LSEG2` is ABI-floor reserved. | A2-1057 (measured 15.0 cyc/B + ~177 cycles/call baseline with `scripts/bench-bulkio-copy.py`; A2-1033 `ranked`/`annotated` windows); **retried and withdrawn by A2-3995** (x8, loop in the Bank-1 island, PR #166): faster from about 224 B, but every workstation command measured was slower (see below) |
 | **`base64` encode output buffering** | HOST | A2-1696 HOST a2emu65 with the real ministdio path (only `write`/`read` stubbed): encode+decode of a 512 B fixture ×16 rounds went 9,337,023 → 9,128,189 cyc (**−2.2%**, under the 15% bar) even though the guest `write()` count fell 320 → 80 and the 32 KiB stream stayed byte-identical. The per-character `putchar` is already cheap inside ministdio's 64-byte buffer and the base64 arithmetic dominates, so the design was reverted and no `base64.c` bytes changed. (Superseded in part by pattern #45/A2-1766, which kept the buffering and added 8-bit decomposition + decode table.) | A2-1696 (HOST, `scripts/bench-userland-cycles.py` with the then-patched `base64.c`; the patch was reverted, so the measurement is recorded in `reports/agent-9/evidence/A2-1696/README.md`) |
 | **`bsort` sort-algorithm replacement (custom quicksort / mergesorts / inlined compare)** | HOST | A2-1770 HOST a2emu65: SDK `qsort` + `memcmp` comparator beat every replacement on the matched workload — inlined-comparison quicksort **lost records** (pivot-slot swap bug; host-correct but mos-wrong variant also lost records via struct-copy idioms), bottom-up mergesort **+26.6% slower**, keyed mergesort (packed 4-byte prefix keys) **+42.3% slower** once correct, hand byte-loop comparator **−5.0% slower** (SDK `memcmp` is asm-tuned). All reverted; bsort keeps only the 512 B → 2 KiB read block (reads 144 → 48, cycles +1.2%). Do not retry sort replacement without new evidence; `df` was substituted per A2-1770. | A2-1770 (HOST, `scripts/bench-userland-cycles.py --tools bsort`) |
 
@@ -750,6 +750,34 @@ regression under ~32 B. The ×8 variant doubles the patch cost and
 does not fit the 256-byte LC page (nor the LSEG2 249-B ABI floor).
 The baseline microbench and per-case table are retained under
 `internal-logs/`; no production code changed.
+
+### A2-3995 x8 bulk copy in the Bank-1 island: withdrawn (HOST, agent-3)
+
+Commit `6b82ba50` (PR #166) moved the `bulkio.s` copy loop to the Bank-1
+island and unrolled it x8. `a2emu65` on the built bytes against
+`1caa9101`, cycles per copy: 1 B +516, 64 B +359, 100 B +307, 192 B +55,
+224 B -21, 256 B -119, 257 B +58, 512 B -577, 1024 B -1,493. It cost 571 B
+of island. Those copy figures came from a scratch adaptation of the bench.
+
+The workload run decided it. `scripts/bench-direct-workstation.py` (sim.c,
+one cold boot per command, block counts identical), base against unroll,
+cycles:
+
+| command | `1caa9101` | unroll | delta |
+|---|---:|---:|---:|
+| `ls /bin` | 10,896,789 | 11,022,088 | +1.1% |
+| `df /` | 2,699,936 | 2,770,235 | +2.6% |
+| `cat /etc/motd` | 2,196,159 | 2,222,962 | +1.2% |
+| `echo $(echo sub)` | 6,119,131 | 6,360,109 | +3.9% |
+| `man ls \| head -3` | 3,999,131 | 4,090,109 | +2.3% |
+| `msh -c true` | 5,725,771 | 6,062,160 | +5.9% |
+| `ls -l /etc` | 7,913,650 | 8,144,597 | +2.9% |
+| `ls /bin; ls /bin` | 19,064,131 | 19,245,109 | +0.9% |
+
+Large-file cases on the same harness (27,696 B `/bin/msh`) were also
+slower: `cat >/dev/null` +3.2%, `wc -c` +2.5%, `sha256sum` +0.3%, `cp` to
+`/tmp` +3.6%, `cp` then two `cat`s +3.8%. A micro-benchmark win at 512 B
+and above is not evidence for this engine. Measure the workload first.
 
 ### A2-1078 `msh` PATH-cache: retained (HOST, agent-5)
 

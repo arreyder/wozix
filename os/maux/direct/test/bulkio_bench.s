@@ -18,11 +18,14 @@ BENCH_HIGH  = $11
 BENCH_KIND  = $12
 BENCH_MARK  = $14
 
+        .include "kbind.inc"    ; K_PRC_USER_PTR, K_CURBANK move with the kernel
+
 K_CPY_PROC     = $F7
 K_CPY_MAIN     = $F9
 K_CPY_LEN      = $FB
-K_PRC_USER_PTR = $2EA3
-K_CURBANK      = $244F
+BULK_ZP        = $52    ; live bulk bank
+TMPFS_ZP       = $53    ; tmpfs bank, $FF when disabled
+RWBANK         = $C073
 
 BULK_VFS   = $E103
 BULK_FILE  = $E106
@@ -39,6 +42,12 @@ start:
         ldx #$FF
         txs
         stz BENCH_MARK
+        lda #59                 ; the process bank: aux59 holds AUXSRC
+        sta BULK_ZP
+        sta K_CURBANK
+        sta RWBANK
+        lda #$FF
+        sta TMPFS_ZP
         bit LCBANK1RAM          ; LC RAM read + write-enable, bank 2
         bit LCBANK1RAM
         lda BENCH_KIND
@@ -51,8 +60,6 @@ start:
         sta K_PRC_USER_PTR
         lda #>AUXSRC
         sta K_PRC_USER_PTR+1
-        lda #59
-        sta K_CURBANK
         ldx #0
         lda BENCH_KIND
         cmp #2
