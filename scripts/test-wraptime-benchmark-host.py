@@ -43,6 +43,7 @@ def write_exec(path, text):
 
 
 FAKE_SIM = r'''#!/usr/bin/env python3
+import os
 import sys
 import time
 
@@ -60,20 +61,41 @@ span = 500000
 if n <= 1:
     print("STATE cols=80 cycles=999999")
     sys.exit(0)
+# Inter-prompt pacing (normal mode): the bench reader stamps one arrival
+# time per pipe read() chunk, so consecutive prompt lines must arrive in
+# separate chunks for elapsed_ns to measure real arrival separation.
+# 6 ms (the old spacing) is inside a single CI scheduling hiccup of the
+# reader, so two prompts coalesced into one chunk and elapsed collapsed
+# to 0 (WP #1473 flake). 50 ms gives the reader an order of magnitude of
+# headroom over that window while staying well under the test ratchet
+# ceiling derived from the 0.10 s baseline. Each line is flushed before
+# the wait, so the reader's select() wakes on this line alone.
+PACE_S = 0.05
+# Negative-control mode: emit the whole session in ONE write with no
+# pacing, so every prompt line coalesces into a single reader chunk.
+COALESCE = os.environ.get("A2_WRAPTIME_FAKE_COALESCE") == "1"
+lines = []
 for i in range(1, n + 1):
-    print("EVENT prompt %d cycles=%d" % (i, base + (i - 1) * span))
-    sys.stdout.flush()
-    if i < n:
-        time.sleep(0.006)
+    lines.append("EVENT prompt %d cycles=%d" % (i, base + (i - 1) * span))
 samples = n - 1
 for row in range(min(24, samples + 2)):
     if row == 0:
-        print("SCREEN  0|a2e0$ time -p true")
+        lines.append("SCREEN  0|a2e0$ time -p true")
     elif row <= samples:
-        print("SCREEN %2d|real %.2f" % (row, 0.50 + 0.01 * row))
+        lines.append("SCREEN %2d|real %.2f" % (row, 0.50 + 0.01 * row))
     else:
-        print("SCREEN %2d|user 0.00" % row)
-print("STATE cols=80 cycles=%d typed=0/0" % (base + n * span))
+        lines.append("SCREEN %2d|user 0.00" % row)
+lines.append("STATE cols=80 cycles=%d typed=0/0" % (base + n * span))
+if COALESCE:
+    os.write(1, ("\n".join(lines) + "\n").encode("latin-1"))
+else:
+    for idx, line in enumerate(lines):
+        print(line)
+        sys.stdout.flush()
+        # Pace only between prompt lines: SCREEN/STATE lines follow the
+        # last prompt immediately and are never timed pairwise.
+        if idx < n - 1:
+            time.sleep(PACE_S)
 '''
 
 FAKE_A2MINIX = r'''#!/usr/bin/env python3
@@ -351,6 +373,33 @@ def main():
                 "--a2minix", str(a2minix), "--rounds", "1",
                 "--warm-samples", "1", "--work-dir", str(td)])
         ck(rc_missing == 1, "missing prompt events fail closed with rc 1")
+
+        # Negative control (A2-4091): a fake sim that emits the whole
+        # session in one unpaced write coalesces every prompt line into
+        # a single reader chunk. With one arrival stamp per chunk, the
+        # coalesced prompt pairs must report elapsed_ns == 0 -- never a
+        # disguised positive value -- so the > 0 guard above (check 14
+        # in the main run) still catches coalesced/buffered output.
+        out_neg = td / "report-coalesced.json"
+        os.environ["A2_WRAPTIME_FAKE_COALESCE"] = "1"
+        try:
+            with contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                rc_neg = bench.main([
+                    "--sim", str(sim), "--sp", str(sp), "--card", str(card),
+                    "--a2minix", str(a2minix), "--rounds", "1",
+                    "--warm-samples", "2", "--work-dir", str(td),
+                    "--out", str(out_neg)])
+        finally:
+            os.environ.pop("A2_WRAPTIME_FAKE_COALESCE", None)
+        rep_neg = json.loads(out_neg.read_text(encoding="utf-8"))
+        neg_samples = rep_neg["cold"] + rep_neg["warm"]
+        ck(rc_neg == 0 and len(neg_samples) == 6
+           and all(s["host_monotonic_elapsed_ns"] == 0
+                   and s["external_prompt_to_prompt_s"] == 0
+                   for s in neg_samples),
+           "negative control: single-write coalesced chunk reports zero "
+           "(not positive) elapsed for coalesced prompt pairs")
 
     # Shipped ratchet + explicit wraptime contract semantics.
     rdoc = bench.load_ratchet(RATCHET_PATH)
