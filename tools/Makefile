@@ -17,11 +17,10 @@ CFLAGS  ?= -O2 -g0 -std=gnu99 -Wall -Wextra \
            -ffile-prefix-map=$(CURDIR)=tools
 LDLIBS  ?= -lz
 
-# vrEmu6502.c at -O2 trips GCC's -Wmaybe-uninitialized on the vendored
-# vr6502->flags field (GCC 15.2 false positive).  Keep the vendor source
-# byte-identical to upstream and scope the suppression to that object only;
-# a2emu65.c itself is held to -Wall -Wextra with zero warnings.
-VENDOR_FLAGS := -Wno-maybe-uninitialized
+# vrEmu6502 is pinned to upstream aae98cb1 plus the A2-4027 lab patch
+# (zero-initialize allocation and reset CPU state deterministically; upstream
+# candidate).  No warning suppression is needed: the vendored object builds
+# cleanly under the same -Wall -Wextra flags as a2emu65.c.
 
 ALL := a2emu65
 OBJ := a2emu65.o vrEmu6502.o
@@ -35,7 +34,7 @@ a2emu65.o: a2emu65.c vendor/vrEmu6502/src/vrEmu6502.h
 	$(CC) $(CFLAGS) -c -o $@ a2emu65.c
 
 vrEmu6502.o: vendor/vrEmu6502/src/vrEmu6502.c vendor/vrEmu6502/src/vrEmu6502.h
-	$(CC) $(CFLAGS) $(VENDOR_FLAGS) -c -o $@ vendor/vrEmu6502/src/vrEmu6502.c
+	$(CC) $(CFLAGS) -c -o $@ vendor/vrEmu6502/src/vrEmu6502.c
 
 test: a2emu65
 	python3 test-local-tools.py

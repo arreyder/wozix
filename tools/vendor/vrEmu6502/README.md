@@ -126,3 +126,13 @@ See  [HBC-56](https://github.com/visrealm/hbc-56) for real-life example usage.
 
 ## License
 This code is licensed under the [MIT](https://opensource.org/licenses/MIT "MIT") license
+
+
+## Apple II Lab local patch (A2-4027)
+
+Pinned upstream revision: `aae98cb14386d832cb7357c99626520b6590bc24`.
+Lab-local change (upstream candidate): `vrEmu6502New()` uses `calloc(1, ...)`,
+and `vrEmu6502Reset()` initializes `ac/ix/iy` to 0, `sp` to `$FD`, and clears
+`flags` before applying reset bits (`I`/`D` for 65C02, always `U|B`). This
+removes heap-dependent CPU state and the GCC `-Wmaybe-uninitialized` warning
+on `vr6502.flags`.

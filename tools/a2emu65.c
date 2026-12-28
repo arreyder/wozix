@@ -43,6 +43,7 @@ static uint8_t main_lc_b1[0x1000];  /* $D000-$DFFF bank 1 */
 static uint8_t main_lc_b2[0x1000];  /* $D000-$DFFF bank 2 */
 static uint8_t main_lc_hi[0x2000];  /* $E000-$FFFF */
 static uint8_t rom_hi[0x3000];      /* $D000-$FFFF ROM fallback */
+static bool main_page1_loaded[0x100]; /* bytes supplied by --load main:$0100-$01FF */
 
 static uint8_t aux_ram[MAX_AUX_BANKS][65536];
 static uint8_t aux_lc_b1[MAX_AUX_BANKS][0x1000];
@@ -631,6 +632,8 @@ static bool load_region(const char *spec)
         uint8_t v = (uint8_t)ch;
         if (strcmp(region, "main") == 0) {
             main_ram[addr] = v;
+            if (addr >= 0x0100 && addr < 0x0200)
+                main_page1_loaded[addr - 0x0100] = true;
         } else if (strncmp(region, "aux", 3) == 0) {
             unsigned bk = (unsigned)strtoul(region + 3, NULL, 0) & (MAX_AUX_BANKS - 1);
             aux_ram[bk][addr] = v;
@@ -894,18 +897,24 @@ int main(int argc, char **argv)
         fprintf(wf_trace_f, "WF_MODE relaxed=%d\n", wf_relaxed ? 1 : 0);
     }
 
-    /* Plant RTS sentinel $FFFF on stack at $01FE/$01FF (and $0101/$0102 for SP=$00) */
+    /* Plant RTS sentinel $FFFF on stack at $01FE/$01FF (SP=$FD) and
+       $0101/$0102 (SP=$00), unless the program loaded those page-1 bytes. */
     rom_hi[0x2FFC] = (uint8_t)(entry_pc & 0xFF);
     rom_hi[0x2FFD] = (uint8_t)(entry_pc >> 8);
-    main_ram[0x01FE] = 0xFF;
-    main_ram[0x01FF] = 0xFF;
-    main_ram[0x0101] = 0xFF;
-    main_ram[0x0102] = 0xFF;
+    if (!main_page1_loaded[0x00FE]) main_ram[0x01FE] = 0xFF;
+    if (!main_page1_loaded[0x00FF]) main_ram[0x01FF] = 0xFF;
+    if (!main_page1_loaded[0x0001]) main_ram[0x0101] = 0xFF;
+    if (!main_page1_loaded[0x0002]) main_ram[0x0102] = 0xFF;
 
     VrEmu6502 *cpu = vrEmu6502New(CPU_W65C02, mem_read, mem_write);
-    vrEmu6502Reset(cpu);
-    /* Complete the 7-cycle reset sequence so SP initializes to $FD and PC loads reset vector */
-    vrEmu6502InstCycle(cpu);
+    if (!cpu) {
+        fprintf(stderr, "a2emu65: cannot allocate CPU\n");
+        return 1;
+    }
+    /* vrEmu6502New() resets to deterministic A/X/Y=0, SP=$FD, P=$34.
+       Enter --pc directly without ticking the reset vector: under --lc-ram
+       the reset vector reads zeroed LC RAM as $0000 and executing BRK there
+       would clobber page-1 memory before entry. */
     vrEmu6502SetPC(cpu, entry_pc);
 
     uint64_t cycles = 0;

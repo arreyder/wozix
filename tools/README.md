@@ -43,11 +43,10 @@ run directly from this directory (shebang + executable bit).
 `make` compiles with a fixed flag set (no debug info, `-frandom-seed`,
 `-ffile-prefix-map=$(CURDIR)=tools`) so two clean builds from different
 directories are byte-identical; `make test` asserts this explicitly.
-GCC 15.2 flags `-Wmaybe-uninitialized` inside the vendored
-`vrEmu6502.c` at `-O2` (a false positive on `vr6502->flags`); the Makefile
-keeps the vendor source byte-identical to upstream and scopes
-`-Wno-maybe-uninitialized` to that one object. `a2emu65.c` itself is held
-to `-Wall -Wextra` with zero warnings.
+The vendored `vrEmu6502.c` carries the A2-4027 lab patch (deterministic
+`calloc` + reset CPU/register state, fixing the `-Wmaybe-uninitialized`
+warning on `vr6502->flags`); both objects build under the same
+`-Wall -Wextra` flags with zero warnings.
 
 ## Self-test
 
@@ -108,6 +107,8 @@ and Wozix VFS I/O hooks.
 * `vendor/vrEmu6502/` -- Troy Schrapel's **vrEmu6502** 6502/65C02 emulator
   core, pinned at `aae98cb14386d832cb7357c99626520b6590bc24`
   (https://github.com/visrealm/vrEmu6502), MIT license (`LICENSE` included).
+  Local lab patch A2-4027 (`calloc` + deterministic reset registers/flags)
+  is documented in the vendor README and is an upstream candidate.
   Only `src/` is compiled; `test/` keeps upstream's test programs (text
   assembler sources + fixtures) for reference and is not built by the
   Makefile.

@@ -219,7 +219,7 @@ VR_EMU_6502_DLLEXPORT VrEmu6502* vrEmu6502New(
   assert(readFn);
   assert(writeFn);
 
-  VrEmu6502* vr6502 = (VrEmu6502*)malloc(sizeof(VrEmu6502));
+  VrEmu6502* vr6502 = (VrEmu6502*)calloc(1, sizeof(VrEmu6502));
   if (vr6502 != NULL)
   {
     vr6502->model = model;
@@ -287,15 +287,21 @@ VR_EMU_6502_DLLEXPORT void vrEmu6502Reset(VrEmu6502* vr6502)
 {
   if (vr6502)
   {
-    /* initialization */
+    /* initialization: never inherit heap garbage or prior-run state */
     vr6502->intPin = IntCleared;
     vr6502->nmiPin = IntCleared;
-    vr6502->pc = read16(vr6502, RESET_VEC);
     vr6502->step = 0;
+    vr6502->currentOpcode = 0;
+    vr6502->currentOpcodeAddr = 0;
     vr6502->wai = false;
     vr6502->stp = false;
-    vr6502->currentOpcode = 0;
+    vr6502->ac = 0;
+    vr6502->ix = 0;
+    vr6502->iy = 0;
+    vr6502->sp = 0xFD; /* 6502 reset leaves the stack pointer at $FD */
+    vr6502->flags = 0; /* clear C/Z/V/N/D before applying reset bits */
     vr6502->tmpAddr = 0;
+    vr6502->pc = read16(vr6502, RESET_VEC);
 
     /* 65c02 clears D and sets I on reset */
     if (is65c02(vr6502))

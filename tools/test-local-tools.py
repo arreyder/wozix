@@ -190,9 +190,10 @@ def smoke_emu65(exe, tmp):
     check("a2emu65 smoke: A/X/Y=$42/$07/$03",
           bool(m) and (m.group(4), m.group(5), m.group(6)) == ("42", "07", "03"),
           f'{m.group(4)}/{m.group(5)}/{m.group(6)}' if m else "")
-    # NB: SP is not checked.  vrEmu6502 malloc()s the CPU and reset leaves SP
-    # indeterminate unless the first fetched opcode is $00; a2emu65 does not
-    # program it.  The self-test pins the architecturally meaningful state.
+    # A2-4027: vrEmu6502 reset leaves SP=$FD deterministically; the smoke
+    # program performs no stack operations, so SP must still be $FD here.
+    check("a2emu65 smoke: SP=$FD (deterministic reset state)",
+          bool(m) and m.group(7) == "FD", m.group(7) if m else "")
     check("a2emu65 smoke: cycles=66", bool(m) and m.group(2) == "66",
           m.group(2) if m else "")
     check("a2emu65 smoke: LC write-enabled at halt (LC=ROW)",
