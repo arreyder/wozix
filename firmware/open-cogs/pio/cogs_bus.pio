@@ -59,12 +59,16 @@ start:
 .side_set 3 opt
 start:
     pull block                  ; pre-staged response byte
+    jmp pin late                ; EXECCTRL jmp_pin=GPIO2: ENBL already high = late token, never drive
     out pins, 8                 ; load output latch FIRST while pins are inputs/OE off: no stale latch driven
     mov pindirs, ~null side 0b110 ; D0-D7 to outputs, DATA_OE + DIR toward slot
     nop side 0b110              ; hold the drive window (tune at Phase 5)
     nop side 0b110
     wait 1 gpio 2 side 0b110    ; hold DATA_OE + DIR through ENBL rise (65C02 hold time)
     mov pindirs, null side 0b000 ; only then tri-state: pins to inputs, OE off
+    jmp start
+late:
+    out null, 32                ; discard the late byte; pins/side untouched
     jmp start
 
 ; ----------------------------------------------------------------------

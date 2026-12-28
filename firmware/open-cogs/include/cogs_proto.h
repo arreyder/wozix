@@ -123,9 +123,15 @@ typedef struct {
     volatile uint32_t flush_ack;
 } cogs_ring_t;
 
-/* Compiler barrier; the RP2350 platform layer overrides with DMB. */
+/* Cross-core barrier: a real DMB on Arm (RP2350 Cortex-M33, both
+ * cores share SRAM through the bus fabric), a compiler barrier on the
+ * host where the pthread tests rely on x86/aarch64 host ordering. */
 #ifndef COGS_BARRIER
+#if defined(__arm__) || defined(__thumb__)
+#define COGS_BARRIER() __asm__ __volatile__("dmb" ::: "memory")
+#else
 #define COGS_BARRIER() __asm__ __volatile__("" ::: "memory")
+#endif
 #endif
 
 void cogs_ring_init(cogs_ring_t *ring, uint8_t *storage, uint32_t capacity);
@@ -194,6 +200,7 @@ typedef struct {
     uint8_t ustat_handle;
     uint32_t ustat_block_count;
     bool ustat_disk_switched;
+    uint32_t late_write_tokens; /* PIO late-token sentinels discarded */
 } cogs_dev_t;
 
 void cogs_dev_init(cogs_dev_t *dev);
@@ -221,5 +228,48 @@ void cogs_proto_cancel(cogs_dev_t *dev);
  * new generation was observed. */
 bool cogs_dev_ack_generation(cogs_dev_t *dev);
 void cogs_parser_reset(cogs_parser_t *parser);
+
+/* ---- Phase 1C: PIO write-sample hand-off (bus core) ----
+ * cogs_data_write pushes the 8-bit sample, or COGS_PIO_LATE_TOKEN when
+ * the write token arrived after ENBL rose. The sentinel is counted and
+ * discarded: it never reaches cogs_reg_write or the H2C ring. Returns
+ * COGS_OK, COGS_ERR_STATE (late token) or the cogs_reg_write result. */
+#define COGS_PIO_LATE_TOKEN 0xFFFFFFFFu
+int cogs_bus_write_sample(cogs_dev_t *dev, unsigned offset, uint32_t sample);
+
+/* ---- Phase 1C / GH #86: OS-independent wire capability query ----
+ * Guest sends frame [COGS_OP_CAPS][len=0]. The service core answers on
+ * C2H with [COGS_OP_CAPS][len lo][len hi][payload] where the payload is
+ * VERSION, REG_GENERATION, caps (u32 LE) and legacy caps byte. Read
+ * only, bounded, no OS coupling. A non-empty request payload answers a
+ * COGS_OP_ERROR frame with COGS_WIRE_ERR_PARAM. */
+#define COGS_OP_CAPS 0x7Fu
+#define COGS_OP_ERROR 0x7Eu
+#define COGS_CAPS_PAYLOAD_BYTES 7u
+
+/* Wire error codes (unsigned bytes in a COGS_OP_ERROR frame payload).
+ * Stable across firmware revisions; portable SDKs map them to their
+ * own errno space. */
+#define COGS_WIRE_OK 0x00u
+#define COGS_WIRE_ERR_PARAM 0x01u
+#define COGS_WIRE_ERR_SPI 0x02u
+#define COGS_WIRE_ERR_TIMEOUT 0x03u
+#define COGS_WIRE_ERR_NOSOCK 0x04u
+#define COGS_WIRE_ERR_STATE 0x05u
+#define COGS_WIRE_ERR_CHIP 0x06u
+#define COGS_WIRE_ERR_LINK 0x07u
+#define COGS_WIRE_ERR_STALE 0x08u /* handle from an older generation */
+#define COGS_WIRE_ERR_FULL 0x09u
+#define COGS_WIRE_ERR_UNKNOWN 0xFFu
+
+/* Map a cogs_w5500 (-1..-8) or COGS_ERR_* result to a wire byte. */
+uint8_t cogs_wire_error_w5500(int w5500_result);
+uint8_t cogs_wire_error_core(int core_result);
+/* Push a response frame onto C2H atomically (all or nothing). */
+int cogs_c2h_push_frame(cogs_dev_t *dev, uint8_t op, const uint8_t *payload,
+                        uint16_t len);
+/* Service core: handle a staged FRAME_READY for COGS_OP_CAPS. Returns
+ * 1 if handled, 0 if the opcode is not a core opcode, <0 on C2H full. */
+int cogs_proto_service_core_frame(cogs_dev_t *dev);
 
 #endif /* COGS_PROTO_H */

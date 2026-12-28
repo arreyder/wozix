@@ -35,3 +35,15 @@ present).
 Out of scope for 1A: W5500/network dispatch, slot ROM and `$C800`
 overlays, the proposed guest capability-query opcode (needs an owner
 protocol amendment), and all hardware/flashing (Phase 5 gate).
+
+## Phase 1C (A2-4087): RP2350 BSP
+
+- `bsp/rp2350/` - Pico SDK image (`make -C firmware/open-cogs rp2350`,
+  auto-detects `tools/pico-sdk-2.1.1`; prints `COGS-PICO-SKIP` without an
+  SDK). SPI0 @ 24 MHz W5500 transport, PIO0 bus programs with
+  `jmp_pin=GPIO2` late-token guards, Core 0 bus loop / Core 1 service loop.
+- Bus state machines and OE/DIR pins stay disabled unless built with
+  `-DCOGS_CONTINUITY_VERIFIED=1` (requires the DMM continuity record).
+- `COGS_BARRIER()` is a real `dmb` on Arm; `COGS_PIO_LATE_TOKEN`
+  sentinels are counted and discarded; guest wire capability query
+  `COGS_OP_CAPS` ($7F) and stable `COGS_WIRE_ERR_*` codes (GH #86).

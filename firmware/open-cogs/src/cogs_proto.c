@@ -398,3 +398,85 @@ enum cogs_parse_event cogs_proto_feed(cogs_dev_t *dev, uint8_t byte)
         return COGS_EVENT_ERROR_OVERSIZE;
     }
 }
+
+/* ---- Phase 1C ---- */
+int cogs_bus_write_sample(cogs_dev_t *dev, unsigned offset, uint32_t sample)
+{
+    if (sample == COGS_PIO_LATE_TOKEN) {
+        dev->late_write_tokens++;
+        return COGS_ERR_STATE;
+    }
+    return cogs_reg_write(dev, offset, (uint8_t)sample);
+}
+
+uint8_t cogs_wire_error_w5500(int r)
+{
+    if (r >= 0) {
+        return COGS_WIRE_OK;
+    }
+    if (r >= -8) {
+        return (uint8_t)(-r); /* -1..-8 align with COGS_WIRE_ERR_* */
+    }
+    return COGS_WIRE_ERR_UNKNOWN;
+}
+
+uint8_t cogs_wire_error_core(int r)
+{
+    switch (r) {
+    case COGS_OK:
+        return COGS_WIRE_OK;
+    case COGS_ERR_FULL:
+        return COGS_WIRE_ERR_FULL;
+    case COGS_ERR_OVERSIZE:
+    case COGS_ERR_PARAM:
+        return COGS_WIRE_ERR_PARAM;
+    case COGS_ERR_STATE:
+        return COGS_WIRE_ERR_STATE;
+    default:
+        return COGS_WIRE_ERR_UNKNOWN;
+    }
+}
+
+int cogs_c2h_push_frame(cogs_dev_t *dev, uint8_t op, const uint8_t *payload,
+                        uint16_t len)
+{
+    uint16_t i;
+    if (len > COGS_FRAME_MAX_PAYLOAD || (len != 0u && payload == NULL)) {
+        return COGS_ERR_PARAM;
+    }
+    if (cogs_ring_free(&dev->c2h) < (uint32_t)len + COGS_FRAME_HEADER_BYTES) {
+        return COGS_ERR_FULL;
+    }
+    (void)cogs_ring_push(&dev->c2h, op);
+    (void)cogs_ring_push(&dev->c2h, (uint8_t)(len & 0xFFu));
+    (void)cogs_ring_push(&dev->c2h, (uint8_t)(len >> 8));
+    for (i = 0; i < len; i++) {
+        (void)cogs_ring_push(&dev->c2h, payload[i]);
+    }
+    return COGS_OK;
+}
+
+int cogs_proto_service_core_frame(cogs_dev_t *dev)
+{
+    uint8_t p[COGS_CAPS_PAYLOAD_BYTES];
+    uint32_t caps;
+    int r;
+    if (dev->parser.opcode != COGS_OP_CAPS) {
+        return 0;
+    }
+    if (dev->parser.payload_len != 0u) {
+        uint8_t e = COGS_WIRE_ERR_PARAM;
+        r = cogs_c2h_push_frame(dev, COGS_OP_ERROR, &e, 1u);
+        return r == COGS_OK ? 1 : r;
+    }
+    caps = cogs_caps();
+    p[0] = COGS_OPEN_VERSION;
+    p[1] = COGS_OPEN_REG_GENERATION;
+    p[2] = (uint8_t)caps;
+    p[3] = (uint8_t)(caps >> 8);
+    p[4] = (uint8_t)(caps >> 16);
+    p[5] = (uint8_t)(caps >> 24);
+    p[6] = cogs_legacy_caps();
+    r = cogs_c2h_push_frame(dev, COGS_OP_CAPS, p, COGS_CAPS_PAYLOAD_BYTES);
+    return r == COGS_OK ? 1 : r;
+}

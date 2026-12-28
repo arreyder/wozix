@@ -15,7 +15,10 @@ SANFLAGS = -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-fram
 ARM_CPU ?= -mcpu=cortex-m33 -mthumb -mfloat-abi=soft
 ARM_SRCS = src/cogs_proto.c src/cogs_bus_model.c src/cogs_w5500.c
 
-.PHONY: all test test-asan clean pioasm-check arm-check
+.PHONY: all test test-asan clean pioasm-check arm-check rp2350
+
+# Phase 1C RP2350 image (opt-in). Auto-detects the lab's pinned SDK.
+PICO_SDK_PATH ?= $(firstword $(wildcard $(CURDIR)/../../../../tools/pico-sdk-2.1.1 ~/wozix/tools/pico-sdk-2.1.1))
 
 all: $(TESTBIN) $(W5500BIN)
 
@@ -57,6 +60,15 @@ test-asan: | $(BUILD)
 	$(CC) $(CFLAGS) -O1 $(SANFLAGS) -o $(BUILD)/asan_w5500 $(W5500SRCS) $(W5500TEST)
 	ASAN_OPTIONS=detect_leaks=1 ./$(BUILD)/asan_proto
 	ASAN_OPTIONS=detect_leaks=1 ./$(BUILD)/asan_w5500
+
+rp2350:
+ifeq ($(strip $(PICO_SDK_PATH)),)
+	@echo "COGS-PICO-SKIP: PICO_SDK_PATH not set; host tests unaffected"
+else
+	cmake -S bsp/rp2350 -B $(BUILD)/rp2350 -DPICO_SDK_PATH=$(PICO_SDK_PATH)
+	$(MAKE) -C $(BUILD)/rp2350 -j4 open_cogs
+	arm-none-eabi-size $(BUILD)/rp2350/open_cogs.elf
+endif
 
 clean:
 	rm -rf $(BUILD)

@@ -12,6 +12,7 @@
 #include "cogs_bus_model.h"
 #include "cogs_pinmap.h"
 #include "cogs_proto.h"
+#include "cogs_w5500.h"
 
 static int checks_run;
 static int checks_failed;
@@ -571,6 +572,84 @@ static void test_flush_race_stress(void)
            race_errors);
 }
 
+/* ---- A2-4087 Phase 1C ---- */
+static void test_late_token_sentinel(void)
+{
+    static cogs_dev_t dev;
+    uint8_t b;
+    cogs_dev_init(&dev);
+    CHECK(cogs_bus_write_sample(&dev, COGS_REG_DATA, COGS_PIO_LATE_TOKEN) ==
+          COGS_ERR_STATE);
+    CHECK(dev.late_write_tokens == 1u);
+    CHECK(cogs_ring_is_empty(&dev.h2c)); /* garbage never enqueued */
+    CHECK(cogs_bus_write_sample(&dev, COGS_REG_DATA, 0x000000A5u) == COGS_OK);
+    CHECK(cogs_ring_pop(&dev.h2c, &b) == COGS_OK && b == 0xA5u);
+    CHECK(cogs_bus_write_sample(&dev, COGS_REG_CDA, COGS_PIO_LATE_TOKEN) ==
+          COGS_ERR_STATE);
+    CHECK(dev.late_write_tokens == 2u);
+    CHECK(cogs_reg_read(&dev, COGS_REG_CDA) == dev.cda);
+}
+
+static void test_wire_caps_query(void)
+{
+    static cogs_dev_t dev;
+    uint8_t out[16];
+    uint32_t n;
+    cogs_dev_init(&dev);
+    CHECK(cogs_proto_feed(&dev, COGS_OP_CAPS) == COGS_EVENT_NONE);
+    CHECK(cogs_proto_feed(&dev, 0) == COGS_EVENT_NONE);
+    CHECK(cogs_proto_feed(&dev, 0) == COGS_EVENT_FRAME_READY);
+    CHECK(cogs_proto_service_core_frame(&dev) == 1);
+    n = 0;
+    while (n < sizeof(out) && cogs_ring_pop(&dev.c2h, &out[n]) == COGS_OK) {
+        n++;
+    }
+    CHECK(n == 3u + COGS_CAPS_PAYLOAD_BYTES);
+    CHECK(out[0] == COGS_OP_CAPS && out[1] == COGS_CAPS_PAYLOAD_BYTES &&
+          out[2] == 0u);
+    CHECK(out[3] == 0x86u && out[4] == COGS_OPEN_REG_GENERATION);
+    CHECK(((uint32_t)out[5] | ((uint32_t)out[6] << 8) |
+           ((uint32_t)out[7] << 16) | ((uint32_t)out[8] << 24)) ==
+          cogs_caps());
+    CHECK(out[9] == cogs_legacy_caps());
+    /* Malformed request (payload) answers an ERROR frame. */
+    CHECK(cogs_proto_feed(&dev, COGS_OP_CAPS) == COGS_EVENT_NONE);
+    CHECK(cogs_proto_feed(&dev, 1) == COGS_EVENT_NONE);
+    CHECK(cogs_proto_feed(&dev, 0) == COGS_EVENT_NONE);
+    CHECK(cogs_proto_feed(&dev, 0x55) == COGS_EVENT_FRAME_READY);
+    CHECK(cogs_proto_service_core_frame(&dev) == 1);
+    n = 0;
+    while (n < sizeof(out) && cogs_ring_pop(&dev.c2h, &out[n]) == COGS_OK) {
+        n++;
+    }
+    CHECK(n == 4u && out[0] == COGS_OP_ERROR && out[3] == COGS_WIRE_ERR_PARAM);
+    /* Non-core opcode is left to the service layer. */
+    CHECK(cogs_proto_feed(&dev, 0x10) == COGS_EVENT_NONE);
+    CHECK(cogs_proto_feed(&dev, 0) == COGS_EVENT_NONE);
+    CHECK(cogs_proto_feed(&dev, 0) == COGS_EVENT_FRAME_READY);
+    CHECK(cogs_proto_service_core_frame(&dev) == 0);
+    CHECK(cogs_ring_is_empty(&dev.c2h));
+}
+
+static void test_wire_error_mapping(void)
+{
+    CHECK(cogs_wire_error_w5500(5) == COGS_WIRE_OK);
+    CHECK(cogs_wire_error_w5500(COGS_W5500_ERR_PARAM) == COGS_WIRE_ERR_PARAM);
+    CHECK(cogs_wire_error_w5500(COGS_W5500_ERR_SPI) == COGS_WIRE_ERR_SPI);
+    CHECK(cogs_wire_error_w5500(COGS_W5500_ERR_TIMEOUT) ==
+          COGS_WIRE_ERR_TIMEOUT);
+    CHECK(cogs_wire_error_w5500(COGS_W5500_ERR_NOSOCK) == COGS_WIRE_ERR_NOSOCK);
+    CHECK(cogs_wire_error_w5500(COGS_W5500_ERR_STATE) == COGS_WIRE_ERR_STATE);
+    CHECK(cogs_wire_error_w5500(COGS_W5500_ERR_CHIP) == COGS_WIRE_ERR_CHIP);
+    CHECK(cogs_wire_error_w5500(COGS_W5500_ERR_LINK) == COGS_WIRE_ERR_LINK);
+    CHECK(cogs_wire_error_w5500(COGS_W5500_ERR_STALE) == COGS_WIRE_ERR_STALE);
+    CHECK(cogs_wire_error_w5500(-99) == COGS_WIRE_ERR_UNKNOWN);
+    CHECK(cogs_wire_error_core(COGS_ERR_FULL) == COGS_WIRE_ERR_FULL);
+    CHECK(cogs_wire_error_core(COGS_ERR_OVERSIZE) == COGS_WIRE_ERR_PARAM);
+    CHECK(cogs_wire_error_core(COGS_ERR_STATE) == COGS_WIRE_ERR_STATE);
+    CHECK(cogs_wire_error_core(-42) == COGS_WIRE_ERR_UNKNOWN);
+}
+
 int main(void)
 {
     test_pinmap_contract();
@@ -586,6 +665,9 @@ int main(void)
     test_paired_flush_semantics();
     test_full_ring_flush_liveness();
     test_flush_race_stress();
+    test_late_token_sentinel();
+    test_wire_caps_query();
+    test_wire_error_mapping();
     printf("open-cogs proto tests: %d checks, %d failed\n", checks_run,
            checks_failed);
     if (checks_failed == 0) {
