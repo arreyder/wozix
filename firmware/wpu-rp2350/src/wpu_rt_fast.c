@@ -129,10 +129,20 @@ void wpu_rt_fast_idle_cleanup(wpu_a2pico2_slot1_fast_t *f)
  * result_gen never publishes output (worker generation gate). */
 static void rt_reconcile_gens(wpu_a2pico2_slot1_fast_t *f)
 {
+    /* A2-4002 FW-08: reconcile strictly against the per-job snapshot
+     * taken at handoff (w_rt_reset_gen/w_rt_cancel_gen), never the
+     * live rt_reset_gen/rt_cancel_gen counters. An abort landing
+     * after s1f_try_handoff() targets this in-flight job, not a
+     * predecessor: consuming it here would advance rt_seen_* past
+     * it and then execute the already-aborted command, resurrecting
+     * load/exec state that the next job would never clean up. The
+     * in-flight job's result is discarded by the worker generation
+     * gate, and the next job's snapshot includes the abort, so
+     * reconciliation happens exactly once, before the next job. */
     uint32_t cur_reset =
-        __atomic_load_n(&f->rt_reset_gen, __ATOMIC_ACQUIRE);
+        __atomic_load_n(&f->w_rt_reset_gen, __ATOMIC_ACQUIRE);
     uint32_t cur_cancel =
-        __atomic_load_n(&f->rt_cancel_gen, __ATOMIC_ACQUIRE);
+        __atomic_load_n(&f->w_rt_cancel_gen, __ATOMIC_ACQUIRE);
 
     if (cur_reset != f->rt_seen_reset_gen) {
         wpu_rt_fast_on_reset(f);
@@ -142,8 +152,7 @@ static void rt_reconcile_gens(wpu_a2pico2_slot1_fast_t *f)
     }
     if (cur_cancel != f->rt_seen_cancel_gen) {
         wpu_rt_fast_idle_cleanup(f);
-        f->rt_seen_cancel_gen =
-            __atomic_load_n(&f->rt_cancel_gen, __ATOMIC_ACQUIRE);
+        f->rt_seen_cancel_gen = cur_cancel;
     }
 }
 

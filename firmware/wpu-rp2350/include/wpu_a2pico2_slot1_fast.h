@@ -295,8 +295,16 @@ typedef struct {
      * staging and arena bytes are lazily overwritten, never memset
      * on the bus path. abort_status is set by CTRL.CANCEL while
      * BUSY and consumed by s1f_apply_abort (0 = plain reset). */
-    uint8_t abort_status;
+    volatile uint8_t abort_status;
     uint8_t w_rt;
+    /* A2-4002 FW-08: per-job snapshot of rt_reset_gen/rt_cancel_gen
+     * taken by Core 1 in s1f_try_handoff() before the job_gen
+     * release-store. Core 0 reconciles rt_seen_* strictly against
+     * these values, never against the live counters, so an abort
+     * of the in-flight job itself is never swallowed by its own
+     * rt_reconcile_gens() pass. */
+    volatile uint32_t w_rt_reset_gen;
+    volatile uint32_t w_rt_cancel_gen;
     uint32_t rt_gen;
     wpu_rt_slot_t rt_slots[WPU_RT_MAX_MODULES];
     uint32_t rt_evict_cursor;

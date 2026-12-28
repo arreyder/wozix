@@ -716,6 +716,63 @@ static void test_abort_races_and_stale_output(void)
                        (const uint8_t *)"AAAA", 4, &result, NULL, NULL);
     CHECK(code == WPU_RT_ERR_NO_MODULE);
 
+    /* A2-4002 FW-09: irq_abort bumps rt_reset_gen directly, with
+     * no poll/apply needed, so a reset preempting s1f_apply_abort
+     * can never be wiped. A CTRL.CANCEL written after the pending
+     * hardware reset must not resurrect module state: the next
+     * EXEC reconciles the reset (module gone). */
+    {
+        uint32_t g0 = f.rt_reset_gen;
+
+        CHECK(rt_load(&f, img, img_len, 0xA270u, 4096u) == WPU_S1F_ERR_OK);
+        rt_stage(&f, WPU_S1F_OP_RT_EXEC, payload, 12);
+        wpu_a2pico2_slot1_fast_irq_abort(&f);
+        CHECK(f.rt_reset_gen == g0 + 1u);
+        wpu_a2pico2_slot1_fast_write(&f, WPU_S1F_REG_CTRL,
+                                     WPU_S1F_CTRL_CANCEL);
+        wpu_a2pico2_slot1_fast_poll(&f);
+        drive_quiet(&f);
+        CHECK(f.abort_pending == 0u);
+        CHECK(f.rt_reset_gen > g0);
+        code = rt_exec_hdr(&f, WPU_S1F_OP_RT_EXEC, 0xA270u, 4, 0,
+                           (const uint8_t *)"AAAA", 4, &result, NULL,
+                           NULL);
+        CHECK(code == WPU_RT_ERR_NO_MODULE);
+    }
+
+    /* A2-4002 FW-08: rt_reconcile_gens() must reconcile strictly
+     * against the per-job handoff snapshot, never the live
+     * counters. White-box: bump the live rt_reset_gen after the
+     * snapshot (an abort of the in-flight job itself); a direct
+     * exec must execute against the stale snapshot without
+     * swallowing the bump into rt_seen_*, and the next bus job
+     * (fresh snapshot) reconciles the reset away. */
+    {
+        uint32_t snap_reset, seen_reset;
+
+        CHECK(rt_load(&f, img, img_len, 0xA270u, 4096u) == WPU_S1F_ERR_OK);
+        snap_reset = f.w_rt_reset_gen;
+        seen_reset = f.rt_seen_reset_gen;
+        CHECK(snap_reset == f.rt_reset_gen);
+        CHECK(seen_reset == snap_reset);
+        f.rt_reset_gen = snap_reset + 1u; /* post-snapshot abort */
+        wr32(payload, 0xA272u);
+        wr16(payload + 4, 16u);
+        wr16(payload + 6, 0u);
+        CHECK(wpu_rt_fast_exec(&f, WPU_S1F_OP_RT_LOAD_BEGIN, payload,
+                               6) == WPU_S1F_ERR_OK);
+        CHECK(f.rt_load_active == 1u);
+        CHECK(f.rt_seen_reset_gen == seen_reset); /* not swallowed */
+        CHECK(rt_cmd(&f, WPU_S1F_OP_RT_LOAD_ABORT, NULL, 0, NULL, NULL,
+                     NULL) == WPU_S1F_ERR_OK);
+        CHECK(f.rt_seen_reset_gen == snap_reset + 1u);
+        CHECK(f.rt_load_active == 0u);
+        code = rt_exec_hdr(&f, WPU_S1F_OP_RT_EXEC, 0xA270u, 4, 0,
+                           (const uint8_t *)"AAAA", 4, &result, NULL,
+                           NULL);
+        CHECK(code == WPU_RT_ERR_NO_MODULE);
+    }
+
     /* FW-02a: EXEC_CHUNK after a reset-aborted EXEC_BEGIN fails
      * BAD_STATE (session reconciled away), never a bad slot index. */
     CHECK(rt_load(&f, img, img_len, 0xA270u, 4096u) == WPU_S1F_ERR_OK);

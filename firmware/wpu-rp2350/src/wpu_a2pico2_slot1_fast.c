@@ -148,6 +148,20 @@ static void s1f_rt_request_cancel(wpu_a2pico2_slot1_fast_t *f)
 /* Apply an abort in the context that owns publication. */
 static void s1f_apply_abort(wpu_a2pico2_slot1_fast_t *f)
 {
+    uint8_t st;
+
+    /* A2-4002 FW-09: consume the mailbox up front, in this order.
+     * Clear abort_pending FIRST (atomic exchange, not a store at
+     * the end): a hardware-reset IRQ preempting below re-sets
+     * abort_pending=1 and bumps rt_reset_gen directly, and that
+     * newer pending request must survive this pass for the next
+     * poll, never be wiped by a trailing clear. Then consume
+     * abort_status exactly once via atomic exchange, so the
+     * cancel-vs-reset classification and the published STATUS
+     * both use the single consumed value. */
+    (void)__atomic_exchange_n(&f->abort_pending, 0u, __ATOMIC_ACQ_REL);
+    st = __atomic_exchange_n(&f->abort_status, (uint8_t)0u,
+                             __ATOMIC_ACQ_REL);
     /* Invalidate Core-0 stream contexts by generation tag before
      * dropping the Core-1 shadow: an UPDATE in flight on Core 0
      * may be partially absorbed, but its tag no longer matches. */
@@ -159,16 +173,17 @@ static void s1f_apply_abort(wpu_a2pico2_slot1_fast_t *f)
      * (RFC section 3.4.3). Both are now requests reconciled by
      * Core 0 (wpu_rt_fast_on_reset / idle_cleanup semantics run
      * on the worker), never direct Core-1 mutation. */
-    if (f->abort_status != 0u)
+    if (st != 0u) {
         s1f_rt_request_cancel(f);
-    else
+        f->status = st;
+    } else {
         s1f_rt_request_reset(f);
-    if (f->abort_status != 0u) {
-        f->status = f->abort_status;
-        f->abort_status = 0;
     }
     f->resets++;
-    __atomic_store_n(&f->abort_pending, 0u, __ATOMIC_RELEASE);
+    /* No trailing abort_pending clear (FW-09): pending was consumed
+     * at entry, so an IRQ that preempted this pass stays pending
+     * for the next poll and its rt_reset_gen bump (made directly
+     * in the ISR) is never lost. */
 }
 
 static void s1f_fail(wpu_a2pico2_slot1_fast_t *f, uint8_t code)
@@ -211,6 +226,16 @@ static void s1f_try_handoff(wpu_a2pico2_slot1_fast_t *f)
     __atomic_store_n(&f->bank_op[bank], f->pending_op, __ATOMIC_RELAXED);
     __atomic_store_n(&f->bank_len[bank], f->pending_len, __ATOMIC_RELAXED);
     __atomic_store_n(&f->bank_assigned_gen[bank], gen, __ATOMIC_RELAXED);
+    /* A2-4002 FW-08: snapshot the RT abort generations for this job
+     * before the job_gen release-store publishes the handoff. The
+     * worker reconciles only against this snapshot; an abort after
+     * this point belongs to the next job's snapshot. */
+    __atomic_store_n(&f->w_rt_reset_gen,
+                     __atomic_load_n(&f->rt_reset_gen, __ATOMIC_ACQUIRE),
+                     __ATOMIC_RELAXED);
+    __atomic_store_n(&f->w_rt_cancel_gen,
+                     __atomic_load_n(&f->rt_cancel_gen, __ATOMIC_ACQUIRE),
+                     __ATOMIC_RELAXED);
     __sync_synchronize();
     __atomic_store_n(&f->job_gen, gen, __ATOMIC_RELEASE);
     f->pending_start = 0;
@@ -723,6 +748,13 @@ void wpu_a2pico2_slot1_fast_irq_abort(wpu_a2pico2_slot1_fast_t *f)
     if (f == NULL)
         return;
     (void)s1f_gen_bump(f);
+    /* A2-4002 FW-09: bump the RT reset generation directly here --
+     * a single lock-free atomic increment -- so the reset is
+     * recorded even if this ISR preempts s1f_apply_abort() between
+     * its mailbox consumption and its rt request: the next job's
+     * handoff snapshot will include this bump and reset will
+     * dominate any cancel consumed by that pass. */
+    s1f_rt_request_reset(f);
     /* A2-4001 FW-04: a hardware reset must classify as plain reset
      * even if CTRL.CANCEL queued abort_status meanwhile; clear it
      * (release-ordered before abort_pending) so s1f_apply_abort
@@ -785,7 +817,8 @@ void wpu_a2pico2_slot1_fast_write(wpu_a2pico2_slot1_fast_t *f, unsigned reg,
     case WPU_S1F_REG_CTRL:
         f->last_ctrl = val;
         if ((val & WPU_S1F_CTRL_RESET) != 0u) {
-            f->abort_status = 0;
+            __atomic_store_n(&f->abort_status, (uint8_t)0u,
+                             __ATOMIC_RELEASE);
             (void)s1f_gen_bump(f);
             s1f_apply_abort(f);
         } else if ((val & WPU_S1F_CTRL_CANCEL) != 0u) {
@@ -794,10 +827,42 @@ void wpu_a2pico2_slot1_fast_write(wpu_a2pico2_slot1_fast_t *f, unsigned reg,
              * point as ERR|CANCELLED, modules preserved. Idle:
              * RT_CANCEL-equivalent cleanup published DONE|OK. */
             if (f->computing) {
-                f->abort_status =
-                    (uint8_t)(WPU_S1F_STATUS_ERR | WPU_RT_ERR_CANCELLED);
-                (void)s1f_gen_bump(f);
-                __atomic_store_n(&f->abort_pending, 1u, __ATOMIC_RELEASE);
+                /* A2-4002 FW-09: claim the cancel slot with a CAS
+                 * 0 -> ERR|CANCELLED, and never queue a cancel over
+                 * an already-pending hardware reset. If the IRQ
+                 * already set abort_pending, the reset wins and
+                 * poll applies it; if the CAS loses to a queued
+                 * cancel status, that cancel is already pending
+                 * via abort_pending and is not overwritten. */
+                uint8_t cur = __atomic_load_n(&f->abort_status,
+                                              __ATOMIC_ACQUIRE);
+                if (__atomic_load_n(&f->abort_pending,
+                                    __ATOMIC_ACQUIRE) == 0u) {
+                    if (cur == 0u &&
+                        !__atomic_compare_exchange_n(
+                            &f->abort_status, &cur,
+                            (uint8_t)(WPU_S1F_STATUS_ERR |
+                                      WPU_RT_ERR_CANCELLED),
+                            0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                        /* Lost the race; cur now holds the winner's
+                         * status (a queued cancel or an IRQ-driven
+                         * plain reset). Queue the abort below only
+                         * when a cancel status ended up stored. */
+                        if (cur == 0u ||
+                            __atomic_load_n(&f->abort_pending,
+                                            __ATOMIC_ACQUIRE) != 0u ||
+                            __atomic_load_n(&f->abort_status,
+                                            __ATOMIC_ACQUIRE) == 0u)
+                            cur = 0u;
+                    }
+                    if (cur != 0u ||
+                        __atomic_load_n(&f->abort_status,
+                                        __ATOMIC_ACQUIRE) != 0u) {
+                        (void)s1f_gen_bump(f);
+                        __atomic_store_n(&f->abort_pending, 1u,
+                                         __ATOMIC_RELEASE);
+                    }
+                }
             } else {
                 /* FW-02: request Core-0 reconciliation; clear only
                  * the Core-1-visible output fields here. */
