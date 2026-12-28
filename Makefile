@@ -159,7 +159,7 @@ MAUX_SDK_C := fileio osmaperrno fdstat fdops envinit getenv env proc spawn_alloc
 # cc65 would not compile them. cogsctl is LLVM-only for the same reason.
 # A2-1397 adds the shared session opener and the resolver's CoGS backend;
 # random.c is dual (its card half is #ifdef __clang__, software half cc65).
-MAUX_LLVM_ONLY_C := cogs_port cogs_open resolve_cogs cogs_sha
+MAUX_LLVM_ONLY_C := cogs_port cogs_open resolve_cogs cogs_sha pthread
 MAUX_CC65_INC := -I sdk/maux/include
 MAUX_LLVM_INC := -I sdk/maux/include/llvm -I sdk/maux/include
 $(MAUX_SDK)/maux.lib: $(MAUX_SDK_SRC) Makefile
@@ -194,7 +194,8 @@ $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o $(MAUX_SDK)/crt0-lc.o &: $(MAUX_SDK_SRC
 	$(LLVM)/mos-common-clang $(MAUX_LLVM_CFLAGS) -Oz -ffunction-sections -fdata-sections -c -o $(MAUX_SDK)/llvm/ministdio.o sdk/maux/llvm-mos/ministdio.c
 	$(LLVM)/mos-common-clang $(MAUX_LLVM_CFLAGS) -Oz -ffunction-sections -fdata-sections -DOUT_BUF_SIZE=64u -c -o $(MAUX_SDK)/llvm/ministdio64.o sdk/maux/llvm-mos/ministdio.c
 	$(LLVM)/mos-common-clang $(MAUX_LLVM_CFLAGS) -c -o $(MAUX_SDK)/llvm/crc16.o sdk/maux/llvm-mos/crc16.s
-	$(LLVM)/llvm-ar rcsD $(MAUX_SDK)/libmaux.a.tmp $(MAUX_SDK)/llvm/rw.o $(MAUX_SDK)/llvm/ministdio.o $(MAUX_SDK)/llvm/crc16.o $(addprefix $(MAUX_SDK)/llvm/,$(addsuffix .o,$(MAUX_SDK_C) $(MAUX_LLVM_ONLY_C)))
+	$(LLVM)/mos-common-clang $(MAUX_LLVM_CFLAGS) -c -o $(MAUX_SDK)/llvm/pthread_switch.o sdk/maux/common/pthread_switch.s
+	$(LLVM)/llvm-ar rcsD $(MAUX_SDK)/libmaux.a.tmp $(MAUX_SDK)/llvm/rw.o $(MAUX_SDK)/llvm/ministdio.o $(MAUX_SDK)/llvm/crc16.o $(MAUX_SDK)/llvm/pthread_switch.o $(addprefix $(MAUX_SDK)/llvm/,$(addsuffix .o,$(MAUX_SDK_C) $(MAUX_LLVM_ONLY_C)))
 	mv $(MAUX_SDK)/libmaux.a.tmp $(MAUX_SDK)/libmaux.a
 
 .PHONY: maux-sdk maux-apps maux-unix shabench difftest compat packages
@@ -228,6 +229,18 @@ $(BIN)/maux-llvm/httpd.bin: apps/maux/httpd.c apps/maux/httpd_core.h $(MAUX_APP_
 	bid=$$($(MAUX_LC_BID) --flags "MAUX_NOSTDIO=1 MAUX_LC=1 -mcpu=mos65c02 -Oz -fno-inline -DHTTPD_USE_LC"); \
 	MAUX_NOSTDIO=1 MAUX_LC=1 $(MAUX_LLVM) -Oz -fno-inline -DHTTPD_USE_LC -Wl,--defsym=__maux_lc_build_id=0x$$bid -Wl,-Map=$(@:.bin=.map) -o $@ $<
 $(BIN)/maux-llvm/rgrep.bin: apps/maux/rgrep.c $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
+	@mkdir -p $(@D)
+	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ $<
+$(BIN)/maux-llvm/pthreadtest.bin: tests/guest/pthread_test.c $(MAUX_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
+	@mkdir -p $(@D)
+	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ $<
+$(BIN)/maux-llvm/pthreadconsumer.bin: tests/guest/pthread_consumer.c $(MAUX_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
+	@mkdir -p $(@D)
+	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ $<
+$(BIN)/maux-llvm/pthreadconsumersm.bin: tests/guest/pthread_consumer.c $(MAUX_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
+	@mkdir -p $(@D)
+	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -DPT_STATE_MACHINE -Wl,-Map=$(@:.bin=.map) -o $@ $<
+$(BIN)/maux-llvm/pthreadirqtest.bin: tests/guest/pthread_irq_test.c $(MAUX_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)
 	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ $<
 NETD_SRC := apps/maux/netd
