@@ -443,6 +443,11 @@ $(BIN)/maux-llvm/stty.bin $(BIN)/maux-llvm/getty.bin $(BIN)/maux-llvm/who.bin $(
 .PHONY: classic-tools
 classic-tools: $(addprefix $(BIN)/maux-llvm/,$(addsuffix .bin,stty mem peek poke getty a2mux who w login su passwd chpasswd credtest sesstest settime resvtest lattest write wall mesg)) ## Classic //e tools (A2-876)
 
+# A2-4083: spinning 3D cube demo (gh#93 Lane B), strictly apps/maux Slice 1.
+$(BIN)/maux-llvm/wozcube.bin: apps/maux/wozcube.c apps/maux/wozcube_core.h apps/maux/wozcube_geom.h apps/maux/wozcube_ascii.h $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
+	@mkdir -p $(@D)
+	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ $<
+
 # A2-666: the remote-display apps link libx11-lite directly (it is not in the SDK).
 X11_SRC := os/maux/x11/x11_proto.c os/maux/x11/x11_client.c
 $(BIN)/maux-llvm/xhello.bin: apps/maux/xhello.c $(MAUX_APP_HDRS) os/maux/x11/x11_proto.h os/maux/x11/x11_client.h $(X11_SRC) \
