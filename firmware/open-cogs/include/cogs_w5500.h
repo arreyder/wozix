@@ -72,6 +72,10 @@ typedef struct {
 
 #define COGS_W5500_MODE_TCP 0x01u
 #define COGS_W5500_MODE_UDP 0x02u
+/* UDP socket open/status is supported, but UDP send/recv is deferred to
+ * Phase 2: cogs_w5500_send()/recv() reject UDP with COGS_W5500_ERR_STATE
+ * until sendto/recvfrom program Sn_DIPR/Sn_DPORT and handle the W5500
+ * 8-byte UDP RX header ([src_ip:4][src_port:2][len:2]). */
 
 #define COGS_W5500_CR_OPEN 0x01u
 #define COGS_W5500_CR_LISTEN 0x02u
@@ -106,11 +110,17 @@ _Static_assert((COGS_W5500_BUF_BYTES & (COGS_W5500_BUF_BYTES - 1u)) == 0,
 /* Bounds on every busy-wait (no unbounded spins). */
 #define COGS_W5500_CMD_SPINS 64u
 #define COGS_W5500_RESET_SPINS 64u
-#define COGS_W5500_SEND_SPINS 64u
+#ifndef COGS_W5500_SEND_SPINS
+#define COGS_W5500_SEND_SPINS 1000u /* ~1 s with delay hook below */
+#endif
 #define COGS_W5500_STABLE_READS 4u
-/* Platform delay_us hook values; host mock needs no real sleep. */
+/* Platform delay_us hook values; host mock needs no real sleep. The
+ * SEND budget is overridable before include for BSP/silicon bring-up;
+ * defaults allow ms-scale peer-ACK RTT or ARP resolution (~1 s). */
 #define COGS_W5500_RESET_DELAY_US 1000u
-#define COGS_W5500_SEND_DELAY_US 1u
+#ifndef COGS_W5500_SEND_DELAY_US
+#define COGS_W5500_SEND_DELAY_US 1000u
+#endif
 
 /* Results: >= 0 success/byte counts, negative errors. */
 #define COGS_W5500_OK 0
@@ -133,6 +143,7 @@ typedef struct {
 typedef struct {
     bool in_use;
     uint8_t mode;
+    bool send_inflight; /* CR_SEND issued; blocks overlapping SEND */
 } cogs_w5500_sock;
 
 typedef struct {
@@ -172,9 +183,13 @@ int cogs_w5500_connect(cogs_w5500_t *w, int s, const uint8_t ip[4],
                        uint16_t port);
 int cogs_w5500_status(cogs_w5500_t *w, int s); /* Sn_SR or error */
 int cogs_w5500_send(cogs_w5500_t *w, int s, const uint8_t *buf,
-                    uint16_t len); /* bytes queued; 0 = backpressure;
-                                      clears/polls Sn_IR SEND_OK/TIMEOUT,
-                                      ERR_TIMEOUT on ARP/send timeout */
+                    uint16_t len); /* TCP only; bytes queued; 0 =
+                                      backpressure; clears/polls Sn_IR
+                                      SEND_OK/TIMEOUT with the configurable
+                                      SEND_SPINS/SEND_DELAY_US budget;
+                                      ERR_TIMEOUT on ARP/send timeout;
+                                      a timed-out send stays in flight and
+                                      is polled before any retry CR_SEND */
 int cogs_w5500_recv(cogs_w5500_t *w, int s, uint8_t *buf,
                     uint16_t len); /* bytes read; 0 = nothing pending */
 int cogs_w5500_close(cogs_w5500_t *w, int s); /* also cancel */

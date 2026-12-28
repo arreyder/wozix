@@ -321,7 +321,10 @@ int cogs_reg_write(cogs_dev_t *dev, unsigned offset, uint8_t value)
             dev->sync++;
         }
         if ((value & COGS_CONTROL_FLUSH_C2H) != 0) {
-            cogs_ring_flush_request(&dev->c2h);
+            /* The bus core handling this register write is the sole
+             * consumer of c2h, so apply the flush synchronously and
+             * release a full ring's physical tail immediately. */
+            cogs_ring_flush(&dev->c2h);
         }
         if ((value & COGS_CONTROL_SOFT_RESET) != 0) {
             cogs_dev_reset(dev);

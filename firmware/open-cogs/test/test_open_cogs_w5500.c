@@ -38,6 +38,12 @@ typedef struct {
     bool bad_version;
     bool bad_fsr;
     bool send_timeout; /* raise Sn_IR TIMEOUT instead of SEND_OK */
+    bool send_never; /* CR_SEND leaves Sn_IR clear indefinitely */
+    unsigned send_delay_polls; /* Sn_IR reads before deferred completion */
+    bool send_pending;
+    unsigned send_pending_s;
+    unsigned send_pending_polls;
+    unsigned send_cmds; /* CR_SEND commands accepted by the mock */
     int fail_after; /* frames until a transport fault; <0 = never */
     unsigned frames;
     unsigned bad_frames; /* OM!=0, bad BSB, or buffer frame past end */
@@ -65,6 +71,8 @@ static void mock_chip_reset(void)
     if (mock.rst_stuck) {
         mock.common[COGS_W5500_MR] = COGS_W5500_MR_RST;
     }
+    mock.send_pending = false;
+    mock.send_pending_polls = 0;
 }
 
 static void mock_init(void)
@@ -116,11 +124,22 @@ static void mock_cmd(unsigned s, uint8_t cmd)
         r[COGS_W5500_SN_SR] = COGS_W5500_SR_CLOSED;
         break;
     case COGS_W5500_CR_SEND:
+        mock.send_cmds++;
         if (!mock.hold_tx) {
             mock_tx_drain(s);
         }
-        r[COGS_W5500_SN_IR] |= mock.send_timeout ? COGS_W5500_SN_IR_TIMEOUT
-                                                 : COGS_W5500_SN_IR_SEND_OK;
+        if (mock.send_never) {
+            break;
+        }
+        if (mock.send_delay_polls > 0) {
+            mock.send_pending = true;
+            mock.send_pending_s = s;
+            mock.send_pending_polls = mock.send_delay_polls;
+        } else {
+            r[COGS_W5500_SN_IR] |= mock.send_timeout
+                                       ? COGS_W5500_SN_IR_TIMEOUT
+                                       : COGS_W5500_SN_IR_SEND_OK;
+        }
         break;
     default:
         break;
@@ -132,6 +151,16 @@ static uint8_t mock_rd_sreg(unsigned s, uint16_t a)
 {
     uint8_t *r = mock.sreg[s];
     uint16_t v;
+    if (a == COGS_W5500_SN_IR && mock.send_pending &&
+        mock.send_pending_s == s && mock.send_pending_polls > 0) {
+        mock.send_pending_polls--;
+        if (mock.send_pending_polls == 0) {
+            r[COGS_W5500_SN_IR] |= mock.send_timeout
+                                       ? COGS_W5500_SN_IR_TIMEOUT
+                                       : COGS_W5500_SN_IR_SEND_OK;
+            mock.send_pending = false;
+        }
+    }
     switch (a) {
     case COGS_W5500_SN_TX_FSR:
     case COGS_W5500_SN_TX_FSR + 1:
@@ -262,6 +291,8 @@ static void mock_inject(unsigned s, const uint8_t *d, uint16_t n)
 static const cogs_w5500_spi_ops ops = {NULL, mock_frame, NULL, NULL};
 static const cogs_w5500_spi_ops ops_hw = {NULL, mock_frame, mock_hw_reset,
                                          mock_delay};
+static const cogs_w5500_spi_ops ops_delay = {NULL, mock_frame, NULL,
+                                             mock_delay};
 static const cogs_w5500_netcfg cfg = {
     {0x02, 0xA2, 0xC0, 0x65, 0x00, 0x01}, {203, 0, 113, 50},
     {255, 255, 255, 0}, {203, 0, 113, 1}};
@@ -416,6 +447,10 @@ static void test_exhaustion_and_malformed(void)
         CHECK(s[i] == (int)i);
         CHECK(cogs_w5500_status(&w, s[i]) == COGS_W5500_SR_UDP);
     }
+    /* UDP framing (sendto/recvfrom headers + Sn_DIPR/Sn_DPORT) is
+     * deferred to Phase 2; UDP xfer fails closed with ERR_STATE. */
+    CHECK(cogs_w5500_send(&w, s[0], &b, 1) == COGS_W5500_ERR_STATE);
+    CHECK(cogs_w5500_recv(&w, s[0], &b, 1) == COGS_W5500_ERR_STATE);
     CHECK(cogs_w5500_socket(&w, COGS_W5500_MODE_TCP, 7000) ==
           COGS_W5500_ERR_NOSOCK);
     CHECK(cogs_w5500_close(&w, s[2]) == COGS_W5500_OK);
@@ -441,7 +476,8 @@ static void test_exhaustion_and_malformed(void)
     CHECK(cogs_w5500_close(&w, 1) == COGS_W5500_ERR_STATE); /* double */
     CHECK(cogs_w5500_status(&w, 1) == COGS_W5500_ERR_STATE);
     /* Malformed chip readings + stuck command register. */
-    int t = cogs_w5500_socket(&w, COGS_W5500_MODE_UDP, 9);
+    int t = open_tcp();
+    CHECK(t == 0);
     mock.bad_fsr = true;
     CHECK(cogs_w5500_send(&w, t, &b, 1) == COGS_W5500_ERR_CHIP);
     mock.bad_fsr = false;
@@ -456,7 +492,7 @@ static void test_exhaustion_and_malformed(void)
 static void test_send_completion(void)
 {
     mock_init();
-    CHECK(cogs_w5500_init(&w, &ops, &cfg) == COGS_W5500_OK);
+    CHECK(cogs_w5500_init(&w, &ops_delay, &cfg) == COGS_W5500_OK);
     int s = open_tcp();
     CHECK(s == 0);
     fill(big, 16, 42);
@@ -468,7 +504,33 @@ static void test_send_completion(void)
     mock.send_timeout = false;
     CHECK(cogs_w5500_send(&w, s, big, 16) == 16);
     CHECK(mock.sreg[0][COGS_W5500_SN_IR] == 0u);
-    CHECK(mock.ir_clears >= 3u);
+    /* Delayed SEND_OK must exercise the multi-poll delay_us hook. */
+    mock.send_delay_polls = 3;
+    unsigned before_delay = mock.delay_calls;
+    fill(big, 20, 43);
+    CHECK(cogs_w5500_send(&w, s, big, 20) == 20);
+    CHECK(mock.delay_calls >= before_delay + 2u);
+    CHECK(mock.sreg[0][COGS_W5500_SN_IR] == 0u);
+    CHECK(mock.send_cmds == 3u);
+    mock.send_delay_polls = 0;
+    /* Spin-exhaustion timeout leaves SEND in flight: a retry must poll
+     * Sn_IR and must not issue an overlapping CR_SEND. */
+    mock.send_never = true;
+    unsigned sends_before = mock.send_cmds;
+    CHECK(cogs_w5500_send(&w, s, big, 8) == COGS_W5500_ERR_TIMEOUT);
+    CHECK(mock.send_cmds == sends_before + 1u);
+    CHECK(cogs_w5500_send(&w, s, big, 8) == COGS_W5500_ERR_TIMEOUT);
+    CHECK(mock.send_cmds == sends_before + 1u);
+    /* Once the chip finally reports SEND_OK, the next call resolves the
+     * in-flight send and transmits normally. */
+    mock.send_never = false;
+    mock.send_pending = true;
+    mock.send_pending_s = (unsigned)s;
+    mock.send_pending_polls = 1;
+    CHECK(cogs_w5500_send(&w, s, big, 8) == 8);
+    CHECK(mock.send_cmds == sends_before + 2u);
+    CHECK(mock.sreg[0][COGS_W5500_SN_IR] == 0u);
+    CHECK(mock.ir_clears >= 5u);
     CHECK(mock.bad_frames == 0u);
 }
 

@@ -139,6 +139,13 @@ int cogs_ring_peek(const cogs_ring_t *ring, uint8_t *byte_out);
 void cogs_ring_flush(cogs_ring_t *ring); /* request + apply (consumer/single context) */
 void cogs_ring_flush_request(cogs_ring_t *ring); /* any core; single requester */
 bool cogs_ring_flush_pending(const cogs_ring_t *ring);
+/* Consumer looping contract: call cogs_ring_pop() or
+ * cogs_ring_consumer_sync() unconditionally, never guarded behind
+ * !cogs_ring_is_empty(). After a flush request on a full ring,
+ * cogs_ring_is_empty()/cogs_ring_count() show the logical post-flush
+ * view while cogs_ring_is_full()/cogs_ring_free() still reflect
+ * physical occupancy until the consumer syncs; gating pop on
+ * !is_empty would leave the producer permanently full. */
 void cogs_ring_consumer_sync(cogs_ring_t *ring); /* consumer side only */
 
 /* Frame parser states for [op][len_lo][len_hi][payload] on H2C. */

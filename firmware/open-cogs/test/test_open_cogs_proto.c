@@ -408,6 +408,25 @@ static void test_paired_flush_semantics(void)
     CHECK(cogs_ring_pop(&ring, &b) == COGS_OK && b == 2);
     CHECK(cogs_ring_pop(&ring, &b) == COGS_ERR_EMPTY);
 
+    /* Full-ring flush-and-repush: logical is_empty() flips immediately,
+     * but physical tail is released only when the consumer calls
+     * pop()/consumer_sync() unconditionally (never gated on
+     * !is_empty()). */
+    cogs_ring_init(&ring, st, sizeof(st));
+    for (unsigned i = 0; i < sizeof(st); i++) {
+        CHECK(cogs_ring_push(&ring, (uint8_t)(i + 1u)) == COGS_OK);
+    }
+    CHECK(cogs_ring_is_full(&ring));
+    cogs_ring_flush_request(&ring);
+    CHECK(cogs_ring_is_empty(&ring));
+    CHECK(cogs_ring_is_full(&ring)); /* physical tail not synced yet */
+    CHECK(cogs_ring_push(&ring, 0x99) == COGS_ERR_FULL);
+    CHECK(cogs_ring_pop(&ring, &b) == COGS_ERR_EMPTY); /* syncs flush */
+    CHECK(!cogs_ring_flush_pending(&ring));
+    CHECK(!cogs_ring_is_full(&ring));
+    CHECK(cogs_ring_push(&ring, 0x99) == COGS_OK);
+    CHECK(cogs_ring_pop(&ring, &b) == COGS_OK && b == 0x99);
+
     /* Device reset: generation paired with the bus-core ack. */
     static cogs_dev_t dev;
     cogs_dev_init(&dev);
@@ -452,6 +471,34 @@ static void *race_requester(void *arg)
         }
     }
     return NULL;
+}
+
+static void test_full_ring_flush_liveness(void)
+{
+    static cogs_dev_t dev;
+    uint8_t b = 0;
+    cogs_dev_init(&dev);
+    bool filled = true;
+    for (uint32_t i = 0; i < COGS_C2H_FIFO_BYTES; i++) {
+        if (cogs_ring_push(&dev.c2h, (uint8_t)i) != COGS_OK) {
+            filled = false;
+        }
+    }
+    CHECK(filled);
+    CHECK(cogs_ring_is_full(&dev.c2h));
+    CHECK(cogs_ring_count(&dev.c2h) == COGS_C2H_FIFO_BYTES);
+    uint32_t gen0 = dev.generation;
+    /* FLUSH_C2H is handled by the sole c2h consumer (bus core), so a
+     * full ring must release physical tail and accept a new push. */
+    CHECK(cogs_reg_write(&dev, COGS_REG_CONTROL,
+                         COGS_CONTROL_FLUSH_C2H) == COGS_OK);
+    CHECK(cogs_ring_is_empty(&dev.c2h));
+    CHECK(!cogs_ring_is_full(&dev.c2h));
+    CHECK(cogs_ring_count(&dev.c2h) == 0u);
+    CHECK(!cogs_ring_flush_pending(&dev.c2h));
+    CHECK(cogs_ring_push(&dev.c2h, 0xA5) == COGS_OK);
+    CHECK(cogs_ring_pop(&dev.c2h, &b) == COGS_OK && b == 0xA5);
+    CHECK(dev.generation == gen0);
 }
 
 static void test_flush_race_stress(void)
@@ -537,6 +584,7 @@ int main(void)
     test_bus_model_phases();
     test_static_budget();
     test_paired_flush_semantics();
+    test_full_ring_flush_liveness();
     test_flush_race_stress();
     printf("open-cogs proto tests: %d checks, %d failed\n", checks_run,
            checks_failed);

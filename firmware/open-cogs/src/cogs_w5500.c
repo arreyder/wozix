@@ -257,6 +257,7 @@ int cogs_w5500_socket(cogs_w5500_t *w, uint8_t mode, uint16_t port)
     }
     w->sock[s].in_use = true;
     w->sock[s].mode = mode;
+    w->sock[s].send_inflight = false;
     return s;
 }
 
@@ -302,9 +303,13 @@ int cogs_w5500_connect(cogs_w5500_t *w, int s, const uint8_t ip[4],
 
 static bool can_xfer(uint8_t mode, int st)
 {
-    return mode == COGS_W5500_MODE_UDP ? st == COGS_W5500_SR_UDP
-                                       : (st == COGS_W5500_SR_ESTABLISHED ||
-                                          st == COGS_W5500_SR_CLOSE_WAIT);
+    /* UDP send/recv is deferred to Phase 2 (sendto/recvfrom need
+     * Sn_DIPR/Sn_DPORT plus the 8-byte UDP RX header); fail closed. */
+    if (mode == COGS_W5500_MODE_UDP) {
+        return false;
+    }
+    return st == COGS_W5500_SR_ESTABLISHED ||
+           st == COGS_W5500_SR_CLOSE_WAIT;
 }
 
 /* Copy across the physical end of a socket buffer in at most 2 frames. */
@@ -326,9 +331,12 @@ static int buf_xfer(cogs_w5500_t *w, uint8_t bsb, uint16_t ptr, bool wr,
 }
 
 /* Sn_IR is write-1-to-clear: wait for SEND_OK/TIMEOUT, ack both and
- * report completion or timeout (e.g. ARP/peer timeout on silicon). */
-static int wait_send_ir(cogs_w5500_t *w, uint8_t bsb)
+ * report completion or timeout (e.g. ARP/peer timeout on silicon).
+ * *completed is true only when Sn_IR produced a terminal event; on
+ * poll-budget exhaustion the send remains in flight. */
+static int wait_send_ir(cogs_w5500_t *w, uint8_t bsb, bool *completed)
 {
+    *completed = false;
     for (unsigned i = 0; i < COGS_W5500_SEND_SPINS; i++) {
         uint8_t ir = 0;
         int rc = rd8(w, bsb, COGS_W5500_SN_IR, &ir);
@@ -341,6 +349,7 @@ static int wait_send_ir(cogs_w5500_t *w, uint8_t bsb)
             if (rc != COGS_W5500_OK) {
                 return rc;
             }
+            *completed = true;
             return (ir & COGS_W5500_SN_IR_SEND_OK) ? COGS_W5500_OK
                                                    : COGS_W5500_ERR_TIMEOUT;
         }
@@ -366,6 +375,18 @@ int cogs_w5500_send(cogs_w5500_t *w, int s, const uint8_t *buf,
         return COGS_W5500_ERR_STATE;
     }
     uint8_t bsb = COGS_W5500_BSB_SREG((unsigned)s);
+    bool completed = false;
+    if (w->sock[s].send_inflight) {
+        /* Resolve a prior timed-out SEND before touching TX or issuing
+         * another CR_SEND; fail closed if it is still in flight. */
+        rc = wait_send_ir(w, bsb, &completed);
+        if (completed) {
+            w->sock[s].send_inflight = false;
+        }
+        if (rc != COGS_W5500_OK) {
+            return rc;
+        }
+    }
     if ((rc = rd16_stable(w, bsb, COGS_W5500_SN_TX_FSR, &fsr))) {
         return rc;
     }
@@ -383,9 +404,20 @@ int cogs_w5500_send(cogs_w5500_t *w, int s, const uint8_t *buf,
         (rc = rd16(w, bsb, COGS_W5500_SN_TX_WR, &wr_ptr)) ||
         (rc = buf_xfer(w, COGS_W5500_BSB_STX((unsigned)s), wr_ptr, true,
                        buf, NULL, len)) ||
-        (rc = wr16(w, bsb, COGS_W5500_SN_TX_WR, (uint16_t)(wr_ptr + len))) ||
-        (rc = sock_cmd(w, s, COGS_W5500_CR_SEND)) ||
-        (rc = wait_send_ir(w, bsb))) {
+        (rc = wr16(w, bsb, COGS_W5500_SN_TX_WR, (uint16_t)(wr_ptr + len)))) {
+        return rc;
+    }
+    /* Mark in flight before issuing CR_SEND so a command timeout or a
+     * poll-budget timeout cannot overlap a second SEND on chip. */
+    w->sock[s].send_inflight = true;
+    rc = sock_cmd(w, s, COGS_W5500_CR_SEND);
+    if (rc == COGS_W5500_OK) {
+        rc = wait_send_ir(w, bsb, &completed);
+        if (completed) {
+            w->sock[s].send_inflight = false;
+        }
+    }
+    if (rc != COGS_W5500_OK) {
         return rc;
     }
     return (int)len;
