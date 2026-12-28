@@ -444,9 +444,12 @@ $(BIN)/maux-llvm/stty.bin $(BIN)/maux-llvm/getty.bin $(BIN)/maux-llvm/who.bin $(
 classic-tools: $(addprefix $(BIN)/maux-llvm/,$(addsuffix .bin,stty mem peek poke getty a2mux who w login su passwd chpasswd credtest sesstest settime resvtest lattest write wall mesg)) ## Classic //e tools (A2-876)
 
 # A2-4083: spinning 3D cube demo (gh#93 Lane B), strictly apps/maux Slice 1.
-$(BIN)/maux-llvm/wozcube.bin: apps/maux/wozcube.c apps/maux/wozcube_core.h apps/maux/wozcube_geom.h apps/maux/wozcube_ascii.h $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
+# A2-4106: WozGL facade (wozgl.h) + Slot-1 wpu_rt geometry client; the
+# verified 0xA2C3 module image is generated into wozgl_geom_img.h and the
+# CPU/WPU geometry ABI header is read (not modified) from wpu-runtime.
+$(BIN)/maux-llvm/wozcube.bin: apps/maux/wozcube.c apps/maux/wozcube_core.h apps/maux/wozcube_geom.h apps/maux/wozcube_ascii.h apps/maux/wozgl.h apps/maux/wozgl_wpu.h apps/maux/wozgl_geom_img.h firmware/wpu-runtime/include/wpu_geom_ref.h $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)
-	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ $<
+	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -Ifirmware/wpu-runtime/include -Wl,-Map=$(@:.bin=.map) -o $@ $<
 
 # A2-666: the remote-display apps link libx11-lite directly (it is not in the SDK).
 X11_SRC := os/maux/x11/x11_proto.c os/maux/x11/x11_client.c

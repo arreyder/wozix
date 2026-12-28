@@ -106,7 +106,7 @@ typedef struct {
  * Constant matches the legacy 80x24 projector: at 80x24 with aspect
  * 1x1, x = 40 + (x*72)/depth exactly (same rational, see core wrapper
  * for the legacy y clamp). Points are clamped into the viewport. */
-static void woz_project(const woz_state_t *s, int vp_w, int vp_h,
+static WOZ_UNUSED void woz_project(const woz_state_t *s, int vp_w, int vp_h,
                         uint8_t aspect_x, uint8_t aspect_y, woz_pt_t out[8])
 {
     int ax = aspect_x ? aspect_x : 1, ay = aspect_y ? aspect_y : 1;
