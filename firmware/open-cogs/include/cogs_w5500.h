@@ -31,6 +31,7 @@ typedef struct {
     int (*frame)(void *ctx, const uint8_t hdr[3], const uint8_t *tx,
                  uint8_t *rx, uint16_t len);
     void (*hw_reset)(void *ctx); /* optional; NULL = MR soft reset only */
+    void (*delay_us)(void *ctx, uint32_t us); /* optional; NULL = poll */
 } cogs_w5500_spi_ops;
 
 /* Control byte: BSB[7:3] | RWB[2] | OM[1:0]=00 (VDM). */
@@ -87,6 +88,10 @@ typedef struct {
 #define COGS_W5500_SR_CLOSE_WAIT 0x1Cu
 #define COGS_W5500_SR_UDP 0x22u
 
+/* Sn_IR interrupt bits (write-1-to-clear) tracked for SEND completion. */
+#define COGS_W5500_SN_IR_TIMEOUT 0x08u
+#define COGS_W5500_SN_IR_SEND_OK 0x10u
+
 /* Bounded socket table: 4 sockets x 4 KiB TX + 4 KiB RX (16 KiB each
  * direction total, the W5500 limit); hardware sockets 4-7 get 0 KiB. */
 #define COGS_W5500_HW_SOCKETS 8u
@@ -101,7 +106,11 @@ _Static_assert((COGS_W5500_BUF_BYTES & (COGS_W5500_BUF_BYTES - 1u)) == 0,
 /* Bounds on every busy-wait (no unbounded spins). */
 #define COGS_W5500_CMD_SPINS 64u
 #define COGS_W5500_RESET_SPINS 64u
+#define COGS_W5500_SEND_SPINS 64u
 #define COGS_W5500_STABLE_READS 4u
+/* Platform delay_us hook values; host mock needs no real sleep. */
+#define COGS_W5500_RESET_DELAY_US 1000u
+#define COGS_W5500_SEND_DELAY_US 1u
 
 /* Results: >= 0 success/byte counts, negative errors. */
 #define COGS_W5500_OK 0
@@ -112,7 +121,7 @@ _Static_assert((COGS_W5500_BUF_BYTES & (COGS_W5500_BUF_BYTES - 1u)) == 0,
 #define COGS_W5500_ERR_STATE (-5)
 #define COGS_W5500_ERR_CHIP (-6)
 #define COGS_W5500_ERR_LINK (-7)
-#define COGS_W5500_ERR_STALE (-8) /* handle from before a reset */
+#define COGS_W5500_ERR_STALE (-8) /* transport/ready state invalid; recover */
 
 typedef struct {
     uint8_t mac[6];
@@ -124,14 +133,13 @@ typedef struct {
 typedef struct {
     bool in_use;
     uint8_t mode;
-    uint32_t generation; /* chip generation at open */
 } cogs_w5500_sock;
 
 typedef struct {
     const cogs_w5500_spi_ops *ops;
     cogs_w5500_netcfg cfg;
     cogs_w5500_sock sock[COGS_W5500_SOCKETS];
-    uint32_t generation; /* bumped by every init/reset recovery */
+    uint32_t generation; /* bumped by every init/reset recovery (diagnostic) */
     bool ready;
 } cogs_w5500_t;
 
@@ -155,13 +163,18 @@ int cogs_w5500_init(cogs_w5500_t *w, const cogs_w5500_spi_ops *ops,
 int cogs_w5500_reset_recover(cogs_w5500_t *w); /* drop all sockets */
 int cogs_w5500_link_up(cogs_w5500_t *w); /* 1 up, 0 down, <0 error */
 
+/* Socket handles are bare slot indices 0..COGS_W5500_SOCKETS-1. They
+ * are valid until close/reset; cogs_w5500_reset_recover() clears the
+ * socket table, so callers must discard old handles across recovery. */
 int cogs_w5500_socket(cogs_w5500_t *w, uint8_t mode, uint16_t port);
 int cogs_w5500_listen(cogs_w5500_t *w, int s);
 int cogs_w5500_connect(cogs_w5500_t *w, int s, const uint8_t ip[4],
                        uint16_t port);
 int cogs_w5500_status(cogs_w5500_t *w, int s); /* Sn_SR or error */
 int cogs_w5500_send(cogs_w5500_t *w, int s, const uint8_t *buf,
-                    uint16_t len); /* bytes queued; 0 = backpressure */
+                    uint16_t len); /* bytes queued; 0 = backpressure;
+                                      clears/polls Sn_IR SEND_OK/TIMEOUT,
+                                      ERR_TIMEOUT on ARP/send timeout */
 int cogs_w5500_recv(cogs_w5500_t *w, int s, uint8_t *buf,
                     uint16_t len); /* bytes read; 0 = nothing pending */
 int cogs_w5500_close(cogs_w5500_t *w, int s); /* also cancel */

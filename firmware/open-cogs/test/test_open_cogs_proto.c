@@ -395,6 +395,8 @@ static void test_paired_flush_semantics(void)
     CHECK(cogs_ring_free(&ring) == 11u); /* producer stays conservative */
     CHECK(cogs_ring_push(&ring, 0x55) == COGS_OK); /* post-reset byte */
     CHECK(cogs_ring_count(&ring) == 1u);
+    CHECK(!cogs_ring_is_empty(&ring));
+    CHECK(cogs_ring_peek(&ring, &b) == COGS_OK && b == 0x55);
     CHECK(cogs_ring_pop(&ring, &b) == COGS_OK && b == 0x55); /* survives */
     CHECK(!cogs_ring_flush_pending(&ring));
     /* Consumer already past the snapshot: tail must not move back. */
@@ -466,6 +468,30 @@ static void test_flush_race_stress(void)
         uint32_t used = race_ring.head - race_ring.tail;
         if (used > sizeof(race_st)) {
             race_errors++;
+        }
+        if (cogs_ring_count(&race_ring) > sizeof(race_st)) {
+            race_errors++; /* logical count underflowed */
+        }
+        {
+            /* Const logical view must stay within one physical ring
+             * while concurrent flush requests advance flush_target. */
+            uint32_t tail_before = race_ring.tail;
+            uint8_t pb = 0;
+            if (cogs_ring_peek(&race_ring, &pb) == COGS_OK) {
+                int plausible = 0;
+                for (uint32_t k = 0; k <= sizeof(race_st); k++) {
+                    if ((uint8_t)(tail_before + k + 1u) == pb) {
+                        plausible = 1;
+                        break;
+                    }
+                }
+                if (!plausible) {
+                    race_errors++; /* peek returned a byte outside [tail, head] */
+                }
+                if (cogs_ring_count(&race_ring) > sizeof(race_st)) {
+                    race_errors++;
+                }
+            }
         }
         uint32_t t0 = race_ring.tail;
         if (cogs_ring_pop(&race_ring, &b) == COGS_OK) {

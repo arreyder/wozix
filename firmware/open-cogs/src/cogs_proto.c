@@ -58,15 +58,18 @@ static uint32_t ring_used(const cogs_ring_t *ring)
 /* Logical count: bytes the consumer will still deliver. */
 uint32_t cogs_ring_count(const cogs_ring_t *ring)
 {
-    uint32_t head = ring->head;
     uint32_t tail = ring->tail;
     if (cogs_ring_flush_pending(ring)) {
+        COGS_BARRIER();
         uint32_t target = ring->flush_target;
         if ((int32_t)(target - tail) > 0) {
             tail = target;
         }
     }
-    return head - tail;
+    COGS_BARRIER();
+    uint32_t head = ring->head;
+    uint32_t count = head - tail;
+    return (int32_t)count > 0 ? count : 0u;
 }
 
 /* Producer view is physical (conservative until the consumer acks). */
@@ -118,13 +121,19 @@ int cogs_ring_peek(const cogs_ring_t *ring, uint8_t *byte_out)
         return COGS_ERR_PARAM;
     }
     uint32_t tail = ring->tail;
-    if (cogs_ring_flush_pending(ring) &&
-        (int32_t)(ring->flush_target - tail) > 0) {
-        tail = ring->flush_target; /* const view of the pending flush */
+    if (cogs_ring_flush_pending(ring)) {
+        COGS_BARRIER();
+        uint32_t target = ring->flush_target;
+        if ((int32_t)(target - tail) > 0) {
+            tail = target; /* const view of the pending flush */
+        }
     }
-    if (ring->head == tail) {
+    COGS_BARRIER();
+    uint32_t head = ring->head;
+    if ((int32_t)(head - tail) <= 0) {
         return COGS_ERR_EMPTY;
     }
+    COGS_BARRIER();
     *byte_out = ring->storage[tail & ring->mask];
     return COGS_OK;
 }

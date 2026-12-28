@@ -176,7 +176,7 @@ typedef struct {
     uint8_t h2c_storage[COGS_H2C_FIFO_BYTES];
     uint8_t c2h_storage[COGS_C2H_FIFO_BYTES];
     cogs_parser_t parser;
-    uint32_t generation; /* reset/cancel request generation (requester core) */
+    volatile uint32_t generation; /* reset/cancel request generation (requester core) */
     volatile uint32_t generation_ack; /* acknowledged by the bus core */
     uint32_t sync; /* SYNC register generation */
     uint8_t rxhi_latch;

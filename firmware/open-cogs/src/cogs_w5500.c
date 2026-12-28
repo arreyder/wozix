@@ -108,8 +108,8 @@ static int check_sock(cogs_w5500_t *w, int s)
     if (!w->sock[s].in_use) {
         return COGS_W5500_ERR_STATE;
     }
-    if (w->sock[s].generation != w->generation || !w->ready) {
-        return COGS_W5500_ERR_STALE;
+    if (!w->ready) {
+        return COGS_W5500_ERR_STALE; /* transport fault: recover chip */
     }
     return COGS_W5500_OK;
 }
@@ -131,6 +131,9 @@ static int chip_setup(cogs_w5500_t *w)
     for (unsigned i = 0;; i++) {
         if (i >= COGS_W5500_RESET_SPINS) {
             return COGS_W5500_ERR_TIMEOUT;
+        }
+        if (w->ops->delay_us != NULL) {
+            w->ops->delay_us(w->ops->ctx, COGS_W5500_RESET_DELAY_US);
         }
         rc = rd8(w, COGS_W5500_BSB_COMMON, COGS_W5500_MR, &v);
         if (rc != COGS_W5500_OK) {
@@ -200,6 +203,9 @@ int cogs_w5500_link_up(cogs_w5500_t *w)
 
 unsigned cogs_w5500_sockets_in_use(const cogs_w5500_t *w)
 {
+    if (w == NULL) {
+        return 0u;
+    }
     unsigned n = 0;
     for (unsigned i = 0; i < COGS_W5500_SOCKETS; i++) {
         n += w->sock[i].in_use ? 1u : 0u;
@@ -251,7 +257,6 @@ int cogs_w5500_socket(cogs_w5500_t *w, uint8_t mode, uint16_t port)
     }
     w->sock[s].in_use = true;
     w->sock[s].mode = mode;
-    w->sock[s].generation = w->generation;
     return s;
 }
 
@@ -320,6 +325,32 @@ static int buf_xfer(cogs_w5500_t *w, uint8_t bsb, uint16_t ptr, bool wr,
     return rc;
 }
 
+/* Sn_IR is write-1-to-clear: wait for SEND_OK/TIMEOUT, ack both and
+ * report completion or timeout (e.g. ARP/peer timeout on silicon). */
+static int wait_send_ir(cogs_w5500_t *w, uint8_t bsb)
+{
+    for (unsigned i = 0; i < COGS_W5500_SEND_SPINS; i++) {
+        uint8_t ir = 0;
+        int rc = rd8(w, bsb, COGS_W5500_SN_IR, &ir);
+        if (rc != COGS_W5500_OK) {
+            return rc;
+        }
+        if ((ir & (COGS_W5500_SN_IR_SEND_OK | COGS_W5500_SN_IR_TIMEOUT)) != 0) {
+            rc = wr8(w, bsb, COGS_W5500_SN_IR,
+                     COGS_W5500_SN_IR_SEND_OK | COGS_W5500_SN_IR_TIMEOUT);
+            if (rc != COGS_W5500_OK) {
+                return rc;
+            }
+            return (ir & COGS_W5500_SN_IR_SEND_OK) ? COGS_W5500_OK
+                                                   : COGS_W5500_ERR_TIMEOUT;
+        }
+        if (w->ops->delay_us != NULL) {
+            w->ops->delay_us(w->ops->ctx, COGS_W5500_SEND_DELAY_US);
+        }
+    }
+    return COGS_W5500_ERR_TIMEOUT;
+}
+
 int cogs_w5500_send(cogs_w5500_t *w, int s, const uint8_t *buf,
                     uint16_t len)
 {
@@ -347,11 +378,14 @@ int cogs_w5500_send(cogs_w5500_t *w, int s, const uint8_t *buf,
     if (len > fsr) {
         len = fsr; /* partial send */
     }
-    if ((rc = rd16(w, bsb, COGS_W5500_SN_TX_WR, &wr_ptr)) ||
+    if ((rc = wr8(w, bsb, COGS_W5500_SN_IR,
+                  COGS_W5500_SN_IR_SEND_OK | COGS_W5500_SN_IR_TIMEOUT)) ||
+        (rc = rd16(w, bsb, COGS_W5500_SN_TX_WR, &wr_ptr)) ||
         (rc = buf_xfer(w, COGS_W5500_BSB_STX((unsigned)s), wr_ptr, true,
                        buf, NULL, len)) ||
         (rc = wr16(w, bsb, COGS_W5500_SN_TX_WR, (uint16_t)(wr_ptr + len))) ||
-        (rc = sock_cmd(w, s, COGS_W5500_CR_SEND))) {
+        (rc = sock_cmd(w, s, COGS_W5500_CR_SEND)) ||
+        (rc = wait_send_ir(w, bsb))) {
         return rc;
     }
     return (int)len;
@@ -397,7 +431,7 @@ int cogs_w5500_close(cogs_w5500_t *w, int s)
 {
     int rc = check_sock(w, s);
     if (rc == COGS_W5500_ERR_STALE) {
-        w->sock[s].in_use = false; /* chip already reset: just free */
+        w->sock[s].in_use = false; /* chip transport unusable: free local */
         return COGS_W5500_OK;
     }
     if (rc != COGS_W5500_OK) {

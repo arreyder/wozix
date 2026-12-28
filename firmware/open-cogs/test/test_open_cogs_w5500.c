@@ -37,10 +37,15 @@ typedef struct {
     bool rst_stuck;
     bool bad_version;
     bool bad_fsr;
+    bool send_timeout; /* raise Sn_IR TIMEOUT instead of SEND_OK */
     int fail_after; /* frames until a transport fault; <0 = never */
     unsigned frames;
     unsigned bad_frames; /* OM!=0, bad BSB, or buffer frame past end */
     unsigned hw_resets;
+    unsigned ir_clears;
+    unsigned delay_calls;
+    uint32_t delay_us_total;
+    unsigned rst_delay_reads; /* extra MR reads still reporting reset */
 } mock_t;
 
 static mock_t mock;
@@ -114,6 +119,8 @@ static void mock_cmd(unsigned s, uint8_t cmd)
         if (!mock.hold_tx) {
             mock_tx_drain(s);
         }
+        r[COGS_W5500_SN_IR] |= mock.send_timeout ? COGS_W5500_SN_IR_TIMEOUT
+                                                 : COGS_W5500_SN_IR_SEND_OK;
         break;
     default:
         break;
@@ -182,6 +189,9 @@ static int mock_frame(void *ctx, const uint8_t hdr[3], const uint8_t *tx,
                 rx[i] = mock.bad_version ? 0x03 : COGS_W5500_VERSION;
             } else if (a == COGS_W5500_PHYCFGR) {
                 rx[i] = mock.link ? 0xBFu : 0xBEu;
+            } else if (a == COGS_W5500_MR && mock.rst_delay_reads > 0) {
+                mock.rst_delay_reads--;
+                rx[i] = COGS_W5500_MR_RST;
             } else {
                 rx[i] = mock.common[a];
             }
@@ -191,7 +201,16 @@ static int mock_frame(void *ctx, const uint8_t hdr[3], const uint8_t *tx,
                 return -1;
             }
             if (wr) {
-                mock.sreg[s][a] = tx[i];
+                if (a == COGS_W5500_SN_IR) {
+                    /* Sn_IR is write-1-to-clear. */
+                    if ((tx[i] & (COGS_W5500_SN_IR_SEND_OK |
+                                  COGS_W5500_SN_IR_TIMEOUT)) != 0) {
+                        mock.ir_clears++;
+                    }
+                    mock.sreg[s][a] &= (uint8_t)~tx[i];
+                } else {
+                    mock.sreg[s][a] = tx[i];
+                }
                 if (a == COGS_W5500_SN_CR) {
                     cr_written = tx[i];
                 }
@@ -225,6 +244,13 @@ static void mock_hw_reset(void *ctx)
     mock_chip_reset();
 }
 
+static void mock_delay(void *ctx, uint32_t us)
+{
+    (void)ctx;
+    mock.delay_calls++;
+    mock.delay_us_total += us;
+}
+
 static void mock_inject(unsigned s, const uint8_t *d, uint16_t n)
 {
     for (uint16_t i = 0; i < n; i++) {
@@ -233,8 +259,9 @@ static void mock_inject(unsigned s, const uint8_t *d, uint16_t n)
     }
 }
 
-static const cogs_w5500_spi_ops ops = {NULL, mock_frame, NULL};
-static const cogs_w5500_spi_ops ops_hw = {NULL, mock_frame, mock_hw_reset};
+static const cogs_w5500_spi_ops ops = {NULL, mock_frame, NULL, NULL};
+static const cogs_w5500_spi_ops ops_hw = {NULL, mock_frame, mock_hw_reset,
+                                         mock_delay};
 static const cogs_w5500_netcfg cfg = {
     {0x02, 0xA2, 0xC0, 0x65, 0x00, 0x01}, {203, 0, 113, 50},
     {255, 255, 255, 0}, {203, 0, 113, 1}};
@@ -291,7 +318,16 @@ static void test_frame_and_init(void)
     mock_init();
     CHECK(cogs_w5500_init(&w, &ops_hw, &cfg) == COGS_W5500_OK);
     CHECK(mock.hw_resets == 1u);
+    CHECK(mock.delay_calls == 1u);
+    CHECK(mock.delay_us_total == COGS_W5500_RESET_DELAY_US);
     CHECK(mock.bad_frames == 0u);
+    /* Reset wait poll uses platform delay between bounded retries. */
+    mock_init();
+    mock.rst_delay_reads = 2;
+    CHECK(cogs_w5500_init(&w, &ops_hw, &cfg) == COGS_W5500_OK);
+    CHECK(mock.delay_calls == 3u);
+    CHECK(mock.delay_us_total == 3u * COGS_W5500_RESET_DELAY_US);
+    CHECK(cogs_w5500_sockets_in_use(NULL) == 0u);
 }
 
 static void test_link(void)
@@ -417,6 +453,25 @@ static void test_exhaustion_and_malformed(void)
     CHECK(mock.bad_frames == 0u);
 }
 
+static void test_send_completion(void)
+{
+    mock_init();
+    CHECK(cogs_w5500_init(&w, &ops, &cfg) == COGS_W5500_OK);
+    int s = open_tcp();
+    CHECK(s == 0);
+    fill(big, 16, 42);
+    /* A stale SEND_OK must be cleared before the command, not satisfy it. */
+    mock.sreg[0][COGS_W5500_SN_IR] |= COGS_W5500_SN_IR_SEND_OK;
+    mock.send_timeout = true;
+    CHECK(cogs_w5500_send(&w, s, big, 16) == COGS_W5500_ERR_TIMEOUT);
+    CHECK(mock.sreg[0][COGS_W5500_SN_IR] == 0u);
+    mock.send_timeout = false;
+    CHECK(cogs_w5500_send(&w, s, big, 16) == 16);
+    CHECK(mock.sreg[0][COGS_W5500_SN_IR] == 0u);
+    CHECK(mock.ir_clears >= 3u);
+    CHECK(mock.bad_frames == 0u);
+}
+
 static void test_midtransfer_reset(void)
 {
     mock_init();
@@ -435,6 +490,8 @@ static void test_midtransfer_reset(void)
         if (rc == COGS_W5500_ERR_SPI) {
             CHECK(!w.ready);
             CHECK(cogs_w5500_send(&w, b, big, 1) == COGS_W5500_ERR_STALE);
+            CHECK(cogs_w5500_close(&w, b) == COGS_W5500_OK); /* stale free */
+            CHECK(cogs_w5500_sockets_in_use(&w) == 1u);
             CHECK(cogs_w5500_socket(&w, COGS_W5500_MODE_TCP, 1) ==
                   COGS_W5500_ERR_PARAM); /* not ready */
             CHECK(cogs_w5500_reset_recover(&w) == COGS_W5500_OK);
@@ -450,12 +507,14 @@ static void test_midtransfer_reset(void)
             gen = w.generation;
         }
     }
-    /* Stale handle across a recovery is refused, then freed. */
+    /* Public post-recovery contract: reset_recover clears the socket
+     * table, so a discarded bare slot handle is refused without any
+     * private-state simulation and cannot leak the slot. */
     CHECK(cogs_w5500_reset_recover(&w) == COGS_W5500_OK);
-    w.sock[a].in_use = true; /* simulate a caller still holding it */
-    w.sock[a].generation = gen;
-    CHECK(cogs_w5500_send(&w, a, big, 1) == COGS_W5500_ERR_STALE);
-    CHECK(cogs_w5500_close(&w, a) == COGS_W5500_OK);
+    CHECK(cogs_w5500_sockets_in_use(&w) == 0u);
+    CHECK(cogs_w5500_send(&w, a, big, 1) == COGS_W5500_ERR_STATE);
+    CHECK(cogs_w5500_status(&w, b) == COGS_W5500_ERR_STATE);
+    CHECK(cogs_w5500_close(&w, a) == COGS_W5500_ERR_STATE);
     CHECK(cogs_w5500_sockets_in_use(&w) == 0u);
     CHECK(mock.bad_frames == 0u);
 }
@@ -502,6 +561,7 @@ int main(void)
     test_ring_wrap();
     test_backpressure();
     test_exhaustion_and_malformed();
+    test_send_completion();
     test_midtransfer_reset();
     test_stress();
     test_static_budget();
