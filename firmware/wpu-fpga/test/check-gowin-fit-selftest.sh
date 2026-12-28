@@ -10,6 +10,8 @@
 #   3. an over-budget stat   -> FAIL (rc 1, both caps named)
 #   4. a log without a stat  -> SKIP (rc 0)
 #   5. last block wins       -> rc follows the FINAL block, both ways
+#   6. Gowin DPX9B/SDPB/SP/pROM primitives are all summed
+#   7. a non-DPX9B primitive (SDPB) prints an accurate BSRAM=1/1
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 CHECK="$HERE/check-gowin-fit.py"
@@ -30,7 +32,7 @@ pass_block() {
      DFFCE                         496
      DFFP                           32
      DFFPE                          32
-     BSRAM                           0
+     DPX9B                           1
 EOF
 }
 
@@ -47,7 +49,7 @@ fail_block() {
      DFFCE                        3900
      DFFP                           32
      DFFPE                          32
-     BSRAM                           0
+     DPX9B                           1
 EOF
 }
 
@@ -95,4 +97,35 @@ fail_block > "$TMP/last_pass.log"
 pass_block >> "$TMP/last_pass.log"
 expect "$TMP/last_pass.log" 0 "last block within budget" "PASS"
 
-echo "gowin-fit-selftest: PASS (6 checks)"
+# 6. every Gowin BSRAM primitive name is counted (13 > cap 1)
+cat > "$TMP/bsram_mixed.log" <<'EOF'
+=== a2fpga_proactive ===
+   Number of cells:               4895
+     LUT1                          799
+     DFFC                          393
+     BSRAM                           1
+     DPX9B                           1
+     SDPB                            1
+     SDPX9B                          1
+     SP                              1
+     SPX9                            1
+     SDP                             1
+     SDPX9                           1
+     DP                              1
+     DPB                             1
+     DPX9                            1
+     pROM                            1
+     pROMX9                          1
+EOF
+expect "$TMP/bsram_mixed.log" 1 "all Gowin BSRAM primitives summed" "BSRAM=13/1"
+
+# 7. non-DPX9B primitive alone is counted and accepted (1 <= cap 1)
+cat > "$TMP/sdpb.log" <<'EOF'
+=== a2fpga_proactive ===
+     LUT1                          799
+     DFFC                          393
+     SDPB                            1
+EOF
+expect "$TMP/sdpb.log" 0 "SDPB counted as BSRAM" "BSRAM=1/1"
+
+echo "gowin-fit-selftest: PASS (8 checks)"

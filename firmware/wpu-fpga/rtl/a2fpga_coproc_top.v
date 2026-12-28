@@ -3,7 +3,7 @@
  * (A2-1902, single-slot rework A2-1913).  Instantiates the passive
  * cycle-timestamped tap (a2fpga_tap_mmio, RING_AW=10 -> 4 BSRAM) and the
  * proactive streaming CRC32 + 64-byte-granularity dirty-bitmap engine
- * (a2fpga_proactive, 0 BSRAM) behind ONE shared decoder in the single
+ * (a2fpga_proactive, 1 BSRAM for line_lo_mem) behind ONE shared decoder in the single
  * 54 MHz clk_logic domain.
  *
  * STRICTLY ONE SLOT, 16 BYTES.  On the Apple //e every slot owns only

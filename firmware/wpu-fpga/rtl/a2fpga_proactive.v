@@ -191,13 +191,17 @@ module a2fpga_proactive #(
 
     /* gh#52 speculative newline-offset index.  The 16 low bytes are a
      * small synchronous-read memory kept on the block-RAM mapping hint
-     * for the fit budget: synth_gowin reports one DPX9B primitive.
-     * check-gowin-fit.py's BSRAM=0 display counts only cells named
-     * BSRAM*, so its printed counter does not include DPX9B; line_lo_q
-     * is prefetched for the next reg_idx value so the combinational
-     * port read shape is unchanged. */
+     * for the fit budget: synth_gowin reports one Gowin BSRAM primitive
+     * (DPX9B/SDPB).  The read port is plain synchronous and the
+     * write-through collision bypass is registered separately, so the
+     * memory maps cleanly in both the standalone and combined tops;
+     * line_lo_q is prefetched for the next reg_idx value so the
+     * combinational port read shape is unchanged. */
     (* ram_style = "block" *) reg [7:0] line_lo_mem [0:15];
-    reg  [7:0]  line_lo_q;
+    reg  [7:0]  line_lo_mem_q;
+    reg         line_lo_bypass;
+    reg  [7:0]  line_lo_bypass_data;
+    wire [7:0]  line_lo_q;
     reg  [3:0]  line_hi_start_r; /* first entry with offset >= 256 */
     reg         line_hi_seen_r;
     reg  [4:0]  line_count_r;
@@ -219,9 +223,15 @@ module a2fpga_proactive #(
     /* Shared ARM/ARM_CONTINUE window validation: 0 ok, 1 ERR_LEN,
      * 2 ERR_RANGE.  Also shares the base+len adder with limit_lat. */
     wire [16:0] base_plus_len = {1'b0, base_w} + {1'b0, len_w};
+    /* base_plus_len > 17'h0C000 is equivalent to the small slice/OR test
+     * below, which keeps the window comparator off the carry-chain
+     * critical path without ballooning the standalone LUT budget. */
     wire [1:0]  win_err =
         ((len_w == 16'd0) || (len_w > MAX_LEN)) ? 2'd1 :
-        ((base_w < 16'h0200) || (base_plus_len > 17'h0C000)) ? 2'd2 :
+        ((base_w < 16'h0200) ||
+         (base_plus_len[16:14] > 3'b011) ||
+         ((base_plus_len[16:14] == 3'b011) &&
+          (|base_plus_len[13:0]))) ? 2'd2 :
         2'd0;
     /* A2-3689: only a cleanly committed, fully drained publication is a
      * continuation source; base/len staging is allowed while true and
@@ -742,20 +752,28 @@ module a2fpga_proactive #(
                         (line_count_r < 5'd16);
 
     /* gh#52 index low-byte store: single clock, no reset, on a Gowin
-     * DPX9B block-RAM primitive.  The prefetch register replaces the
-     * asynchronous 16:1 low-byte mux without changing port timing.  If
-     * the commit edge targets the entry already being prefetched, load
-     * the write payload into line_lo_q directly so a concurrent query
-     * never observes stale RAM contents. */
+     * BSRAM primitive.  The read port is a plain registered synchronous
+     * read (no soft write-through mux inside the memory process), which
+     * maps cleanly in both the standalone and combined coproc tops.  A
+     * registered collision/bypass path preserves the original
+     * write-through result when a commit edge targets the entry being
+     * prefetched, so a concurrent query never observes stale RAM
+     * contents. */
     always @(posedge clk) begin
-        if (line_capture && (line_lo_raddr == line_count_r[3:0]))
-            line_lo_q <= drain_off[7:0];
-        else
-            line_lo_q <= line_lo_mem[line_lo_raddr];
         if (line_capture) begin
             line_lo_mem[line_count_r[3:0]] <= drain_off[7:0];
         end
+        line_lo_mem_q <= line_lo_mem[line_lo_raddr];
     end
+
+    always @(posedge clk) begin
+        line_lo_bypass <= line_capture &&
+                          (line_lo_raddr == line_count_r[3:0]);
+        line_lo_bypass_data <= drain_off[7:0];
+    end
+
+    assign line_lo_q = line_lo_bypass ? line_lo_bypass_data
+                                      : line_lo_mem_q;
 
     always @* begin
         rdata = 8'h00;

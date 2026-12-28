@@ -8,8 +8,14 @@ exceeds the A2N20v2 free budget or the timing margin:
 
     LUT1-4 total  <= 35% of 12,176 free  (4,261)
     DFF* total    <= 25% of 11,523 free  (2,880)
-    BSRAM (DPX9B) <= 4 of 6 free blocks
+    BSRAM total   <= 5 of 6 free blocks (tap 4 + proactive 1;
+                   46 total GW2AR-18 BSRAM blocks)
     min Fmax      >= 108 MHz (2x the 54 MHz clk_logic constraint)
+
+BSRAM counts every Gowin block-RAM primitive emitted by Yosys
+`synth_gowin` (`BSRAM*`, `DPX9B*`, `SDPB*`, `SDPX9B*`, `SP*`, `SDP*`,
+`DP*`, `pROM*`); any optimized lower count is accepted, and the
+GW2AR-18 46-block device ceiling is enforced independently.
 
 LUT1-4 and the dedicated MUX2_LUT5-8 primitives are reported separately
 (the muxes do not consume LUT4 blocks; combining them is misleading).
@@ -37,10 +43,17 @@ DEFAULT_LUT_FREE = 12176   # A2-1862 A2N20v2 classic: 20736 - 8560 used
 DEFAULT_DFF_FREE = 11523   # 15750 - 4227 used
 DEFAULT_LUT_PCT = 35
 DEFAULT_DFF_PCT = 25
-DEFAULT_BSRAM_MAX = 4
+DEFAULT_BSRAM_MAX = 5      # tap 4 + proactive 1 (6 free of 46 GW2AR-18 blocks)
+DEVICE_BSRAM_TOTAL = 46    # GW2AR-18 total BSRAM blocks
 DEFAULT_MIN_MHZ = 108.0
 
-PRIM = re.compile(r"^\s+(LUT[1-4]|DFF\w*|MUX2_LUT[5-8]|BSRAM\w*|DPX9B)\s+(\d+)\s*$")
+BSRAM_NAME = re.compile(
+    r"^(?:BSRAM\w*|DPX9B\w*|SDPX9B\w*|SDPB\w*|DPX9\w*|DPB\w*|"
+    r"SPX9\w*|SP|SDPX9\w*|SDP|DP|pROMX9|pROM)$")
+PRIM = re.compile(
+    r"^\s+(LUT[1-4]|DFF\w*|MUX2_LUT[5-8]|"
+    r"BSRAM\w*|DPX9B\w*|SDPX9B\w*|SDPB\w*|DPX9\w*|DPB\w*|"
+    r"SPX9\w*|SP|SDPX9\w*|SDP|DP|pROMX9|pROM)\s+(\d+)\s*$")
 FMAX_RE = re.compile(r"Max frequency for clock '[^']+': ([0-9.]+) MHz")
 
 
@@ -61,7 +74,8 @@ def parse_stat(path):
     for line in block:
         m = PRIM.match(line)
         if m:
-            counts[m.group(1)] = int(m.group(2))
+            name, n = m.group(1), int(m.group(2))
+            counts[name] = counts.get(name, 0) + n
     if not counts:
         return None, "no cell counts found in stat output"
     return counts, None
@@ -71,19 +85,23 @@ def check_fit(counts, lut_free, dff_free, lut_pct, dff_pct, bsram_max):
     failures = []
     lut = sum(counts.get("LUT%d" % n, 0) for n in (1, 2, 3, 4))
     dff = sum(v for k, v in counts.items() if k.startswith("DFF"))
-    bsram = counts.get("DPX9B", 0)
+    bsram = sum(v for k, v in counts.items() if BSRAM_NAME.match(k))
     lut_max = (lut_free * lut_pct) // 100
     dff_max = (dff_free * dff_pct) // 100
     if bsram == 0:
-        failures.append("BSRAM not inferred (DPX9B missing)")
+        failures.append("BSRAM not inferred (Gowin BSRAM primitive missing)")
+    elif bsram > DEVICE_BSRAM_TOTAL:
+        failures.append("BSRAM %d > %d GW2AR-18 device ceiling" % (
+            bsram, DEVICE_BSRAM_TOTAL))
     elif bsram > bsram_max:
-        failures.append("BSRAM %d > %d" % (bsram, bsram_max))
+        failures.append("BSRAM %d > %d (tap 4 + proactive 1 budget)" % (
+            bsram, bsram_max))
     if lut > lut_max:
         failures.append("LUT total %d > %d (%d%% of %d)" % (lut, lut_max, lut_pct, lut_free))
     if dff > dff_max:
         failures.append("DFF total %d > %d (%d%% of %d)" % (dff, dff_max, dff_pct, dff_free))
-    summary = "bsram=%d/%d lut=%d/%d dff=%d/%d" % (
-        bsram, bsram_max, lut, lut_max, dff, dff_max)
+    summary = "bsram=%d/%d (6 free of %d GW2AR-18) lut=%d/%d dff=%d/%d" % (
+        bsram, bsram_max, DEVICE_BSRAM_TOTAL, lut, lut_max, dff, dff_max)
     return (not failures), failures, summary
 
 
@@ -112,28 +130,57 @@ def check_timing(paths, min_mhz):
 SELFTEST_STAT = [
     ("within", """
    5. Printing statistics.
-     DPX9B                           4
+     DPX9B                           5
      LUT1                          367
      LUT2                           95
      LUT3                          154
      LUT4                         2210
      DFF                           135
 """, True),
+    ("optimized-lower", """
+   5. Printing statistics.
+     DPX9B                           4
+     LUT4                          800
+     DFF                           135
+""", True),
+    ("mixed-primitives", """
+   5. Printing statistics.
+     DPX9B                           4
+     SDPB                            1
+     LUT4                          800
+     DFF                           135
+""", True),
     ("bsram-over", """
    5. Printing statistics.
-     DPX9B                           8
+     DPX9B                           6
+     LUT4                          225
+     DFF                           135
+""", False),
+    ("mixed-over", """
+   5. Printing statistics.
+     BSRAM                           1
+     DPX9B                           4
+     SDPB                            1
+     SP                              1
+     pROM                            1
+     LUT4                          225
+     DFF                           135
+""", False),
+    ("device-ceiling", """
+   5. Printing statistics.
+     DPX9B                          47
      LUT4                          225
      DFF                           135
 """, False),
     ("lut-over", """
    5. Printing statistics.
-     DPX9B                           4
+     DPX9B                           5
      LUT4                         5000
      DFF                           200
 """, False),
     ("dff-over", """
    5. Printing statistics.
-     DPX9B                           4
+     DPX9B                           5
      LUT4                          800
      DFF                          3000
 """, False),

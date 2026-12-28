@@ -190,6 +190,7 @@ test: build/test_plain build/test_bridge build/test_fuzz build/a2trace \
 	sh test/check_gh18.sh
 	python3 -I -B $(SYNTH_GATE) --selftest
 	python3 -I -B $(PAR_GATE) --selftest
+	python3 -I -B test/check_coproc_pnr.py --selftest
 	sh test/check-gowin-fit-selftest.sh
 	sh test/check-gowin-timing-selftest.sh
 	sh test/run_rtl_tb.sh --selftest
@@ -331,8 +332,9 @@ par-gate:
 
 # A2-1902 unified coproc gates: iverilog coexistence cosim (tap + proactive
 # on one bus stream, non-interference) and the yosys/nextpnr fit + 5-seed
-# timing closure against the A2N20v2 free budget (<=4/6 BSRAM, <=35% free
-# LUTs, <=25% free FFs, min Fmax >= 108 MHz).
+# timing closure against the A2N20v2 free budget (<=5 BSRAM: tap 4 +
+# proactive 1, 6 free of 46 GW2AR-18 blocks; <=35% free LUTs, <=25% free
+# FFs, min Fmax >= 108 MHz).
 COPROC_GATE := test/check_coproc_pnr.py
 
 # GitHub #18 Gate 1: the full-card integrated timing boundary.  Always
