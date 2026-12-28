@@ -108,8 +108,12 @@ file_copy:
 ; (bank1_bulk.inc). Select bank 1 RAM with I=1, prepare the window there,
 ; map it here (the island selects no softswitch), allow IRQs only while the
 ; mapping is live, and restore the entry LC bank (RAM read+write either way:
-; this page executes from LC RAM and writes BULK_BANK).
-copy:   lda $C011               ; bit 7 = bank 2 selected on entry
+; this page executes from LC RAM and writes BULK_BANK). A zero count
+; returns before the bank select (A2-4066).
+copy:   tya
+        ora pages
+        beq @ret
+        lda $C011               ; bit 7 = bank 2 selected on entry
         pha
         bit $C08B
         bit $C08B
@@ -135,5 +139,6 @@ copy:   lda $C011               ; bit 7 = bank 2 selected on entry
         bpl :+
         bit $C083
         bit $C083
-:       rts
+:
+@ret:   rts
 pages:  .byte 0

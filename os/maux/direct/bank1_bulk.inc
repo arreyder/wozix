@@ -12,6 +12,11 @@
 ; four steps read base+0..3,X and X advances by 4. A Duff entry at step
 ; (first & 3) with X = first & $FC keeps the wrap on a multiple of four.
 
+; A2-4066: a single short piece (no full page, low < B1B_SMALL) skips the
+; x4 operand patching and runs the A2-1003 byte loop (b1b_sm): the x4 setup
+; costs more than the unroll saves below about 146 bytes (a2emu65, A2-4066).
+B1B_SMALL = 146
+
 ; b1_bulk_setup: A = full pages, Y = low count, X = 0/2 index of the
 ; source pointer at K_CPY_PROC (K_CPY_MAIN is K_CPY_PROC+2).
 ; OUT: C=1 for a zero count; else C=0 and X = the destination index.
@@ -21,8 +26,40 @@ b1_bulk_setup:
         tya
         bne     @nz
         dec     b1b_pages
-        bmi     @empty
-@nz:    eor     #$FF
+        bpl     @nz
+        sec                            ; zero count
+        rts
+@nz:    lda     b1b_pages
+        bne     @big                   ; Y=0 with one page arrives here as 0
+        cpy     #B1B_SMALL
+        bcs     @big
+        tya
+        eor     #$FF
+        inc
+        sta     b1b_x0                 ; X starts at -low, wraps at the end
+        lda     K_CPY_PROC,x
+        sec
+        sbc     b1b_x0
+        sta     b1b_sm+1
+        lda     K_CPY_PROC+1,x
+        sbc     #0
+        sta     b1b_sm+2
+        txa
+        eor     #2
+        tax
+        lda     K_CPY_PROC,x
+        sec
+        sbc     b1b_x0
+        sta     b1b_sm+4
+        lda     K_CPY_PROC+1,x
+        sbc     #0
+        sta     b1b_sm+5
+        lda     #b1b_sm-b1b_s0
+        sta     b1b_bra+1
+        clc
+        rts
+@big:   tya
+        eor     #$FF
         inc
         sta     b1b_first              ; -low mod 256 (0 for a full page)
         and     #$FC
@@ -74,8 +111,6 @@ b1_bulk_setup:
         bne     @pat
         clc
         rts
-@empty: sec
-        rts
 
 ; b1_bulk_loop: copy the window b1_bulk_setup prepared. CLOBBERS: A, X.
 b1_bulk_loop:
@@ -107,6 +142,11 @@ b1b_s0: lda     $FFFF,x
         inc     b1b_s0+23
         bra     b1b_s0
 @done:  rts
+b1b_sm: lda     $FFFF,x                ; short piece: one window, no page
+        sta     $FFFF,x
+        inx
+        bne     b1b_sm
+        rts
 
 b1b_pages: .byte 0
 b1b_first: .byte 0
