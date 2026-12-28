@@ -14,6 +14,9 @@ RT_HOST_SRC := src/wpu_rt_host.c
 SUBSTR_NATIVE_SRC := src/wpu_substr_native.c
 SUBSTR_TEST_SRC := test/test_wpu_substr.c
 SUBSTR_BENCH_HOST_SRC := test/bench_substr_host.c
+GEOM_SRC := src/wpu_geom_native.c test/test_wpu_geom.c
+GEOM_HDRS := include/wpu_mod.h include/wpu_rt_host.h include/wpu_geom_mod.h \
+	include/wpu_geom_ref.h include/wpu_geom_native.h
 SUBSTR_HDRS := include/wpu_mod.h include/wpu_rt_host.h \
 	include/wpu_substr_mod.h include/wpu_substr_native.h
 WORKLOAD_SRCS := $(wildcard workloads/*.wpuasm)
@@ -30,15 +33,16 @@ BRIDGE_TEST_SRC := test/test_wpu_bridge.c
 BRIDGE_HDRS := include/wpu_rp2350_bridge.h include/wpu_mod.h \
 	$(RP2350_DIR)/include/wpu_abi.h $(RP2350_DIR)/include/wpu_bsp.h
 
-.PHONY: all test test-asan bench-substr clean
+.PHONY: all test test-asan bench-substr bench-geom clean
 
 all: test
 
-test: build/test_plain build/test_bridge_plain build/test_workloads build/test_wpu_substr build/bench_substr_host build/wpu-pack build/wpu-bench $(WORKLOAD_IMGS)
+test: build/test_plain build/test_bridge_plain build/test_workloads build/test_wpu_substr build/test_wpu_geom build/bench_substr_host build/wpu-pack build/wpu-bench $(WORKLOAD_IMGS)
 	./build/test_plain
 	./build/test_bridge_plain build/workloads
 	./build/test_workloads build/workloads
 	./build/test_wpu_substr
+	./build/test_wpu_geom
 	./build/wpu-pack list >/dev/null
 	./build/wpu-pack build sum build/pack-sum.wmod >/dev/null
 	./build/wpu-pack inspect build/pack-sum.wmod >/dev/null
@@ -75,6 +79,22 @@ build/test_wpu_substr_asan: $(SRC) $(RT_HOST_SRC) $(SUBSTR_NATIVE_SRC) \
 	mkdir -p build
 	$(CC) $(ASAN_CFLAGS) -DWPU_RT_BENCH_NATIVE=1 -o $@ $(SRC) \
 		$(RT_HOST_SRC) $(SUBSTR_NATIVE_SRC) $(SUBSTR_TEST_SRC)
+
+# A2-4098 dynamic wpu_mod_v1 3D geometry module: differential oracle vs
+# the wpu_geom_ref.h CPU reference + adversarial runtime faults.
+build/test_wpu_geom: $(SRC) $(RT_HOST_SRC) $(GEOM_SRC) $(GEOM_HDRS)
+	mkdir -p build
+	$(CC) $(CFLAGS) -o $@ $(SRC) $(RT_HOST_SRC) $(GEOM_SRC)
+
+build/test_wpu_geom_asan: $(SRC) $(RT_HOST_SRC) $(GEOM_SRC) $(GEOM_HDRS)
+	mkdir -p build
+	$(CC) $(ASAN_CFLAGS) -o $@ $(SRC) $(RT_HOST_SRC) $(GEOM_SRC)
+
+build/bench_geom_host: $(SRC) $(RT_HOST_SRC) src/wpu_geom_native.c \
+	test/bench_geom_host.c $(GEOM_HDRS)
+	mkdir -p build
+	$(CC) $(CFLAGS) -o $@ $(SRC) $(RT_HOST_SRC) src/wpu_geom_native.c \
+		test/bench_geom_host.c
 
 build/bench_substr_host: $(SRC) $(RT_HOST_SRC) $(SUBSTR_NATIVE_SRC) \
 	$(SUBSTR_BENCH_HOST_SRC) $(SUBSTR_HDRS)
@@ -118,15 +138,20 @@ build/test_bridge_asan: $(SRC) $(BRIDGE_SRC) $(BRIDGE_TEST_SRC) $(BRIDGE_HDRS)
 # detect_leaks=0: the sandbox ptrace policy can break leak reporting;
 # the runtime itself performs no allocation (see src/).
 test-asan: build/test_asan build/test_bridge_asan build/test_workloads_asan \
-	build/test_wpu_substr_asan build/wpu-bench-asan $(WORKLOAD_IMGS)
+	build/test_wpu_substr_asan build/test_wpu_geom_asan build/wpu-bench-asan \
+	$(WORKLOAD_IMGS)
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_bridge_asan build/workloads
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_workloads_asan build/workloads
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_wpu_substr_asan
+	ASAN_OPTIONS=detect_leaks=0 ./build/test_wpu_geom_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/wpu-bench-asan --smoke build/workloads
 
 bench-substr: build/bench_substr_host
 	python3 -I -B test/bench_substr_3way.py --reps 5
+
+bench-geom:
+	python3 -I -B test/bench_geom_3way.py
 
 clean:
 	rm -rf build
