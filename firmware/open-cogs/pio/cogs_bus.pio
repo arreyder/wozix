@@ -1,0 +1,86 @@
+; cogs_bus.pio - clean-room deterministic Apple II bus PIO programs.
+;
+; Derived from the published CoGS Technical Reference timing rules
+; (Phase 0 audit sections 2.3 and 3.3), NOT from any vendor PIO source:
+; the vendored a2pico2.pio direct-pin programs cannot drive the CoGS
+; 3x74LVC245 shared A/D bus (Phase 0 audit section 3.2).
+;
+; Pin discipline (logical enables; GPIO polarity UNPROBED pending the
+; owner's DMM continuity record - see include/cogs_pinmap.h):
+;   ENBL=2 (wait gpio), address pins base 3 count 13 (A0-A11 + R/W),
+;   data pins base 3 count 8 (D0-D7, shared with A0-A7),
+;   PHI1=16, /RESET=17 (IRQ handler, not PIO), IRQ=18 (never asserted).
+; Side-set pins are the contiguous transceiver controls. RP2350 PIO
+; maps side-set LSB-first from the side-set base (GPIO26 here):
+;   bit 0 (value 0b001) = ADDR_OE  (GPIO26)
+;   bit 1 (value 0b010) = DATA_OE  (GPIO27)
+;   bit 2 (value 0b100) = DATA_DIR (GPIO28)
+;   0b000 = all transceivers off / direction safe (tri-stated)
+;   0b001 = address transceiver enabled only
+;   0b010 = data transceiver enabled, direction toward RP2350 (write)
+;   0b110 = data transceiver enabled, direction toward slot (read drive)
+; ADDR_OE and DATA_OE are never enabled together: A0-A7 and D0-D7 share
+; GPIO3-GPIO10, so overlap would drive two transceivers against each
+; other. The address phase always ends before the data phase starts,
+; and every program returns to side 0b000 before waiting again.
+;
+; Timing at 150 MHz (1 cycle = 6.67 ns): one bus phase is ~489 ns
+; (~73 cycles) and the read deadline is ~500 ns (~75 cycles) from
+; ENBL fall. Read bytes must be pre-staged by the core before the
+; cycle; the read program never waits on locks, flash, or network.
+; Delay counts below are placeholders inside that budget and must be
+; scope-verified at Phase 5 - they are NOT measured timing.
+; `mov pindirs` needs PIO version 1 (RP2350).
+.pio_version 1
+
+; ----------------------------------------------------------------------
+; Address capture: at ENBL fall, enable the address transceiver only,
+; shift A0-A11+R/W (13 pins) into the ISR, then disable it before any
+; data phase. Glitch-safe: arm on ENBL high, then falling edge.
+.program cogs_addr_capture
+.side_set 3 opt
+start:
+    wait 1 gpio 2               ; arm while ENBL idle high
+    wait 0 gpio 2               ; ENBL falling edge starts the cycle
+    in pins, 13 side 0b001      ; ADDR_OE only; latch A0-A11 + R/W
+    push block                  ; hand the word to the bus core
+    nop side 0b000              ; address phase ends before any data phase
+    wait 1 gpio 2 side 0b000    ; transceivers off before next cycle
+    jmp start
+
+; ----------------------------------------------------------------------
+; Read drive: the core stages one response byte (pull). Drive D0-D7
+; through the data transceiver toward the slot only inside the data
+; phase, then tri-state. Never drive outside a latched read cycle:
+; the core feeds this SM only after address capture + decode.
+.program cogs_data_read
+.side_set 3 opt
+start:
+    pull block                  ; pre-staged response byte
+    mov pindirs, ~null side 0b110 ; D0-D7 to outputs, DATA_OE + DIR toward slot
+    out pins, 8 side 0b110      ; drive the response byte onto D0-D7
+    nop side 0b110              ; hold the drive window (tune at Phase 5)
+    nop side 0b110
+    mov pindirs, null side 0b000 ; release pins back to inputs, OE off
+    jmp start
+
+; ----------------------------------------------------------------------
+; Write sample: sample D0-D7 near the end of the data phase with the
+; transceiver directed toward the RP2350, then tri-state. Gated on a
+; core-issued token (pull block) that the bus core supplies only
+; after address capture has been decoded as a WRITE cycle, so this
+; SM never free-runs on ENBL edges or samples a read cycle. The core
+; queues the byte to the host-to-card ring and applies indexed-store
+; dead-cycle compensation there (Phase 0 audit section 2.3).
+.program cogs_data_write
+.side_set 3 opt
+start:
+    pull block                  ; core token: cycle decoded as WRITE
+    wait 0 gpio 2               ; data phase of the latched write cycle
+    in pins, 8 side 0b010       ; DATA_OE toward RP2350; sample D0-D7
+    nop side 0b010              ; hold the sample window (tune at Phase 5)
+    nop side 0b010
+    push block                  ; queue byte for the bus core
+    mov pindirs, null side 0b000 ; OE off, pins stay inputs
+    wait 1 gpio 2 side 0b000    ; re-arm only after ENBL release (1 sample/cycle)
+    jmp start
