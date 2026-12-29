@@ -18,17 +18,20 @@
  * proc_bank != 0), while video scanout always reads Aux Bank 0 and Main.
  * Therefore no dlores write uses 80STORE+TXTPAGE2 (which would hit
  * aux[proc_bank]:$0400-$07FF).  Aux rows go through a Main-page-1 stub:
- * save P/SEI, switch ALTZP off, install the copy stub in Main page 1,
- * switch $C073 to 0 while executing from Main page 1, copy the row into
- * aux0, restore $C073=proc_bank and ALTZP on.  Main rows use RAMWRT
- * ($C004/$C005) with the process bank still selected, so CPU execution
- * and stack remain in the process bank throughout.
+ * save P/SEI, switch ALTZP off, save Main $0180-$01D7 (88 bytes of kernel/
+ * process Page 1 including the stub and bounce buffer) into the union tail,
+ * install the copy stub in Main page 1, switch $C073 to 0 while executing
+ * from Main page 1, copy the row into aux0, restore $C073=proc_bank and
+ * Main $0180-$01D7 before ALTZP on.  Main rows use a pure-assembly 40-byte
+ * RAMWRT ($C004/$C005) copy helper so no LLVM-MOS soft-stack access runs
+ * with RAMWRT=Main; the process bank is selected throughout.
  */
 #ifndef MAUX_WOZ_DLORES_H
 #define MAUX_WOZ_DLORES_H
 
 #include <stdint.h>
 #include <string.h>
+#include "wozcube_ascii.h"
 #include "woz_lores.h"
 
 #define WOZ_DLORES_COLS 80
@@ -128,35 +131,71 @@ WOZ_LORES_INLINE void woz_dlores_leave(const woz_dlores_saved_t *st)
     p = (volatile uint8_t *)((st->col80 & 0x80u) ? 0xC00Du : 0xC00Cu); *p = 0u;
 }
 
-/* Main display RAM ($0400-$07FF) is not RamWorks-banked: select it with
- * RAMWRT ($C004) for one row, then restore RAMWRT aux ($C005).  No
- * 80STORE/TXTPAGE switch is used; the Wozix userland invariant keeps
- * 80STORE off. */
-WOZ_LORES_INLINE uint8_t woz_dlores_main_begin(void)
-{
-    uint8_t flags;
-    __asm__ volatile(
-        "php\n\tpla\n\tsei\n\tsta $C004"
-        : "=a"(flags) :: "cc", "memory");
-    return flags;
-}
+/* One 40-byte row from the process's own aux shadow bank to Main display
+ * RAM ($0400-$07FF, not RamWorks-banked).  C fills two pointers in the
+ * union tail; the pure-assembly helper switches RAMRD/RAMWRT aux to patch
+ * its own absolute-X operands safely while RAMWRT=aux, disables IRQs,
+ * sets RAMWRT=Main for the 40-byte copy loop, then restores RAMWRT=aux and
+ * flags.  No compiler-generated/soft-stack write can occur while
+ * RAMWRT=Main (A2-4151 USER-02). */
+extern void woz_dlores_main_copy_row_asm(void);
+__asm__(
+    ".section .text.woz_dlores_main,\"ax\",@progbits\n"
+    ".local woz_dlores_main_copy_row_asm\n"
+    "woz_dlores_main_copy_row_asm:\n"
+    "    php\n"
+    "    sei\n"
+    "    lda #0\n"
+    "    sta $C003\n"
+    "    sta $C005\n"
+    "    lda woz_ascii_lores_shared+1600\n"
+    "    sta woz_dlores_main_src+1\n"
+    "    lda woz_ascii_lores_shared+1601\n"
+    "    sta woz_dlores_main_src+2\n"
+    "    lda woz_ascii_lores_shared+1602\n"
+    "    sta woz_dlores_main_dst+1\n"
+    "    lda woz_ascii_lores_shared+1603\n"
+    "    sta woz_dlores_main_dst+2\n"
+    "    sta $C004\n"
+    "    ldx #0\n"
+    "woz_dlores_main_src:\n"
+    "    lda $BEEF,x\n"
+    "woz_dlores_main_dst:\n"
+    "    sta $BEEF,x\n"
+    "    inx\n"
+    "    cpx #40\n"
+    "    bne woz_dlores_main_src\n"
+    "    sta $C005\n"
+    "    plp\n"
+    "    rts\n"
+);
 
-WOZ_LORES_INLINE void woz_dlores_main_end(uint8_t flags)
+WOZ_LORES_NOINLINE void woz_dlores_main_copy_row(uint16_t dst,
+                                                  const volatile uint8_t *src)
 {
-    __asm__ volatile(
-        "sta $C005\n\tpha\n\tplp"
-        :: "a"(flags) : "cc", "memory");
+    uint16_t sp = (uint16_t)(uintptr_t)src;
+    volatile uint8_t *p = woz_ascii_lores_shared.bank0.params;
+
+    p[0] = (uint8_t)sp;
+    p[1] = (uint8_t)(sp >> 8);
+    p[2] = (uint8_t)dst;
+    p[3] = (uint8_t)(dst >> 8);
+    woz_dlores_main_copy_row_asm();
 }
 
 /* One 40-byte row from the process's own aux shadow bank to Aux Bank 0
- * display RAM.  C fills the three runtime parameters (src/dst/bank) in
- * the shared union tail; the assembly helper copies a 39-byte stub into
- * Main page 1, patches its operands, and jumps there.  Interrupts are off
- * from the switch to Bank 0 until $C073=proc_bank and ALTZP=on are back. */
+ * display RAM.  C fills the runtime parameters (src/dst/bank) in the
+ * shared union tail; the assembly helper first saves Main $0180-$01D7
+ * (88 bytes, covering the 39-byte stub and 40-byte bounce buffer plus the
+ * 9-byte gap) into union tail offsets 1688..1775 while ALTZP=0/RAMWRT=aux,
+ * copies/patches the stub into Main page 1, switches $C073=0 from Main
+ * page 1, copies to aux0, restores $C073=proc_bank, restores Main
+ * $0180-$01D7, then enables ALTZP and restores P.  Interrupts are off and
+ * no stack instruction runs while ALTZP=0. */
 extern void woz_dlores_aux0_row(void);
 __asm__(
     ".section .text.woz_dlores_aux0,\"ax\",@progbits\n"
-    ".globl woz_dlores_aux0_row\n"
+    ".local woz_dlores_aux0_row\n"
     "woz_dlores_aux0_row:\n"
     "    php\n"
     "    sei\n"
@@ -165,6 +204,13 @@ __asm__(
     "    sta $C003\n"
     "    sta $C005\n"
     "    sta $C008\n"
+    "    ldx #0\n"
+    "woz_dlores_aux0_save:\n"
+    "    lda $0180,x\n"
+    "    sta woz_ascii_lores_shared+1688,x\n"
+    "    inx\n"
+    "    cpx #88\n"
+    "    bne woz_dlores_aux0_save\n"
     "    ldx #38\n"
     "1:  lda woz_dlores_aux0_stub,x\n"
     "    sta $0180,x\n"
@@ -182,6 +228,13 @@ __asm__(
     "    sta $01A0\n"
     "    jmp $0180\n"
     "woz_dlores_aux0_back:\n"
+    "    ldx #0\n"
+    "woz_dlores_aux0_restore:\n"
+    "    lda woz_ascii_lores_shared+1688,x\n"
+    "    sta $0180,x\n"
+    "    inx\n"
+    "    cpx #88\n"
+    "    bne woz_dlores_aux0_restore\n"
     "    sta $C009\n"
     "    plp\n"
     "    rts\n"
@@ -301,11 +354,7 @@ WOZ_LORES_NOINLINE void woz_dlores_blit_main(uint8_t *main_page,
         return;
     for (r = 0; r < 20u; ++r) {
         uint8_t *dst = main_page + woz_lores_row_off[r];
-        uint8_t fl = woz_dlores_main_begin();
-        uint8_t x;
-        for (x = 0; x < 40u; ++x)
-            dst[x] = src[x];
-        woz_dlores_main_end(fl);
+        woz_dlores_main_copy_row((uint16_t)(uintptr_t)dst, src);
         src += 40;
     }
 }
@@ -343,7 +392,6 @@ WOZ_LORES_NOINLINE void woz_dlores_hud_row(uint8_t *aux_page,
     p = text ? text : "";
 #if defined(__mos__)
     {
-        uint8_t fl;
         for (i = 0; i < 40; ++i) {
             uint8_t c0 = *p ? (uint8_t)((uint8_t)*p | 0x80u) : 0xA0u;
             uint8_t c1;
@@ -357,10 +405,8 @@ WOZ_LORES_NOINLINE void woz_dlores_hud_row(uint8_t *aux_page,
         }
         woz_dlores_aux0_copy_row((uint16_t)(uintptr_t)arow,
                                  woz_ascii_lores_shared.bank0.row);
-        fl = woz_dlores_main_begin();
-        for (i = 0; i < 40; ++i)
-            mrow[i] = woz_ascii_lores_shared.bank0.row_main[i];
-        woz_dlores_main_end(fl);
+        woz_dlores_main_copy_row((uint16_t)(uintptr_t)mrow,
+                                 woz_ascii_lores_shared.bank0.row_main);
     }
 #else
     for (i = 0; i < 40; ++i) {

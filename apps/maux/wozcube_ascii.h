@@ -19,7 +19,8 @@
  * access through the 800-byte fb/aux subobjects); main_fb avoids the
  * 'main' macro collision in host tests without preprocessor tricks.
  * The unused tail (offsets 1,600..1,943) stages the 65C02 Aux-Bank-0 copy
- * parameters and HUD row so those helpers add 0 BSS bytes. */
+ * parameters, HUD rows, and the 88-byte Main Page-1 save area ($0180-$01D7)
+ * so those helpers add 0 BSS bytes. */
 static union woz_ascii_lores_shared {
     char ascii_buf[WOZ_ASCII_ROWS][WOZ_ASCII_COLS + 1];
     uint8_t fb[WOZ_ASCII_LORES_FB_BYTES];
@@ -30,6 +31,7 @@ static union woz_ascii_lores_shared {
         volatile uint8_t params[8];
         uint8_t row[40];
         volatile uint8_t row_main[40];
+        uint8_t saved_p1[88];
     } bank0;
 } woz_ascii_lores_shared;
 #if defined(__GNUC__) || defined(__clang__)

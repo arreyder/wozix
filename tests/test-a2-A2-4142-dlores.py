@@ -4,7 +4,9 @@
 Builds tests/guest/test-a2-A2-4142-dlores.c with sdk/maux/bin/mos-maux-clang
 -Oz (NOT mos-apple2-clang) and runs it in a2emu65 as a RamWorks bank-3 user
 process ($C073=3, ALTZP=1, RAMRD=RAMWRT=1, BANK_ID $FF2E=3):
-  * The guest starts in main RAM and a Main-page-1 trampoline enters aux3.
+  * The guest starts in main RAM and a page-1 trampoline at $0140 enters
+    aux3; Main $0180-$01DF is seeded with sentinels and must be unchanged
+    after the Main-page-1 bank-0 copy stub saves/restores $0180-$01D7.
   * BANKS renders the cube into the 1600-B shadow and calls the real shipped
     wozcube_color_end() (woz_dlores_blit_aux + woz_dlores_blit_main) and
     wozcube_color_set_hud() (woz_dlores_hud_row) with no test-only copies.
@@ -12,7 +14,8 @@ process ($C073=3, ALTZP=1, RAMRD=RAMWRT=1, BANK_ID $FF2E=3):
     sentinels (0xAA Main, 0x55 Aux, 0x5A holes) and dumped after BANKS:
       - rows 0..19 in Main/Aux match the rendered Main/Aux shadows exactly,
       - rows 20..23 match the 80-column HUD interleave (high-bit, 0xA0 pad),
-      - 0/64 screen holes preserved in BOTH banks.
+      - 0/64 screen holes preserved in BOTH banks,
+      - Main page-1 $0180-$01DF sentinels preserved (0 bytes modified).
   * Measures exact 65C02 cycles with repeats=1/2 (NOP delta subtracted) for
     begin, HUD4/set_hud, end (Aux0+Main blit), and mesh drawing for
     cube/icosa/torus32/mesh64.
@@ -70,7 +73,8 @@ def build_guest(td, nm):
     if bss_end >= 0x4000:
         sys.exit("A2-4142: guest BSS $%04X overlaps param block $4000" % bss_end)
     for need in ("woz_dlores_blit_aux", "woz_dlores_hud_row",
-                 "woz_dlores_aux0_copy_row", "woz_dlores_aux0_row"):
+                 "woz_dlores_aux0_copy_row", "woz_dlores_aux0_row",
+                 "woz_dlores_main_copy_row", "woz_dlores_main_copy_row_asm"):
         if need not in syms:
             sys.exit("A2-4142: guest ELF missing %s symbol" % need)
     return guest, bss_end, guest.stat().st_size
@@ -79,10 +83,12 @@ def build_guest(td, nm):
 def make_assets(td):
     assets = td / "assets"
     assets.mkdir()
-    # main:0x0800 jmp $0180 ; page1 runs from Main until ALTZP on, then the
-    # identical aux3:0x0180 tail performs the jmp $0800 into the guest.
-    # (main:0x0400-0x07FF is the seeded display page.)
-    (assets / "enter.bin").write_bytes(bytes.fromhex("4C 80 01"))
+    # main:0x0800 jmp $0140 ; page1 runs from Main until ALTZP on, then the
+    # identical aux3:0x0140 tail performs the jmp $0800 into the guest.
+    # (main:$0180-$01DF is the Main page-1 sentinel range checked after
+    # BANKS; main:0x0400-0x07FF is the seeded display page; $0140 avoids
+    # a2emu65's $0101/$0102 and $01FE/$01FF RTS sentinels.)
+    (assets / "enter.bin").write_bytes(bytes.fromhex("4C 40 01"))
     page1 = bytes.fromhex(
         "A9 03"          # lda #3
         "8D 73 C0"       # sta $C073 (RamWorks bank 3)
@@ -92,6 +98,8 @@ def make_assets(td):
         "4C 00 08")      # jmp $0800 (fetched from aux3 page1)
     (assets / "page1_main.bin").write_bytes(page1)
     (assets / "page1_aux3.bin").write_bytes(page1)
+    sentinel = bytes((0x6B + i * 7) & 0xFF for i in range(0x60))
+    (assets / "page1_sentinel.bin").write_bytes(sentinel)
     (assets / "bank3.bin").write_bytes(b"\x03")
     seed_main = bytearray([0xAA] * 1024)
     seed_aux = bytearray([0x55] * 1024)
@@ -118,8 +126,9 @@ def emu_run(emu, guest, par_file, op, reps, assets, dumps=()):
     par_file.write_bytes(bytes([op, reps]))
     cmd = [emu,
            "--load", "main:0x0800:%s" % (assets / "enter.bin"),
-           "--load", "main:0x0180:%s" % (assets / "page1_main.bin"),
-           "--load", "aux3:0x0180:%s" % (assets / "page1_aux3.bin"),
+           "--load", "main:0x0140:%s" % (assets / "page1_main.bin"),
+           "--load", "aux3:0x0140:%s" % (assets / "page1_aux3.bin"),
+           "--load", "main:0x0180:%s" % (assets / "page1_sentinel.bin"),
            "--load", "aux3:0x0800:%s" % guest,
            "--load", "aux3:0x4000:%s" % par_file,
            "--load", "rom:0xFF2E:%s" % (assets / "bank3.bin"),
@@ -154,6 +163,7 @@ def verify_banks(emu, guest, par_file, assets):
     cyc, res, d = emu_run(
         emu, guest, par_file, 8, 1, assets,
         ("main:0x400:0x400", "aux0:0x400:0x400",
+         "main:0x180:0x60",
          "aux3:0x5000:800", "aux3:0x5400:800"))
     if len(res) < 6 or res[0] != 8 or res[1] != 1 or res[2] != 0 or res[5] != 12:
         sys.exit("A2-4142: BANKS result mismatch %r" % res)
@@ -185,11 +195,18 @@ def verify_banks(emu, guest, par_file, assets):
                          (bank, off))
     if sa == sm:
         sys.exit("A2-4142: BANKS Aux and Main shadows are identical")
+    p1 = d.get(("main", 0x180))
+    want_p1 = bytes((0x6B + i * 7) & 0xFF for i in range(0x60))
+    if p1 != want_p1:
+        bad = [i for i in range(0x60) if not p1 or p1[i] != want_p1[i]]
+        sys.exit("A2-4142: BANKS modified Main page-1 $0180-$01DF "
+                 "(%d bytes, first $%04X)" %
+                 (len(bad), 0x180 + bad[0] if bad else 0x180))
     if cyc <= 0:
         sys.exit("A2-4142: BANKS non-positive cycles")
     print("BANKS: bank3 ($C073=3) shipped blit+HUD -> Main+Aux0 rows 0..19 == "
-          "shadows, HUD rows 20..23 exact, 0/64 holes in both banks "
-          "(cycles=%d)" % cyc)
+          "shadows, HUD rows 20..23 exact, 0/64 holes in both banks, "
+          "Main page-1 $0180-$01DF preserved (cycles=%d)" % cyc)
 
 
 def main():

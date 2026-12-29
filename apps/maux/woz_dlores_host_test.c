@@ -67,10 +67,14 @@ static void test_colors(void)
           "bank0 HUD Aux row offset 1608");
     CHECK(offsetof(union woz_ascii_lores_shared, bank0.row_main) == 1648u,
           "bank0 HUD Main row offset 1648");
-    CHECK(offsetof(union woz_ascii_lores_shared, bank0.row_main) +
-          sizeof(((union woz_ascii_lores_shared *)0)->bank0.row_main) <=
-          sizeof(woz_ascii_lores_shared),
-          "bank0 staging fits inside 1944 B union tail (0 extra BSS)");
+    CHECK(offsetof(union woz_ascii_lores_shared, bank0.saved_p1) == 1688u,
+          "bank0 Main page-1 save area offset 1688 (88 B to 1775)");
+    CHECK(sizeof(((union woz_ascii_lores_shared *)0)->bank0.saved_p1) == 88u,
+          "bank0 Main page-1 save area is 88 bytes ($0180-$01D7)");
+    CHECK(offsetof(union woz_ascii_lores_shared, bank0.saved_p1) +
+          sizeof(((union woz_ascii_lores_shared *)0)->bank0.saved_p1) == 1776u &&
+          1776u <= sizeof(woz_ascii_lores_shared),
+          "bank0 staging/save fits inside 1944 B union tail (0 extra BSS)");
 }
 
 static void test_softswitches(void)
