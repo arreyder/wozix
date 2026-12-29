@@ -1,12 +1,55 @@
-# WPU Slot-1 Core-0 MicroSD Module Cache (GH #104 Slice 1, A2-4134)
+# WPU Slot-1 Core-0 MicroSD Module Cache (GH #104 Slice 1 A2-4134 + Slice 2 A2-4161)
 
-**Status:** HOST-qualified cache core, prep/verify CLI, and owner prep guide.
-**Nothing flashed; no hardware or MAME run was performed.** This is Slice 1 of
+**Status:** Slice 1 HOST-qualified cache core, prep/verify CLI, and owner prep
+guide; Slice 2 HOST-qualified Slot-1 runtime protocol wiring (`RT_LOAD_CACHED`,
+CAPS bit 6, transparent `$C090` fallback and optional write-through).
+**Nothing flashed; no hardware or MAME run was performed.** This is Slice 1+2 of
 GH `#104`: an 8.3-compatible FAT32 content-addressed layout, a pure-C cache
 core that reuses the existing `wpu_mod_v1` parser/verifier and Slot-1 SHA-256,
-a prep/verify tool, and this guide. Physical Core-0 SDIO/FatFs driver wiring
-(`FF_USE_LFN=0`, card detect, mount, DMA/IRQ policy) and on-card qualification
-are deliberately **Out of Scope — Slice 2**.
+a prep/verify tool, this guide, and the Slot-1 runtime protocol integration.
+Physical Core-0 SDIO/FatFs driver wiring (`FF_USE_LFN=0`, card detect, mount,
+DMA/IRQ policy) and on-card qualification are deliberately **Out of Scope — Slice 3**.
+
+## Slice 2 finalized Slot-1 protocol numbers (A2-4161)
+
+- **Opcode:** `WPU_S1F_OP_RT_LOAD_CACHED = 0x1B` (additive; existing runtime
+  opcodes `0x10..0x1A` and legacy `1..8` are unchanged). Reserved runtime
+  opcodes `0x1C..0x1F` still fail closed `WPU_RT_ERR_UNSUPPORTED`.
+- **CAPS bit:** `WPU_S1F_CAP_SD_CACHE = 0x40` (bit 6, additive; previously
+  reserved). Advertised **only** when a valid `wpu_sd_store_ops_t` backend is
+  attached, the cache object is linked, and the **Core-0-cached** `is_present()`
+  result is 1. Core 1 reads the cached flag only and never calls store/FatFs
+  callbacks. Attach with `wpu_rt_fast_attach_sd(f, ops)` (`NULL` detaches);
+  refresh cached presence on Core 0 with `wpu_rt_fast_sd_present_refresh(f)`
+  (also refreshed once at each RT job start on Core 0).
+- **Request frame:** exact 40-byte little-endian frame from section 2
+  (`module_id u32`, `version u32`, `expected_sha256[32]`). Wrong length returns
+  `WPU_RT_ERR_BAD_PAYLOAD` with RESULT = `WPU_SD_ERR_PARAM`.
+- **Status/result mapping:** on `WPU_SD_OK`, the verified module is parsed,
+  ceiling-checked, and atomically published into a runtime slot exactly like
+  `$C090` `RT_LOAD_END`. On any error the active runtime slots and
+  load/exec session stay untouched, the staging buffer is scrubbed, STATUS
+  returns an explicit error, and RESULT carries the raw `wpu_sd_status_t`:
+  `NO_CARD -> WPU_RT_ERR_CACHE_NO_CARD (18)`,
+  `MISS -> WPU_RT_ERR_CACHE_MISS (19)`,
+  `IO -> WPU_RT_ERR_CACHE_IO (20)`,
+  `SIZE -> WPU_RT_ERR_CACHE_SIZE (21)`,
+  `HASH -> WPU_RT_ERR_CACHE_HASH (22)`,
+  `VERIFY -> WPU_RT_ERR_VERIFY (10)`, `PARAM -> WPU_RT_ERR_BAD_PAYLOAD (16)`.
+  Any non-OK status means the 65C02 guest falls back to `$C090` streaming.
+- **Write-through:** after a successful `$C090` stream load (`RT_LOAD_END`
+  verify+publish), if a backend with `write_file` is attached, the runtime
+  calls `wpu_sd_cache_store()` with the full SHA-256 of the streamed image.
+  The result is ignored: absent cards, read-only stores and write errors never
+  fail the stream load. Subsequent `RT_LOAD_CACHED` hits the cache without
+  re-streaming.
+- **Isolation:** all store callbacks (`is_present`, `read_file`, `write_file`),
+  SHA-256, and `wpu_verify()` run on Core 0 only; the Core-1 bus loop, shadow
+  bank, ISR and PIO reply path are unchanged and never touch SD I/O.
+- **HOST tests:** `make -C firmware/wpu-rp2350 test-plain test-sanitize`
+  (includes new CAPS/hit/miss/corrupt/verify/fallback/write-through cases in
+  `tests/test_wpu_rt_fast.c`) plus the Slice 1
+  `scripts/host-tests.d/test-a2-4134-wpu-sd-cache.py`.
 
 ## 1. Prepare the MicroSD card (owner steps)
 
@@ -138,9 +181,9 @@ by the Slot-1 PIO bus (`GPIO0..27`) and the W5500/ETH SPI assignment.
   uses `pico_set_binary_type(... copy_to_ram)` so flash misses cannot stall
   Core 1's bus loop. Cross-core handoff uses generation-tagged/atomic state
   (the existing fast-plane pattern), never shared mutable FatFs buffers.
-- Slice 1 defines this boundary with a storage-callback abstraction only. The
+- Slice 1/2 define this boundary with a storage-callback abstraction only. The
   physical Core-0 FatFs/SDIO driver, card-detect wiring, mount/unmount policy,
-  stack/size gating, and target image integration are **Slice 2** work and
+  stack/size gating, and target image integration are **Slice 3** work and
   require separate review; **no hardware flashing is authorized or performed
   here**.
 

@@ -67,6 +67,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "wpu_sd_cache.h"
+
 #define WPU_S1F_REG_ID0    0x0u
 #define WPU_S1F_REG_ID1    0x1u
 #define WPU_S1F_REG_SLOT   0x2u
@@ -89,10 +91,16 @@
 #define WPU_S1F_CAP_SHA256  0x08u
 #define WPU_S1F_CAP_STREAM  0x10u /* A2-3684 streaming SHA-256/CRC-32 */
 #define WPU_S1F_CAP_RUNTIME 0x20u /* A2-3971 dynamic runtime ABI v1 (RFC #125) */
+/* A2-4161 (GH #104 Slice 2): RT_LOAD_CACHED is supported when a
+ * wpu_sd_store_ops_t backend is attached AND its cached is_present()
+ * reports a card. Bit 6 was reserved in ABI v1.0; older clients ignore
+ * unknown CAPS bits. */
+#define WPU_S1F_CAP_SD_CACHE 0x40u
 #define WPU_S1F_CAPS \
     (WPU_S1F_CAP_MAILBOX | WPU_S1F_CAP_FIFO | WPU_S1F_CAP_CRC32 | \
      WPU_S1F_CAP_SHA256 | WPU_S1F_CAP_STREAM)
 #define WPU_S1F_CAPS_RUNTIME (WPU_S1F_CAPS | WPU_S1F_CAP_RUNTIME)
+#define WPU_S1F_CAPS_RUNTIME_SD (WPU_S1F_CAPS_RUNTIME | WPU_S1F_CAP_SD_CACHE)
 
 #define WPU_S1F_STATUS_DONE 0x80u
 #define WPU_S1F_STATUS_BUSY 0x40u
@@ -150,6 +158,13 @@
 #define WPU_RT_ERR_CANCELLED    15u
 #define WPU_RT_ERR_BAD_PAYLOAD  16u
 #define WPU_RT_ERR_UNSUPPORTED  17u
+/* A2-4161 (GH #104 Slice 2): RT_LOAD_CACHED cache errors map 1:1 from
+ * wpu_sd_status_t; RESULT carries the raw wpu_sd_status_t value. */
+#define WPU_RT_ERR_CACHE_NO_CARD 18u
+#define WPU_RT_ERR_CACHE_MISS    19u
+#define WPU_RT_ERR_CACHE_IO      20u
+#define WPU_RT_ERR_CACHE_SIZE    21u
+#define WPU_RT_ERR_CACHE_HASH    22u
 
 /* A2-3971 runtime opcodes (RFC #125 section 3.2.1); legacy 1..8 frozen. */
 #define WPU_S1F_OP_RT_INFO        0x10u
@@ -163,6 +178,9 @@
 #define WPU_S1F_OP_RT_EXEC_END    0x18u
 #define WPU_S1F_OP_RT_CANCEL      0x19u
 #define WPU_S1F_OP_RT_UNLOAD      0x1Au
+/* A2-4161: additive cached-load opcode; reserved 0x1C..0x1F stay
+ * fail-closed UNSUPPORTED. */
+#define WPU_S1F_OP_RT_LOAD_CACHED 0x1Bu
 
 /* A2-3971 frozen INFO descriptor values (RFC #125 section 3.1.3). */
 #define WPU_RT_SIGNATURE              0x54525057u
@@ -358,6 +376,12 @@ typedef struct {
      * copied to rt_out_* by poll() on a matching result_gen. */
     uint16_t work_rt_out_len;
     uint8_t work_rt_out_active;
+    /* A2-4161 (GH #104 Slice 2): attached Core-0 SD store backend and
+     * cached card presence for the Core-1-read CAPS bit. Core 0 writes
+     * these at attach/refresh and runs all store callbacks; Core 1 only
+     * atomic-loads sd_present and never invokes SD/FatFs I/O. */
+    const wpu_sd_store_ops_t *sd_store;
+    volatile uint8_t sd_present;
 } wpu_a2pico2_slot1_fast_t;
 
 void wpu_a2pico2_slot1_fast_reset(wpu_a2pico2_slot1_fast_t *f);
@@ -410,11 +434,26 @@ uint8_t wpu_rt_fast_exec(wpu_a2pico2_slot1_fast_t *f, uint8_t op,
                          const uint8_t *payload, uint32_t len);
 void wpu_rt_fast_on_reset(wpu_a2pico2_slot1_fast_t *f);
 void wpu_rt_fast_idle_cleanup(wpu_a2pico2_slot1_fast_t *f);
+/* A2-4161 (GH #104 Slice 2): attach/detach a Core-0 SD store backend
+ * (NULL detaches), refresh the cached card-presence on Core 0, and the
+ * live state-aware CAPS value (safe on Core 1: reads cached sd_present,
+ * never calls store callbacks). */
+void wpu_rt_fast_attach_sd(wpu_a2pico2_slot1_fast_t *f,
+                           const wpu_sd_store_ops_t *ops);
+int wpu_rt_fast_sd_present_refresh(wpu_a2pico2_slot1_fast_t *f);
+uint8_t wpu_rt_fast_caps(const wpu_a2pico2_slot1_fast_t *f);
 /* Live CAPS value: bit5 only when the runtime is actually linked. */
 static inline uint8_t wpu_a2pico2_slot1_fast_caps(void)
 {
     return (uint8_t)(WPU_S1F_CAPS |
                      (wpu_rt_fast_available() ? WPU_S1F_CAP_RUNTIME : 0u));
+}
+/* State-aware live CAPS: adds bit6 only when the runtime is linked, a
+ * backend is attached, cached card presence is 1, and sd_cache linked. */
+static inline uint8_t wpu_a2pico2_slot1_fast_caps_for(
+    const wpu_a2pico2_slot1_fast_t *f)
+{
+    return wpu_rt_fast_caps(f);
 }
 
 /* One-shot SHA-256 (FIPS 180-4) over a staged buffer; exposed for tests. */

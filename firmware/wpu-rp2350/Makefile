@@ -29,6 +29,7 @@ SRCS = $(SRCDIR)/wpu_crc.c \
        $(SRCDIR)/wpu_a2pico2_slot1.c \
        $(SRCDIR)/wpu_a2pico2_slot1_fast.c \
        $(SRCDIR)/wpu_rt_fast.c \
+       $(SRCDIR)/wpu_sd_cache.c \
        $(SRCDIR)/wpu_a2pico2_slot1_rom.c \
        $(SRCDIR)/wpu_board_cogs.c \
        $(SRCDIR)/wpu_board_cogs_open.c \
@@ -36,7 +37,8 @@ SRCS = $(SRCDIR)/wpu_crc.c \
        $(SRCDIR)/wpu_usb_cdc.c
 HDRS = $(INCDIR)/wpu_abi.h $(INCDIR)/wpu_bsp.h $(INCDIR)/wpu_usb_cdc.h \
        $(INCDIR)/wpu_gpio_safe.h $(INCDIR)/w5500_spi_iface.h \
-       $(INCDIR)/wpu_a2pico2_slot1_rom.h
+       $(INCDIR)/wpu_a2pico2_slot1_rom.h \
+       $(INCDIR)/wpu_a2pico2_slot1_fast.h $(INCDIR)/wpu_sd_cache.h
 OBJS = $(BUILD)/wpu_crc.o \
        $(BUILD)/wpu_ring.o \
        $(BUILD)/wpu_proto.o \

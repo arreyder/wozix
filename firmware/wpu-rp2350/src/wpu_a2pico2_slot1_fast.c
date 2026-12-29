@@ -43,6 +43,29 @@ void wpu_rt_fast_on_reset(wpu_a2pico2_slot1_fast_t *f) { (void)f; }
 void wpu_rt_fast_idle_cleanup(wpu_a2pico2_slot1_fast_t *f)
     __attribute__((weak));
 void wpu_rt_fast_idle_cleanup(wpu_a2pico2_slot1_fast_t *f) { (void)f; }
+void wpu_rt_fast_attach_sd(wpu_a2pico2_slot1_fast_t *f,
+                           const wpu_sd_store_ops_t *ops)
+    __attribute__((weak));
+void wpu_rt_fast_attach_sd(wpu_a2pico2_slot1_fast_t *f,
+                           const wpu_sd_store_ops_t *ops)
+{
+    (void)f;
+    (void)ops;
+}
+int wpu_rt_fast_sd_present_refresh(wpu_a2pico2_slot1_fast_t *f)
+    __attribute__((weak));
+int wpu_rt_fast_sd_present_refresh(wpu_a2pico2_slot1_fast_t *f)
+{
+    (void)f;
+    return 0;
+}
+uint8_t wpu_rt_fast_caps(const wpu_a2pico2_slot1_fast_t *f)
+    __attribute__((weak));
+uint8_t wpu_rt_fast_caps(const wpu_a2pico2_slot1_fast_t *f)
+{
+    (void)f;
+    return wpu_a2pico2_slot1_fast_caps();
+}
 
 static void s1f_sha256_block(uint32_t h[8], const uint8_t *p);
 static const uint32_t s1f_h0[8] = {0x6a09e667u,0xbb67ae85u,0x3c6ef372u,0xa54ff53au,
@@ -253,7 +276,7 @@ static int s1f_is_stream_op(uint8_t op)
 
 static int s1f_is_rt_op(uint8_t op)
 {
-    return op >= WPU_S1F_OP_RT_INFO && op <= WPU_S1F_OP_RT_UNLOAD;
+    return op >= WPU_S1F_OP_RT_INFO && op <= WPU_S1F_OP_RT_LOAD_CACHED;
 }
 
 static void s1f_begin(wpu_a2pico2_slot1_fast_t *f)
@@ -263,8 +286,8 @@ static void s1f_begin(wpu_a2pico2_slot1_fast_t *f)
      * STATUS/RESULT/OUT_LEN/FIFO/module/session/output untouched. */
     if (f->op == WPU_S1F_OP_RT_INFO)
         return;
-    if (f->op > WPU_S1F_OP_RT_UNLOAD && f->op < 0x20u) {
-        /* Reserved v1 runtime opcodes 0x1B..0x1F fail closed
+    if (f->op > WPU_S1F_OP_RT_LOAD_CACHED && f->op < 0x20u) {
+        /* Reserved v1 runtime opcodes 0x1C..0x1F fail closed
          * without mutating state (legacy gaps 0x09..0x0F below
          * keep the frozen NO_OP behavior). */
         s1f_fail(f, WPU_RT_ERR_UNSUPPORTED);
@@ -905,7 +928,7 @@ uint8_t wpu_a2pico2_slot1_fast_read(wpu_a2pico2_slot1_fast_t *f, unsigned reg)
     case WPU_S1F_REG_ID1: return WPU_S1F_ID1;
     case WPU_S1F_REG_SLOT: return WPU_S1F_SLOT;
     case WPU_S1F_REG_CAPS:
-        return wpu_a2pico2_slot1_fast_caps();
+        return wpu_rt_fast_caps(f);
     case WPU_S1F_REG_STATUS: return f->status;
     case WPU_S1F_REG_CTRL: return f->last_ctrl;
     case WPU_S1F_REG_FIFO:

@@ -396,7 +396,7 @@ static void test_malformed(void)
     CHECK(rt_exec_hdr(&f, WPU_S1F_OP_RT_EXEC, 0xA270u, 4, 1,
                       (const uint8_t *)"x", 1, &result, NULL,
                       NULL) == WPU_RT_ERR_BAD_PAYLOAD);
-    CHECK(rt_cmd(&f, 0x1Bu, NULL, 0, NULL, NULL,
+    CHECK(rt_cmd(&f, 0x1Cu, NULL, 0, NULL, NULL,
                  NULL) == WPU_RT_ERR_UNSUPPORTED);
     CHECK(rt_cmd(&f, 0x09u, NULL, 0, NULL, NULL,
                  NULL) == WPU_S1F_ERR_NO_OP); /* legacy gap frozen */
@@ -858,6 +858,401 @@ static void test_abort_races_and_stale_output(void)
     }
 }
 
+/* --- A2-4161 (GH #104 Slice 2): SD cache RT_LOAD_CACHED ------------- */
+
+typedef struct {
+    int present;
+    int read_only;
+    int io_error;
+    int has_file;
+    char path[WPU_SD_PATH_MAX];
+    uint8_t data[WPU_SD_MAX_IMAGE_BYTES];
+    size_t len;
+    unsigned present_calls;
+    unsigned read_calls;
+    unsigned write_calls;
+} rt_fake_sd_t;
+
+static void rt_fake_init(rt_fake_sd_t *s)
+{
+    memset(s, 0, sizeof *s);
+    s->present = 1;
+}
+
+static int rt_fake_is_present(void *ctx)
+{
+    rt_fake_sd_t *s = (rt_fake_sd_t *)ctx;
+    s->present_calls++;
+    return s->present;
+}
+
+static int rt_fake_read_file(void *ctx, const char *path, uint8_t *buf,
+                             size_t cap, size_t *out_len)
+{
+    rt_fake_sd_t *s = (rt_fake_sd_t *)ctx;
+    s->read_calls++;
+    if (s->io_error)
+        return WPU_SD_ERR_IO;
+    if (!s->has_file || strcmp(s->path, path) != 0)
+        return WPU_SD_ERR_MISS;
+    if (s->len > cap) {
+        if (out_len != NULL)
+            *out_len = s->len;
+        return WPU_SD_ERR_SIZE;
+    }
+    memcpy(buf, s->data, s->len);
+    if (out_len != NULL)
+        *out_len = s->len;
+    return WPU_SD_OK;
+}
+
+static int rt_fake_write_file(void *ctx, const char *path,
+                              const uint8_t *data, size_t len)
+{
+    rt_fake_sd_t *s = (rt_fake_sd_t *)ctx;
+    s->write_calls++;
+    if (!s->present)
+        return WPU_SD_ERR_NO_CARD;
+    if (s->read_only || s->io_error)
+        return WPU_SD_ERR_IO;
+    if (strlen(path) >= sizeof s->path || len > sizeof s->data)
+        return WPU_SD_ERR_SIZE;
+    memset(s->path, 0, sizeof s->path);
+    memcpy(s->path, path, strlen(path) + 1u);
+    memcpy(s->data, data, len);
+    s->len = len;
+    s->has_file = 1;
+    return WPU_SD_OK;
+}
+
+static const wpu_sd_store_ops_t RT_FAKE_SD_OPS = {
+    NULL, rt_fake_is_present, rt_fake_read_file, rt_fake_write_file
+};
+
+static void rt_fake_set_file_sha(rt_fake_sd_t *s, uint32_t module_id,
+                                 const uint8_t sha[WPU_SD_SHA256_BYTES],
+                                 const uint8_t *data, size_t len)
+{
+    char path[WPU_SD_PATH_MAX];
+
+    CHECK(wpu_sd_format_path(module_id, sha, path, sizeof path) ==
+          WPU_SD_OK);
+    CHECK(len <= sizeof s->data);
+    CHECK(strlen(path) < sizeof s->path);
+    memset(s->path, 0, sizeof s->path);
+    memcpy(s->path, path, strlen(path) + 1u);
+    memcpy(s->data, data, len);
+    s->len = len;
+    s->has_file = 1;
+}
+
+static void rt_fake_set_file(rt_fake_sd_t *s, uint32_t module_id,
+                             const uint8_t *image, size_t len)
+{
+    uint8_t sha[WPU_SD_SHA256_BYTES];
+
+    wpu_s1f_sha256(image, (uint16_t)len, sha);
+    rt_fake_set_file_sha(s, module_id, sha, image, len);
+}
+
+static void rt_build_frame(uint32_t module_id, const uint8_t *image,
+                           size_t len, uint8_t frame[WPU_SD_REQUEST_BYTES])
+{
+    wpu_sd_rt_load_cached_t req;
+
+    memset(&req, 0, sizeof req);
+    req.module_id = module_id;
+    req.version = WPU_VERSION;
+    wpu_s1f_sha256(image, (uint16_t)len, req.expected_sha256);
+    CHECK(wpu_sd_encode_request(&req, frame) == WPU_SD_REQUEST_BYTES);
+}
+
+static size_t build_raw_module(uint8_t *out, uint32_t module_id,
+                               const uint8_t *code, size_t code_len)
+{
+    memset(out, 0, WPU_HEADER_LEN + code_len);
+    wr32(out + 0, WPU_MAGIC);
+    wr16(out + 4, (uint16_t)WPU_VERSION);
+    wr16(out + 6, (uint16_t)WPU_HEADER_LEN);
+    wr32(out + 8, module_id);
+    wr32(out + 12, (uint32_t)code_len);
+    wr32(out + 16, 16u);
+    wr32(out + 20, 8u);
+    wr32(out + 24, 100u);
+    wr32(out + 28, 0u);
+    wr32(out + 32, 0u);
+    wr32(out + 36, wpu_crc32(code, code_len));
+    wr32(out + 40, 0u);
+    wr32(out + 44, 0u);
+    memcpy(out + WPU_HEADER_LEN, code, code_len);
+    return WPU_HEADER_LEN + code_len;
+}
+
+static void test_sd_cache_caps_and_hit(void)
+{
+    static wpu_a2pico2_slot1_fast_t f, f2;
+    static uint8_t img[WPU_RT_MAX_MODULE_BYTES];
+    static uint8_t data[1000];
+    static rt_fake_sd_t store;
+    wpu_sd_store_ops_t ops;
+    uint8_t frame[WPU_SD_REQUEST_BYTES];
+    uint8_t out[8], out2[8];
+    uint16_t img_len, out_len = 0, out_len2 = 0;
+    uint32_t result = 0, result2 = 0, expect;
+    uint8_t code;
+    unsigned calls;
+
+    wpu_a2pico2_slot1_fast_reset(&f);
+    rt_reset(&f);
+    CHECK((wpu_a2pico2_slot1_fast_read(&f, WPU_S1F_REG_CAPS) &
+           WPU_S1F_CAP_SD_CACHE) == 0u);
+    img_len = build_substr(img, sizeof img, "WPU-RT1");
+    rt_build_frame(0xA270u, img, img_len, frame);
+    rt_fake_init(&store);
+    store.present = 0;
+    rt_fake_set_file(&store, 0xA270u, img, img_len);
+    ops = RT_FAKE_SD_OPS;
+    ops.ctx = &store;
+    wpu_rt_fast_attach_sd(&f, &ops);
+    CHECK((wpu_a2pico2_slot1_fast_read(&f, WPU_S1F_REG_CAPS) &
+           WPU_S1F_CAP_SD_CACHE) == 0u);
+    /* Core-1 CAPS read uses cached presence: zero is_present calls. */
+    calls = store.present_calls;
+    (void)wpu_a2pico2_slot1_fast_read(&f, WPU_S1F_REG_CAPS);
+    CHECK(store.present_calls == calls);
+    code = rt_cmd(&f, WPU_S1F_OP_RT_LOAD_CACHED, frame,
+                  WPU_SD_REQUEST_BYTES, &result, NULL, NULL);
+    CHECK(code == WPU_RT_ERR_CACHE_NO_CARD);
+    CHECK(result == (uint32_t)WPU_SD_ERR_NO_CARD);
+    CHECK(rt_exec_hdr(&f, WPU_S1F_OP_RT_EXEC, 0xA270u, 4, 0,
+                      (const uint8_t *)"WPU-RT1", 7, &result, NULL,
+                      NULL) == WPU_RT_ERR_NO_MODULE);
+    store.present = 1;
+    CHECK(wpu_rt_fast_sd_present_refresh(&f) == 1);
+    CHECK((wpu_a2pico2_slot1_fast_read(&f, WPU_S1F_REG_CAPS) &
+           WPU_S1F_CAP_SD_CACHE) != 0u);
+    wpu_rt_fast_attach_sd(&f, NULL);
+    CHECK((wpu_a2pico2_slot1_fast_read(&f, WPU_S1F_REG_CAPS) &
+           WPU_S1F_CAP_SD_CACHE) == 0u);
+    wpu_rt_fast_attach_sd(&f, &ops);
+    CHECK((wpu_a2pico2_slot1_fast_read(&f, WPU_S1F_REG_CAPS) &
+           WPU_S1F_CAP_SD_CACHE) != 0u);
+    calls = store.read_calls;
+    code = rt_cmd(&f, WPU_S1F_OP_RT_LOAD_CACHED, frame,
+                  WPU_SD_REQUEST_BYTES, &result, NULL, NULL);
+    CHECK(code == WPU_S1F_ERR_OK);
+    CHECK(store.read_calls == calls + 1u);
+    memset(data, 'x', sizeof data);
+    memcpy(data + 10, "WPU-RT1", 7);
+    memcpy(data + 500, "WPU-RT1", 7);
+    memcpy(data + 993, "WPU-RT1", 7);
+    expect = count_overlapping(data, sizeof data,
+                               (const uint8_t *)"WPU-RT1", 7);
+    CHECK(expect == 3u);
+    code = rt_exec_hdr(&f, WPU_S1F_OP_RT_EXEC, 0xA270u, 4, 0,
+                       data, (uint16_t)sizeof data, &result, out,
+                       &out_len);
+    CHECK(code == WPU_S1F_ERR_OK);
+    CHECK(result == expect && out_len == 4u);
+    CHECK(((uint32_t)out[0] | ((uint32_t)out[1] << 8) |
+           ((uint32_t)out[2] << 16) | ((uint32_t)out[3] << 24)) ==
+          expect);
+    /* Bit-exact vs the existing $C090 streaming load path. */
+    wpu_a2pico2_slot1_fast_reset(&f2);
+    rt_reset(&f2);
+    CHECK(rt_load(&f2, img, img_len, 0xA270u, 512u) == WPU_S1F_ERR_OK);
+    code = rt_exec_hdr(&f2, WPU_S1F_OP_RT_EXEC, 0xA270u, 4, 0,
+                       data, (uint16_t)sizeof data, &result2, out2,
+                       &out_len2);
+    CHECK(code == WPU_S1F_ERR_OK);
+    CHECK(result2 == result && out_len2 == out_len);
+    CHECK(memcmp(out, out2, out_len) == 0);
+    wpu_rt_fast_attach_sd(&f, NULL);
+}
+
+static void test_sd_cache_errors_preserve_state(void)
+{
+    static wpu_a2pico2_slot1_fast_t f;
+    static uint8_t img[WPU_RT_MAX_MODULE_BYTES];
+    static uint8_t bad[WPU_RT_MAX_MODULE_BYTES];
+    static uint8_t corrupt[WPU_RT_MAX_MODULE_BYTES];
+    static rt_fake_sd_t store;
+    static const uint8_t bad_code[] = {0xffu};
+    wpu_sd_store_ops_t ops;
+    uint8_t frame[48], sha[WPU_SD_SHA256_BYTES];
+    uint8_t out[8];
+    uint16_t img_len, bad_len, out_len = 0;
+    uint32_t result = 0;
+    uint8_t code;
+    int i;
+
+    wpu_a2pico2_slot1_fast_reset(&f);
+    rt_reset(&f);
+    img_len = build_substr(img, sizeof img, "WPU-RT1");
+    CHECK(rt_load(&f, img, img_len, 0xA270u, 4096u) == WPU_S1F_ERR_OK);
+    CHECK(rt_exec_hdr(&f, WPU_S1F_OP_RT_EXEC, 0xA270u, 4, 0,
+                      (const uint8_t *)"WPU-RT1", 7, &result, out,
+                      &out_len) == WPU_S1F_ERR_OK && result == 1u);
+    rt_fake_init(&store);
+    store.present = 1;
+    ops = RT_FAKE_SD_OPS;
+    ops.ctx = &store;
+    wpu_rt_fast_attach_sd(&f, &ops);
+    rt_build_frame(0xA270u, img, img_len, frame);
+
+    /* Cache miss: explicit MISS, armed module untouched. */
+    code = rt_cmd(&f, WPU_S1F_OP_RT_LOAD_CACHED, frame,
+                  WPU_SD_REQUEST_BYTES, &result, NULL, NULL);
+    CHECK(code == WPU_RT_ERR_CACHE_MISS);
+    CHECK(result == (uint32_t)WPU_SD_ERR_MISS);
+    CHECK(rt_exec_hdr(&f, WPU_S1F_OP_RT_EXEC, 0xA270u, 4, 0,
+                      (const uint8_t *)"WPU-RT1", 7, &result, out,
+                      &out_len) == WPU_S1F_ERR_OK && result == 1u);
+
+    /* Absent card: explicit NO_CARD, armed module untouched. */
+    store.present = 0;
+    code = rt_cmd(&f, WPU_S1F_OP_RT_LOAD_CACHED, frame,
+                  WPU_SD_REQUEST_BYTES, &result, NULL, NULL);
+    CHECK(code == WPU_RT_ERR_CACHE_NO_CARD);
+    CHECK(result == (uint32_t)WPU_SD_ERR_NO_CARD);
+    CHECK(rt_exec_hdr(&f, WPU_S1F_OP_RT_EXEC, 0xA270u, 4, 0,
+                      (const uint8_t *)"WPU-RT1", 7, &result, out,
+                      &out_len) == WPU_S1F_ERR_OK && result == 1u);
+
+    /* 1-bit corrupt blob under the expected digest path: HASH. */
+    store.present = 1;
+    memcpy(corrupt, img, img_len);
+    corrupt[img_len - 1u] ^= 0x01u;
+    wpu_s1f_sha256(img, img_len, sha);
+    rt_fake_set_file_sha(&store, 0xA270u, sha, corrupt, img_len);
+    code = rt_cmd(&f, WPU_S1F_OP_RT_LOAD_CACHED, frame,
+                  WPU_SD_REQUEST_BYTES, &result, NULL, NULL);
+    CHECK(code == WPU_RT_ERR_CACHE_HASH);
+    CHECK(result == (uint32_t)WPU_SD_ERR_HASH);
+    CHECK(rt_exec_hdr(&f, WPU_S1F_OP_RT_EXEC, 0xA270u, 4, 0,
+                      (const uint8_t *)"WPU-RT1", 7, &result, out,
+                      &out_len) == WPU_S1F_ERR_OK && result == 1u);
+
+    /* Structurally valid hash but verifier-rejected bytecode: VERIFY. */
+    bad_len = (uint16_t)build_raw_module(bad, 0xA270u, bad_code,
+                                         sizeof bad_code);
+    CHECK(wpu_verify(bad, bad_len) != WPU_OK);
+    rt_build_frame(0xA270u, bad, bad_len, frame);
+    rt_fake_set_file(&store, 0xA270u, bad, bad_len);
+    code = rt_cmd(&f, WPU_S1F_OP_RT_LOAD_CACHED, frame,
+                  WPU_SD_REQUEST_BYTES, &result, NULL, NULL);
+    CHECK(code == WPU_RT_ERR_VERIFY);
+    CHECK(result == (uint32_t)WPU_SD_ERR_VERIFY);
+    CHECK(rt_exec_hdr(&f, WPU_S1F_OP_RT_EXEC, 0xA270u, 4, 0,
+                      (const uint8_t *)"WPU-RT1", 7, &result, out,
+                      &out_len) == WPU_S1F_ERR_OK && result == 1u);
+
+    /* Malformed frame lengths: BAD_PAYLOAD, active module untouched. */
+    for (i = 0; i < 3; i++) {
+        uint16_t flen = (i == 0) ? 39u : ((i == 1) ? 41u : 0u);
+        code = rt_cmd(&f, WPU_S1F_OP_RT_LOAD_CACHED, frame, flen,
+                      &result, NULL, NULL);
+        CHECK(code == WPU_RT_ERR_BAD_PAYLOAD);
+        CHECK(rt_exec_hdr(&f, WPU_S1F_OP_RT_EXEC, 0xA270u, 4, 0,
+                          (const uint8_t *)"WPU-RT1", 7, &result, out,
+                          &out_len) == WPU_S1F_ERR_OK && result == 1u);
+    }
+
+    /* Transparent $C090 streaming fallback after all cache errors. */
+    CHECK(rt_load(&f, img, img_len, 0xA270u, 4096u) == WPU_S1F_ERR_OK);
+    CHECK(rt_exec_hdr(&f, WPU_S1F_OP_RT_EXEC, 0xA270u, 4, 0,
+                      (const uint8_t *)"WPU-RT1", 7, &result, out,
+                      &out_len) == WPU_S1F_ERR_OK && result == 1u);
+    wpu_rt_fast_attach_sd(&f, NULL);
+}
+
+static void test_sd_cache_write_through(void)
+{
+    static wpu_a2pico2_slot1_fast_t f, f2, f3;
+    static uint8_t img[WPU_RT_MAX_MODULE_BYTES];
+    static rt_fake_sd_t store, ro_store, absent_store;
+    wpu_sd_store_ops_t ops, ro_ops, absent_ops;
+    uint8_t frame[WPU_SD_REQUEST_BYTES], out[8];
+    uint16_t img_len, out_len = 0;
+    uint32_t result = 0;
+    uint8_t code;
+    unsigned reads;
+    wpu_sd_rt_load_cached_t req;
+    char path[WPU_SD_PATH_MAX];
+
+    wpu_a2pico2_slot1_fast_reset(&f);
+    rt_reset(&f);
+    img_len = build_substr(img, sizeof img, "WPU-RT1");
+    rt_build_frame(0xA270u, img, img_len, frame);
+    memset(&req, 0, sizeof req);
+    req.module_id = 0xA270u;
+    req.version = WPU_VERSION;
+    wpu_s1f_sha256(img, img_len, req.expected_sha256);
+    CHECK(wpu_sd_format_path(0xA270u, req.expected_sha256, path,
+                             sizeof path) == WPU_SD_OK);
+
+    /* Writable store: $C090 stream load populates the cache. */
+    rt_fake_init(&store);
+    store.present = 1;
+    ops = RT_FAKE_SD_OPS;
+    ops.ctx = &store;
+    wpu_rt_fast_attach_sd(&f, &ops);
+    CHECK(rt_load(&f, img, img_len, 0xA270u, 512u) == WPU_S1F_ERR_OK);
+    CHECK(store.write_calls == 1u);
+    CHECK(store.has_file == 1 && strcmp(store.path, path) == 0);
+    CHECK(store.len == img_len &&
+          memcmp(store.data, img, img_len) == 0);
+    CHECK((wpu_a2pico2_slot1_fast_read(&f, WPU_S1F_REG_CAPS) &
+           WPU_S1F_CAP_SD_CACHE) != 0u);
+    /* Subsequent RT_LOAD_CACHED hits the cache without re-streaming. */
+    reads = store.read_calls;
+    code = rt_cmd(&f, WPU_S1F_OP_RT_LOAD_CACHED, frame,
+                  WPU_SD_REQUEST_BYTES, &result, NULL, NULL);
+    CHECK(code == WPU_S1F_ERR_OK);
+    CHECK(store.read_calls == reads + 1u);
+    code = rt_exec_hdr(&f, WPU_S1F_OP_RT_EXEC, 0xA270u, 4, 0,
+                       (const uint8_t *)"WPU-RT1", 7, &result, out,
+                       &out_len);
+    CHECK(code == WPU_S1F_ERR_OK && result == 1u && out_len == 4u);
+    CHECK(out[0] == 1u);
+
+    /* Read-only store: stream load still succeeds (write ignored). */
+    wpu_a2pico2_slot1_fast_reset(&f2);
+    rt_reset(&f2);
+    rt_fake_init(&ro_store);
+    ro_store.present = 1;
+    ro_store.read_only = 1;
+    ro_ops = RT_FAKE_SD_OPS;
+    ro_ops.ctx = &ro_store;
+    wpu_rt_fast_attach_sd(&f2, &ro_ops);
+    CHECK(rt_load(&f2, img, img_len, 0xA270u, 512u) == WPU_S1F_ERR_OK);
+    CHECK(ro_store.write_calls == 1u && ro_store.has_file == 0);
+    code = rt_exec_hdr(&f2, WPU_S1F_OP_RT_EXEC, 0xA270u, 4, 0,
+                       (const uint8_t *)"WPU-RT1", 7, &result, out,
+                       &out_len);
+    CHECK(code == WPU_S1F_ERR_OK && result == 1u && out_len == 4u);
+
+    /* Absent card: stream load succeeds, write_file never called. */
+    wpu_a2pico2_slot1_fast_reset(&f3);
+    rt_reset(&f3);
+    rt_fake_init(&absent_store);
+    absent_store.present = 0;
+    absent_ops = RT_FAKE_SD_OPS;
+    absent_ops.ctx = &absent_store;
+    wpu_rt_fast_attach_sd(&f3, &absent_ops);
+    CHECK((wpu_a2pico2_slot1_fast_read(&f3, WPU_S1F_REG_CAPS) &
+           WPU_S1F_CAP_SD_CACHE) == 0u);
+    CHECK(rt_load(&f3, img, img_len, 0xA270u, 512u) == WPU_S1F_ERR_OK);
+    CHECK(absent_store.write_calls == 0u);
+    code = rt_exec_hdr(&f3, WPU_S1F_OP_RT_EXEC, 0xA270u, 4, 0,
+                       (const uint8_t *)"WPU-RT1", 7, &result, out,
+                       &out_len);
+    CHECK(code == WPU_S1F_ERR_OK && result == 1u && out_len == 4u);
+    wpu_rt_fast_attach_sd(&f, NULL);
+    wpu_rt_fast_attach_sd(&f2, NULL);
+    wpu_rt_fast_attach_sd(&f3, NULL);
+}
+
 /* Linked into the test_wpu_a2pico2_slot1_fast binary (SLOT1_FAST_SRC);
  * returns its failure count. */
 int wpu_rt_fast_test_run(void)
@@ -870,6 +1265,9 @@ int wpu_rt_fast_test_run(void)
     test_cancel_unload_reset();
     test_slot_exhaustion_and_legacy();
     test_abort_races_and_stale_output();
+    test_sd_cache_caps_and_hit();
+    test_sd_cache_errors_preserve_state();
+    test_sd_cache_write_through();
     printf("test_wpu_rt_fast: %d checks, %d failures\n", checks, failures);
     return failures;
 }

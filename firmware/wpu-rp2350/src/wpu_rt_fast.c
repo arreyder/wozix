@@ -1,8 +1,9 @@
 /* wpu_rt_fast.c - dynamic WPU runtime Slice 1 (A2-3971, RFC #125 gh#17).
  *
- * Slot-1 fast-plane runtime commands 0x10..0x1A backed by the
+ * Slot-1 fast-plane runtime commands 0x10..0x1B backed by the
  * wpu-runtime verifier/VM (wpu_verify / wpu_vm_exec_fuel), zero
- * dynamic allocation. Executes on the Core-0 worker path only
+ * dynamic allocation.  0x1B (A2-4161) is RT_LOAD_CACHED over an
+ * attached Core-0 wpu_sd_store_ops_t backend. Executes on the Core-0 worker path only
  * (fast-plane bank handoff); the verifier's static scratch is
  * serialized by the single in-flight load. References to the
  * verifier/VM are weak: a binary that does not link them reports
@@ -24,11 +25,83 @@ extern int wpu_vm_exec_fuel(const uint8_t *mod, size_t len, uint8_t *mem,
                             size_t mem_cap, wpu_vm_t *vm, uint32_t in_len,
                             uint32_t fuel_budget,
                             uint32_t *result_out) __attribute__((weak));
+/* A2-4161 (GH #104 Slice 2): weak cache references keep binaries that
+ * link the runtime without wpu_sd_cache.c linkable; CAPS bit6 stays 0
+ * and RT_LOAD_CACHED fails closed when the cache is absent. */
+extern wpu_sd_status_t wpu_sd_cache_load_frame(
+    const wpu_sd_store_ops_t *ops, const uint8_t *frame, size_t frame_len,
+    uint8_t *dst, size_t dst_cap, size_t *out_len) __attribute__((weak));
+extern wpu_sd_status_t wpu_sd_cache_store(
+    const wpu_sd_store_ops_t *ops, const wpu_sd_rt_load_cached_t *req,
+    const uint8_t *image, size_t len) __attribute__((weak));
 
 int wpu_rt_fast_available(void)
 {
     return wpu_verify != NULL && wpu_parse_header != NULL &&
            wpu_vm_exec_fuel != NULL;
+}
+
+static int rt_sd_ops_valid(const wpu_sd_store_ops_t *ops)
+{
+    return ops != NULL && ops->is_present != NULL && ops->read_file != NULL;
+}
+
+uint8_t wpu_rt_fast_caps(const wpu_a2pico2_slot1_fast_t *f)
+{
+    uint8_t caps = WPU_S1F_CAPS;
+
+    if (wpu_rt_fast_available())
+        caps |= WPU_S1F_CAP_RUNTIME;
+    if (f != NULL && f->sd_store != NULL &&
+        wpu_sd_cache_load_frame != NULL &&
+        __atomic_load_n(&f->sd_present, __ATOMIC_ACQUIRE) != 0u)
+        caps |= WPU_S1F_CAP_SD_CACHE;
+    return caps;
+}
+
+/* Core 0 only: attach (NULL detaches) and cache initial card presence.
+ * Core 1 never calls this or any wpu_sd_store_ops_t callback. */
+void wpu_rt_fast_attach_sd(wpu_a2pico2_slot1_fast_t *f,
+                           const wpu_sd_store_ops_t *ops)
+{
+    int present = 0;
+
+    if (f == NULL)
+        return;
+    if (!rt_sd_ops_valid(ops))
+        ops = NULL;
+    f->sd_store = ops;
+    if (ops != NULL)
+        present = ops->is_present(ops->ctx) != 0;
+    __atomic_store_n(&f->sd_present, present ? 1u : 0u, __ATOMIC_RELEASE);
+}
+
+/* Core 0 only: refresh cached card presence after insertion/removal. */
+int wpu_rt_fast_sd_present_refresh(wpu_a2pico2_slot1_fast_t *f)
+{
+    int present = 0;
+
+    if (f == NULL)
+        return 0;
+    if (rt_sd_ops_valid(f->sd_store))
+        present = f->sd_store->is_present(f->sd_store->ctx) != 0;
+    __atomic_store_n(&f->sd_present, present ? 1u : 0u, __ATOMIC_RELEASE);
+    return present;
+}
+
+static uint8_t rt_sd_status_to_err(wpu_sd_status_t st)
+{
+    switch (st) {
+    case WPU_SD_OK: return WPU_S1F_ERR_OK;
+    case WPU_SD_ERR_NO_CARD: return WPU_RT_ERR_CACHE_NO_CARD;
+    case WPU_SD_ERR_MISS: return WPU_RT_ERR_CACHE_MISS;
+    case WPU_SD_ERR_IO: return WPU_RT_ERR_CACHE_IO;
+    case WPU_SD_ERR_SIZE: return WPU_RT_ERR_CACHE_SIZE;
+    case WPU_SD_ERR_HASH: return WPU_RT_ERR_CACHE_HASH;
+    case WPU_SD_ERR_VERIFY: return WPU_RT_ERR_VERIFY;
+    case WPU_SD_ERR_PARAM:
+    default: return WPU_RT_ERR_BAD_PAYLOAD;
+    }
 }
 
 uint32_t wpu_rt_fast_info(uint32_t selector)
@@ -233,6 +306,72 @@ static uint8_t rt_check_exec_header(wpu_a2pico2_slot1_fast_t *f,
     return WPU_S1F_ERR_OK;
 }
 
+/* Parse/validate a verified image and atomically publish it into a
+ * module slot (same-id replace, else free/stale slot, else round-robin
+ * eviction). The caller owns any prior load/exec discipline. */
+static uint8_t rt_publish_module(wpu_a2pico2_slot1_fast_t *f,
+                                 const uint8_t *image, uint32_t len,
+                                 uint32_t expected_id)
+{
+    wpu_header_t hdr;
+    const uint8_t *code = NULL;
+    wpu_rt_slot_t *slot;
+    int slot_idx;
+    unsigned i;
+
+    if (wpu_parse_header(image, len, &hdr, &code) != WPU_OK ||
+        hdr.module_id != expected_id ||
+        hdr.mem_ceiling > WPU_RT_MAX_ARENA_BYTES ||
+        hdr.fuel_budget > WPU_RT_MAX_INSTRUCTION_BUDGET ||
+        hdr.stack_ceiling > WPU_RT_MAX_STACK_ENTRIES) {
+        f->work_result = WPU_ERR_FORMAT;
+        return WPU_RT_ERR_VERIFY;
+    }
+    (void)code;
+    slot_idx = rt_find_slot(f, expected_id);
+    if (slot_idx < 0) {
+        for (i = 0; i < WPU_RT_MAX_MODULES; i++) {
+            if (!rt_slot_current(&f->rt_slots[i], f->rt_gen)) {
+                slot_idx = (int)i;
+                break;
+            }
+        }
+    }
+    if (slot_idx < 0) {
+        slot_idx = (int)(f->rt_evict_cursor % WPU_RT_MAX_MODULES);
+        f->rt_evict_cursor = (slot_idx + 1) % WPU_RT_MAX_MODULES;
+    }
+    slot = &f->rt_slots[slot_idx];
+    memcpy(slot->image, image, len);
+    slot->module_id = hdr.module_id;
+    slot->len = len;
+    slot->mem_ceiling = hdr.mem_ceiling;
+    slot->fuel_budget = hdr.fuel_budget;
+    slot->caps = hdr.caps;
+    slot->generation = f->rt_gen;
+    slot->loaded = 1;
+    return WPU_S1F_ERR_OK;
+}
+
+/* Optional Core-0 write-through after a verified $C090 stream load.
+ * Strictly non-fatal: absent cards, read-only stores and write errors
+ * never affect the already-published streamed module. */
+static void rt_sd_write_through(wpu_a2pico2_slot1_fast_t *f,
+                                const uint8_t *image, uint32_t len,
+                                uint32_t module_id)
+{
+    wpu_sd_rt_load_cached_t req;
+
+    if (!rt_sd_ops_valid(f->sd_store) ||
+        f->sd_store->write_file == NULL || wpu_sd_cache_store == NULL ||
+        len < WPU_HEADER_LEN || len > WPU_SD_MAX_IMAGE_BYTES)
+        return;
+    req.module_id = module_id;
+    req.version = (uint32_t)image[4] | ((uint32_t)image[5] << 8);
+    wpu_s1f_sha256(image, (uint16_t)len, req.expected_sha256);
+    (void)wpu_sd_cache_store(f->sd_store, &req, image, (size_t)len);
+}
+
 static uint8_t rt_run_vm(wpu_a2pico2_slot1_fast_t *f,
                          const wpu_rt_slot_t *slot, uint32_t in_len,
                          uint32_t fuel, uint32_t *fuel_left_out,
@@ -255,12 +394,9 @@ uint8_t wpu_rt_fast_exec(wpu_a2pico2_slot1_fast_t *f, uint8_t op,
                          const uint8_t *payload, uint32_t len)
 {
     uint32_t id, total, max_out, flags, res;
-    wpu_header_t hdr;
-    const uint8_t *code = NULL;
     wpu_rt_slot_t *slot;
     int slot_idx;
     uint8_t rc;
-    unsigned i;
 
     if (f == NULL || payload == NULL)
         return WPU_RT_ERR_BAD_STATE;
@@ -273,6 +409,10 @@ uint8_t wpu_rt_fast_exec(wpu_a2pico2_slot1_fast_t *f, uint8_t op,
     rt_reconcile_gens(f);
     f->work_rt_out_len = 0;
     f->work_rt_out_active = 0;
+    /* A2-4161: Core 0 refreshes cached card presence once per RT job
+     * so CAPS bit6 follows card insertion/removal without Core-1 I/O. */
+    if (f->sd_store != NULL)
+        (void)wpu_rt_fast_sd_present_refresh(f);
 
     switch (op) {
     case WPU_S1F_OP_RT_LOAD_BEGIN:
@@ -306,6 +446,7 @@ uint8_t wpu_rt_fast_exec(wpu_a2pico2_slot1_fast_t *f, uint8_t op,
 
     case WPU_S1F_OP_RT_LOAD_END: {
         int vrc; /* FW-07: wpu_verify returns int, keep full width */
+        uint32_t saved_len, saved_id;
 
         if (len != 0u) {
             rt_clear_load(f);
@@ -317,49 +458,58 @@ uint8_t wpu_rt_fast_exec(wpu_a2pico2_slot1_fast_t *f, uint8_t op,
             rt_clear_load(f);
             return WPU_RT_ERR_TRUNCATED;
         }
-        vrc = wpu_verify(f->rt_load_image, f->rt_load_received);
+        saved_len = f->rt_load_received;
+        saved_id = f->rt_load_id;
+        vrc = wpu_verify(f->rt_load_image, saved_len);
         if (vrc != WPU_OK) {
             f->work_result = (uint32_t)vrc;
             rt_clear_load(f);
             return WPU_RT_ERR_VERIFY;
         }
-        if (wpu_parse_header(f->rt_load_image, f->rt_load_received,
-                             &hdr, &code) != WPU_OK ||
-            hdr.module_id != f->rt_load_id ||
-            hdr.mem_ceiling > WPU_RT_MAX_ARENA_BYTES ||
-            hdr.fuel_budget > WPU_RT_MAX_INSTRUCTION_BUDGET ||
-            hdr.stack_ceiling > WPU_RT_MAX_STACK_ENTRIES) {
-            f->work_result = WPU_ERR_FORMAT;
+        rc = rt_publish_module(f, f->rt_load_image, saved_len, saved_id);
+        if (rc != WPU_S1F_ERR_OK) {
             rt_clear_load(f);
-            return WPU_RT_ERR_VERIFY;
+            return rc;
         }
-        (void)code;
-        /* Atomic publish: same-id replace in place; else first
-         * empty/stale slot; else round-robin eviction cursor
-         * (advances only on a successful evicting publish). */
-        slot_idx = rt_find_slot(f, f->rt_load_id);
-        if (slot_idx < 0) {
-            for (i = 0; i < WPU_RT_MAX_MODULES; i++) {
-                if (!rt_slot_current(&f->rt_slots[i], f->rt_gen)) {
-                    slot_idx = (int)i;
-                    break;
-                }
-            }
-        }
-        if (slot_idx < 0) {
-            slot_idx = (int)(f->rt_evict_cursor % WPU_RT_MAX_MODULES);
-            f->rt_evict_cursor = (slot_idx + 1) % WPU_RT_MAX_MODULES;
-        }
-        slot = &f->rt_slots[slot_idx];
-        memcpy(slot->image, f->rt_load_image, f->rt_load_received);
-        slot->module_id = hdr.module_id;
-        slot->len = f->rt_load_received;
-        slot->mem_ceiling = hdr.mem_ceiling;
-        slot->fuel_budget = hdr.fuel_budget;
-        slot->caps = hdr.caps;
-        slot->generation = f->rt_gen;
-        slot->loaded = 1;
+        rt_sd_write_through(f, f->rt_load_image, saved_len, saved_id);
         rt_clear_load(f);
+        return WPU_S1F_ERR_OK;
+    }
+
+    case WPU_S1F_OP_RT_LOAD_CACHED: {
+        wpu_sd_status_t sdst;
+        size_t got = 0;
+        uint32_t req_id;
+
+        if (len != WPU_SD_REQUEST_BYTES)
+            return WPU_RT_ERR_BAD_PAYLOAD;
+        if (f->rt_load_active || f->rt_exec_active)
+            return WPU_RT_ERR_BAD_STATE;
+        if (f->sd_store == NULL || wpu_sd_cache_load_frame == NULL) {
+            f->work_result = (uint32_t)WPU_SD_ERR_NO_CARD;
+            return WPU_RT_ERR_CACHE_NO_CARD;
+        }
+        /* Request frame is exactly 40 B; module_id is LE at +0. */
+        req_id = rt_rd32(payload);
+        sdst = wpu_sd_cache_load_frame(f->sd_store, payload, len,
+                                       f->rt_load_image,
+                                       sizeof f->rt_load_image, &got);
+        if (sdst != WPU_SD_OK) {
+            /* Cache helper scrubbed the staging buffer; active slots
+             * and load/exec session state are untouched. */
+            f->work_result = (uint32_t)sdst;
+            return rt_sd_status_to_err(sdst);
+        }
+        if (got < WPU_HEADER_LEN || got > WPU_RT_MAX_MODULE_BYTES) {
+            memset(f->rt_load_image, 0, sizeof f->rt_load_image);
+            f->work_result = (uint32_t)WPU_SD_ERR_SIZE;
+            return WPU_RT_ERR_CACHE_SIZE;
+        }
+        rc = rt_publish_module(f, f->rt_load_image, (uint32_t)got, req_id);
+        if (rc != WPU_S1F_ERR_OK) {
+            memset(f->rt_load_image, 0, sizeof f->rt_load_image);
+            return rc;
+        }
         return WPU_S1F_ERR_OK;
     }
 
