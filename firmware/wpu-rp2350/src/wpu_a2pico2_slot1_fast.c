@@ -276,7 +276,7 @@ static int s1f_is_stream_op(uint8_t op)
 
 static int s1f_is_rt_op(uint8_t op)
 {
-    return op >= WPU_S1F_OP_RT_INFO && op <= WPU_S1F_OP_RT_LOAD_CACHED;
+    return op >= WPU_S1F_OP_RT_INFO && op <= WPU_S1F_OP_RES_INFO;
 }
 
 static void s1f_begin(wpu_a2pico2_slot1_fast_t *f)
@@ -286,10 +286,10 @@ static void s1f_begin(wpu_a2pico2_slot1_fast_t *f)
      * STATUS/RESULT/OUT_LEN/FIFO/module/session/output untouched. */
     if (f->op == WPU_S1F_OP_RT_INFO)
         return;
-    if (f->op > WPU_S1F_OP_RT_LOAD_CACHED && f->op < 0x20u) {
-        /* Reserved v1 runtime opcodes 0x1C..0x1F fail closed
-         * without mutating state (legacy gaps 0x09..0x0F below
-         * keep the frozen NO_OP behavior). */
+    if (f->op > WPU_S1F_OP_RES_INFO && f->op < 0x30u) {
+        /* Reserved runtime opcodes 0x23..0x2F fail closed without
+         * mutating state (legacy gaps 0x09..0x0F below keep the
+         * frozen NO_OP behavior). */
         s1f_fail(f, WPU_RT_ERR_UNSUPPORTED);
         return;
     }
@@ -804,10 +804,21 @@ void wpu_a2pico2_slot1_fast_irq_abort(wpu_a2pico2_slot1_fast_t *f)
 
 void wpu_a2pico2_slot1_fast_reset(wpu_a2pico2_slot1_fast_t *f)
 {
+    uint32_t epoch_hint = 0u;
+
     if (f == NULL)
         return;
+    /* A2-4180: preserve the resource-store epoch across a full struct
+     * reset. The store metadata/pool are zeroed below; the next
+     * Core-0 resource op re-initializes the store and advances the
+     * epoch past this hint (never revives a pre-reset handle). */
+    if (f->res_store.pool == f->res_pool &&
+        f->res_store.pool_bytes == WPU_RT_RES_POOL_BYTES &&
+        f->res_store.epoch != 0u)
+        epoch_hint = f->res_store.epoch;
     memset(f, 0, sizeof *f);
     f->resets = 1u;
+    f->res_reset_epoch_hint = epoch_hint;
     __sync_synchronize();
 }
 

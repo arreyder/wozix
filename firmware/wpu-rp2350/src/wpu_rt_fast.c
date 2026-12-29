@@ -51,7 +51,7 @@ uint8_t wpu_rt_fast_caps(const wpu_a2pico2_slot1_fast_t *f)
     uint8_t caps = WPU_S1F_CAPS;
 
     if (wpu_rt_fast_available())
-        caps |= WPU_S1F_CAP_RUNTIME;
+        caps |= WPU_S1F_CAP_RUNTIME | WPU_S1F_CAP_RES_HANDLES;
     /* Core-1-safe: single acquire load of the Core-0-maintained cached
      * flag; never dereferences sd_store or calls store callbacks. */
     if (f != NULL &&
@@ -173,6 +173,212 @@ static void rt_clear_session(wpu_a2pico2_slot1_fast_t *f)
     f->rt_chunk_count = 0;
 }
 
+/* --- A2-4180 (GH #102 Slice 2): persistent resource handle bridge ---- */
+/* All store initialization/mutation/reset runs here on Core 0 only. */
+
+static void rt_wr32_le(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16);
+    p[3] = (uint8_t)(v >> 24);
+}
+
+static uint32_t rt_res_next_epoch(uint32_t epoch)
+{
+    if (epoch == 0u || epoch >= WPU_RES_EPOCH_MASK)
+        return 1u;
+    return epoch + 1u;
+}
+
+/* Lazily initialize the embedded store over the static 16 KiB pool.
+ * A full struct reset leaves res_reset_epoch_hint holding the previous
+ * epoch; adopt its successor so pre-reset handles stay STALE. */
+static uint8_t rt_res_ensure(wpu_a2pico2_slot1_fast_t *f)
+{
+    wpu_res_config_t cfg;
+    uint32_t next;
+
+    if (f->res_store.pool == f->res_pool &&
+        f->res_store.pool_bytes == WPU_RT_RES_POOL_BYTES &&
+        f->res_store.pool_cap_bytes != 0u)
+        return WPU_S1F_ERR_OK;
+    wpu_res_config_default(&cfg);
+    cfg.max_pool_bytes = WPU_RT_RES_POOL_BYTES;
+    if (wpu_res_store_init(&f->res_store, f->res_pool,
+                           (size_t)WPU_RT_RES_POOL_BYTES, &cfg) !=
+        WPU_RES_OK)
+        return WPU_RT_ERR_RES_PARAM;
+    if (f->res_reset_epoch_hint != 0u) {
+        next = rt_res_next_epoch(f->res_reset_epoch_hint);
+        f->res_store.epoch = next;
+        f->res_reset_epoch_hint = 0u;
+    }
+    return WPU_S1F_ERR_OK;
+}
+
+static void rt_res_reset_all(wpu_a2pico2_slot1_fast_t *f)
+{
+    if (rt_res_ensure(f) == WPU_S1F_ERR_OK)
+        (void)wpu_res_reset_all(&f->res_store);
+}
+
+static uint8_t rt_res_map_status(wpu_res_status_t st)
+{
+    switch (st) {
+    case WPU_RES_OK: return WPU_S1F_ERR_OK;
+    case WPU_RES_ERR_PARAM: return WPU_RT_ERR_RES_PARAM;
+    case WPU_RES_ERR_TOO_BIG: return WPU_RT_ERR_RES_TOO_BIG;
+    case WPU_RES_ERR_FULL: return WPU_RT_ERR_RES_FULL;
+    case WPU_RES_ERR_STALE: return WPU_RT_ERR_RES_STALE;
+    case WPU_RES_ERR_OWNER: return WPU_RT_ERR_RES_OWNER;
+    case WPU_RES_ERR_RANGE: return WPU_RT_ERR_RES_BOUNDS;
+    case WPU_RES_ERR_BAD_STATE: return WPU_RT_ERR_RES_BAD_STATE;
+    case WPU_RES_ERR_BUSY: return WPU_RT_ERR_RES_BUSY;
+    case WPU_RES_ERR_CANCELLED: return WPU_RT_ERR_RES_CANCELLED;
+    default: return WPU_RT_ERR_RES_BAD_STATE;
+    }
+}
+
+static uint8_t rt_res_fail(wpu_a2pico2_slot1_fast_t *f,
+                           wpu_res_status_t st)
+{
+    /* RESULT carries the raw wpu_res_status_t value as secondary detail. */
+    f->work_result = (uint32_t)st;
+    return rt_res_map_status(st);
+}
+
+static uint8_t rt_res_op(wpu_a2pico2_slot1_fast_t *f, uint8_t op,
+                         const uint8_t *payload, uint32_t len)
+{
+    uint32_t owner, handle, off, rlen, handles, bytes;
+    wpu_res_status_t st;
+    wpu_res_stats_t gs;
+    wpu_res_owner_stats_t os;
+
+    if (rt_res_ensure(f) != WPU_S1F_ERR_OK)
+        return rt_res_fail(f, WPU_RES_ERR_PARAM);
+    switch (op) {
+    case WPU_S1F_OP_RES_ALLOC:
+        if (len != 12u)
+            return rt_res_fail(f, WPU_RES_ERR_PARAM);
+        owner = rt_rd32(payload);
+        off = rt_rd32(payload + 4);
+        handle = 0u;
+        st = wpu_res_alloc(&f->res_store, owner, (size_t)off,
+                           rt_rd32(payload + 8), &handle);
+        if (st != WPU_RES_OK)
+            return rt_res_fail(f, st);
+        f->work_result = handle;
+        return WPU_S1F_ERR_OK;
+
+    case WPU_S1F_OP_RES_WRITE:
+        if (len < 12u)
+            return rt_res_fail(f, WPU_RES_ERR_PARAM);
+        owner = rt_rd32(payload);
+        handle = rt_rd32(payload + 4);
+        off = rt_rd32(payload + 8);
+        rlen = len - 12u;
+        st = wpu_res_write(&f->res_store, owner, handle, (size_t)off,
+                           payload + 12, (size_t)rlen);
+        if (st != WPU_RES_OK)
+            return rt_res_fail(f, st);
+        f->work_result = rlen;
+        return WPU_S1F_ERR_OK;
+
+    case WPU_S1F_OP_RES_READ:
+        if (len != 16u)
+            return rt_res_fail(f, WPU_RES_ERR_PARAM);
+        owner = rt_rd32(payload);
+        handle = rt_rd32(payload + 4);
+        off = rt_rd32(payload + 8);
+        rlen = rt_rd32(payload + 12);
+        if (rlen > WPU_RT_MAX_OUTPUT_BYTES)
+            return rt_res_fail(f, WPU_RES_ERR_TOO_BIG);
+        st = wpu_res_read(&f->res_store, owner, handle, (size_t)off,
+                          f->rt_out, (size_t)rlen);
+        if (st != WPU_RES_OK)
+            return rt_res_fail(f, st);
+        f->work_rt_out_len = (uint16_t)rlen;
+        f->work_rt_out_active = 1u;
+        f->work_result = rlen;
+        return WPU_S1F_ERR_OK;
+
+    case WPU_S1F_OP_RES_FREE:
+        if (len != 8u)
+            return rt_res_fail(f, WPU_RES_ERR_PARAM);
+        st = wpu_res_free(&f->res_store, rt_rd32(payload),
+                          rt_rd32(payload + 4));
+        if (st != WPU_RES_OK)
+            return rt_res_fail(f, st);
+        f->work_result = 0u;
+        return WPU_S1F_ERR_OK;
+
+    case WPU_S1F_OP_RES_REAP:
+        if (len != 4u)
+            return rt_res_fail(f, WPU_RES_ERR_PARAM);
+        owner = rt_rd32(payload);
+        handles = 0u;
+        bytes = 0u;
+        st = wpu_res_reap_owner(&f->res_store, owner, &handles, &bytes);
+        if (st != WPU_RES_OK)
+            return rt_res_fail(f, st);
+        rt_wr32_le(f->rt_out, handles);
+        rt_wr32_le(f->rt_out + 4, bytes);
+        f->work_rt_out_len = 8u;
+        f->work_rt_out_active = 1u;
+        f->work_result = ((handles & 0xFFFFu) << 16) | (bytes & 0xFFFFu);
+        return WPU_S1F_ERR_OK;
+
+    case WPU_S1F_OP_RES_CANCEL: {
+        uint32_t before_c = 0u, after_c = 0u;
+
+        if (len != 4u)
+            return rt_res_fail(f, WPU_RES_ERR_PARAM);
+        owner = rt_rd32(payload);
+        if (wpu_res_owner_stats(&f->res_store, owner, &os) == WPU_RES_OK)
+            before_c = os.cancelled_ops;
+        st = wpu_res_cancel_owner(&f->res_store, owner);
+        if (st != WPU_RES_OK)
+            return rt_res_fail(f, st);
+        if (wpu_res_owner_stats(&f->res_store, owner, &os) == WPU_RES_OK)
+            after_c = os.cancelled_ops;
+        f->work_result = after_c - before_c;
+        return WPU_S1F_ERR_OK;
+    }
+
+    case WPU_S1F_OP_RES_INFO:
+        if (len != 4u)
+            return rt_res_fail(f, WPU_RES_ERR_PARAM);
+        owner = rt_rd32(payload);
+        st = wpu_res_stats(&f->res_store, &gs);
+        if (st != WPU_RES_OK)
+            return rt_res_fail(f, st);
+        if (owner != 0u) {
+            st = wpu_res_owner_stats(&f->res_store, owner, &os);
+            if (st != WPU_RES_OK)
+                return rt_res_fail(f, st);
+        } else {
+            memset(&os, 0, sizeof os);
+        }
+        rt_wr32_le(f->rt_out + 0, gs.epoch);
+        rt_wr32_le(f->rt_out + 4, gs.active_handles);
+        rt_wr32_le(f->rt_out + 8, gs.used_bytes);
+        rt_wr32_le(f->rt_out + 12, gs.pool_cap_bytes);
+        rt_wr32_le(f->rt_out + 16, gs.active_owners);
+        rt_wr32_le(f->rt_out + 20, owner);
+        rt_wr32_le(f->rt_out + 24, owner != 0u ? os.handles : 0u);
+        rt_wr32_le(f->rt_out + 28, owner != 0u ? os.used_bytes : 0u);
+        f->work_rt_out_len = 32u;
+        f->work_rt_out_active = 1u;
+        f->work_result = 32u;
+        return WPU_S1F_ERR_OK;
+
+    default:
+        return WPU_RT_ERR_UNSUPPORTED;
+    }
+}
+
 void wpu_rt_fast_on_reset(wpu_a2pico2_slot1_fast_t *f)
 {
     uint32_t g;
@@ -186,6 +392,9 @@ void wpu_rt_fast_on_reset(wpu_a2pico2_slot1_fast_t *f)
     rt_clear_load(f);
     rt_clear_session(f);
     rt_invalidate_output(f);
+    /* A2-4180: hard reset bumps the resource epoch and volatile-scrubs
+     * every persistent pool byte (zero stale handles/remanence). */
+    rt_res_reset_all(f);
 }
 
 void wpu_rt_fast_idle_cleanup(wpu_a2pico2_slot1_fast_t *f)
@@ -684,6 +893,15 @@ uint8_t wpu_rt_fast_exec(wpu_a2pico2_slot1_fast_t *f, uint8_t op,
         if (slot_idx >= 0)
             f->rt_slots[slot_idx].loaded = 0;
         return WPU_S1F_ERR_OK;
+
+    case WPU_S1F_OP_RES_ALLOC:
+    case WPU_S1F_OP_RES_WRITE:
+    case WPU_S1F_OP_RES_READ:
+    case WPU_S1F_OP_RES_FREE:
+    case WPU_S1F_OP_RES_REAP:
+    case WPU_S1F_OP_RES_CANCEL:
+    case WPU_S1F_OP_RES_INFO:
+        return rt_res_op(f, op, payload, len);
 
     default:
         return WPU_RT_ERR_UNSUPPORTED;

@@ -174,6 +174,8 @@ static void test_info_and_caps(void)
     rt_reset(&f);
     CHECK(wpu_a2pico2_slot1_fast_read(&f, WPU_S1F_REG_CAPS) ==
           WPU_S1F_CAPS_RUNTIME);
+    CHECK((wpu_a2pico2_slot1_fast_read(&f, WPU_S1F_REG_CAPS) &
+           WPU_S1F_CAP_RES_HANDLES) != 0u);
     CHECK(wpu_rt_fast_available() == 1);
     for (i = 0; i < 14u; i++)
         CHECK(rt_info(&f, i) == expect[i]);
@@ -396,7 +398,9 @@ static void test_malformed(void)
     CHECK(rt_exec_hdr(&f, WPU_S1F_OP_RT_EXEC, 0xA270u, 4, 1,
                       (const uint8_t *)"x", 1, &result, NULL,
                       NULL) == WPU_RT_ERR_BAD_PAYLOAD);
-    CHECK(rt_cmd(&f, 0x1Cu, NULL, 0, NULL, NULL,
+    CHECK(rt_cmd(&f, 0x23u, NULL, 0, NULL, NULL,
+                 NULL) == WPU_RT_ERR_UNSUPPORTED);
+    CHECK(rt_cmd(&f, 0x2Fu, NULL, 0, NULL, NULL,
                  NULL) == WPU_RT_ERR_UNSUPPORTED);
     CHECK(rt_cmd(&f, 0x09u, NULL, 0, NULL, NULL,
                  NULL) == WPU_S1F_ERR_NO_OP); /* legacy gap frozen */
@@ -1343,6 +1347,812 @@ static void test_sd_cache_write_through(void)
     wpu_rt_fast_attach_sd(&f3, NULL);
 }
 
+
+/* --- A2-4180 (GH #102 Slice 2): persistent resource handles --------- */
+static wpu_a2pico2_slot1_fast_t res_f;
+
+static uint32_t rd32_le(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static uint8_t res_alloc_cmd(wpu_a2pico2_slot1_fast_t *f, uint32_t owner,
+                             uint32_t size, uint32_t kind,
+                             uint32_t *result)
+{
+    uint8_t p[12];
+    uint32_t r = 0;
+    uint8_t code;
+
+    wr32(p, owner);
+    wr32(p + 4, size);
+    wr32(p + 8, kind);
+    code = rt_cmd(f, WPU_S1F_OP_RES_ALLOC, p, 12, &r, NULL, NULL);
+    if (result != NULL)
+        *result = r;
+    return code;
+}
+
+static uint8_t res_write_cmd(wpu_a2pico2_slot1_fast_t *f, uint32_t owner,
+                             uint32_t handle, uint32_t off,
+                             const uint8_t *data, uint16_t n,
+                             uint32_t *result)
+{
+    uint8_t p[WPU_S1F_MAX_INPUT];
+    uint32_t r = 0;
+    uint8_t code;
+
+    if ((uint32_t)n + 12u > WPU_S1F_MAX_INPUT)
+        return 0xFFu;
+    wr32(p, owner);
+    wr32(p + 4, handle);
+    wr32(p + 8, off);
+    if (n > 0u)
+        memcpy(p + 12, data, n);
+    code = rt_cmd(f, WPU_S1F_OP_RES_WRITE, p, (uint16_t)(12u + n),
+                  &r, NULL, NULL);
+    if (result != NULL)
+        *result = r;
+    return code;
+}
+
+static uint8_t res_read_cmd(wpu_a2pico2_slot1_fast_t *f, uint32_t owner,
+                            uint32_t handle, uint32_t off, uint32_t len,
+                            uint8_t *out, uint16_t *out_len,
+                            uint32_t *result)
+{
+    uint8_t p[16];
+    uint32_t r = 0;
+    uint16_t ol = 0;
+    uint8_t code;
+
+    wr32(p, owner);
+    wr32(p + 4, handle);
+    wr32(p + 8, off);
+    wr32(p + 12, len);
+    code = rt_cmd(f, WPU_S1F_OP_RES_READ, p, 16, &r, out, &ol);
+    if (result != NULL)
+        *result = r;
+    if (out_len != NULL)
+        *out_len = ol;
+    return code;
+}
+
+static uint8_t res_free_cmd(wpu_a2pico2_slot1_fast_t *f, uint32_t owner,
+                            uint32_t handle, uint32_t *result)
+{
+    uint8_t p[8];
+    uint32_t r = 0;
+    uint8_t code;
+
+    wr32(p, owner);
+    wr32(p + 4, handle);
+    code = rt_cmd(f, WPU_S1F_OP_RES_FREE, p, 8, &r, NULL, NULL);
+    if (result != NULL)
+        *result = r;
+    return code;
+}
+
+static uint8_t res_reap_cmd(wpu_a2pico2_slot1_fast_t *f, uint32_t owner,
+                            uint8_t out[8], uint16_t *out_len,
+                            uint32_t *result)
+{
+    uint8_t p[4];
+    uint32_t r = 0;
+    uint16_t ol = 0;
+    uint8_t code;
+
+    wr32(p, owner);
+    code = rt_cmd(f, WPU_S1F_OP_RES_REAP, p, 4, &r, out, &ol);
+    if (out_len != NULL)
+        *out_len = ol;
+    if (result != NULL)
+        *result = r;
+    return code;
+}
+
+static uint8_t res_cancel_cmd(wpu_a2pico2_slot1_fast_t *f, uint32_t owner,
+                              uint32_t *result)
+{
+    uint8_t p[4];
+    uint32_t r = 0;
+    uint8_t code;
+
+    wr32(p, owner);
+    code = rt_cmd(f, WPU_S1F_OP_RES_CANCEL, p, 4, &r, NULL, NULL);
+    if (result != NULL)
+        *result = r;
+    return code;
+}
+
+static uint8_t res_info_cmd(wpu_a2pico2_slot1_fast_t *f, uint32_t owner,
+                            uint32_t words[8], uint16_t *out_len,
+                            uint32_t *result)
+{
+    uint8_t p[4], out[32];
+    uint32_t r = 0;
+    uint16_t ol = 0;
+    uint8_t code;
+    unsigned i;
+
+    wr32(p, owner);
+    code = rt_cmd(f, WPU_S1F_OP_RES_INFO, p, 4, &r, out, &ol);
+    if (out_len != NULL)
+        *out_len = ol;
+    if (result != NULL)
+        *result = r;
+    for (i = 0; i < 8u; i++)
+        words[i] = (code == WPU_S1F_ERR_OK && ol == 32u)
+                       ? rd32_le(out + 4u * i)
+                       : 0u;
+    return code;
+}
+
+static int res_pool_all_zero(const wpu_a2pico2_slot1_fast_t *f)
+{
+    const volatile uint8_t *p = f->res_pool;
+    uint32_t i;
+
+    for (i = 0; i < WPU_RT_RES_POOL_BYTES; i++) {
+        if (p[i] != 0u)
+            return 0;
+    }
+    return 1;
+}
+
+static void test_res_caps_and_roundtrip(void)
+{
+    wpu_a2pico2_slot1_fast_t *f = &res_f;
+    static uint8_t img[WPU_RT_MAX_MODULE_BYTES];
+    static uint8_t data[64], expect[64];
+    static uint8_t out[WPU_RT_MAX_OUTPUT_BYTES];
+    uint16_t img_len, ol = 0;
+    uint32_t result = 0, handle, words[8];
+    uint8_t code;
+    uint32_t i;
+    int all_zero;
+
+    wpu_a2pico2_slot1_fast_reset(f);
+    rt_reset(f);
+    CHECK(wpu_a2pico2_slot1_fast_read(f, WPU_S1F_REG_CAPS) ==
+          WPU_S1F_CAPS_RUNTIME);
+    CHECK((wpu_a2pico2_slot1_fast_read(f, WPU_S1F_REG_CAPS) &
+           WPU_S1F_CAP_RES_HANDLES) != 0u);
+
+    /* Global RES_INFO before any allocation. */
+    code = res_info_cmd(f, 0u, words, &ol, &result);
+    CHECK(code == WPU_S1F_ERR_OK);
+    CHECK(ol == 32u && result == 32u);
+    CHECK(words[0] == f->res_store.epoch && words[0] >= 1u);
+    CHECK(words[1] == 0u);
+    CHECK(words[2] == 0u);
+    CHECK(words[3] == WPU_RT_RES_POOL_BYTES);
+    CHECK(words[4] == 0u);
+    CHECK(words[5] == 0u);
+    CHECK(words[6] == 0u);
+    CHECK(words[7] == 0u);
+
+    /* Persistent pool and VM scratch arena are disjoint. */
+    CHECK((uintptr_t)f->res_pool + sizeof f->res_pool <=
+              (uintptr_t)f->rt_arena ||
+          (uintptr_t)f->rt_arena + sizeof f->rt_arena <=
+              (uintptr_t)f->res_pool);
+
+    /* ALLOC -> multi-chunk WRITE -> RT_EXEC -> READ. */
+    code = res_alloc_cmd(f, 0x11u, 64u, 0x4D455348u, &result);
+    CHECK(code == WPU_S1F_ERR_OK);
+    handle = result;
+    CHECK(handle != 0u);
+    CHECK(WPU_RES_HANDLE_EPOCH(handle) == f->res_store.epoch);
+    for (i = 0; i < 64u; i++) {
+        data[i] = (uint8_t)(i * 37u + 11u);
+        expect[i] = data[i];
+    }
+    code = res_write_cmd(f, 0x11u, handle, 0u, data, 16u, &result);
+    CHECK(code == WPU_S1F_ERR_OK && result == 16u);
+    code = res_write_cmd(f, 0x11u, handle, 16u, data + 16, 32u, &result);
+    CHECK(code == WPU_S1F_ERR_OK && result == 32u);
+    code = res_write_cmd(f, 0x11u, handle, 48u, data + 48, 16u, &result);
+    CHECK(code == WPU_S1F_ERR_OK && result == 16u);
+    code = res_info_cmd(f, 0x11u, words, &ol, &result);
+    CHECK(code == WPU_S1F_ERR_OK && ol == 32u);
+    CHECK(words[1] == 1u && words[2] == 64u);
+    CHECK(words[4] == 1u && words[5] == 0x11u);
+    CHECK(words[6] == 1u && words[7] == 64u);
+    /* Absent owner query succeeds with zero owner counters. */
+    code = res_info_cmd(f, 0x99u, words, &ol, &result);
+    CHECK(code == WPU_S1F_ERR_OK && ol == 32u);
+    CHECK(words[5] == 0x99u && words[6] == 0u && words[7] == 0u);
+    CHECK(words[1] == 1u && words[2] == 64u);
+
+    /* Load a VM module, poison the scratch arena, and prove the next
+     * RT_EXEC_BEGIN re-clears it while the store stays intact. */
+    img_len = build_substr(img, sizeof img, "WPU-RT1");
+    CHECK(rt_load(f, img, img_len, 0xA270u, 4096u) == WPU_S1F_ERR_OK);
+    for (i = 0; i < 64u; i++)
+        f->rt_arena[i] = 0xA5u;
+    CHECK(rt_exec_hdr(f, WPU_S1F_OP_RT_EXEC_BEGIN, 0xA270u, 4, 0,
+                      NULL, 0, &result, NULL, NULL) == WPU_S1F_ERR_OK);
+    all_zero = 1;
+    for (i = 0; i < 8192u; i++) {
+        if (f->rt_arena[i] != 0u) {
+            all_zero = 0;
+            break;
+        }
+    }
+    CHECK(all_zero);
+    code = res_read_cmd(f, 0x11u, handle, 0u, 64u, out, &ol, &result);
+    CHECK(code == WPU_S1F_ERR_OK && ol == 64u && result == 64u);
+    CHECK(memcmp(out, expect, 64u) == 0);
+    code = rt_cmd(f, WPU_S1F_OP_RT_EXEC_CHUNK,
+                  (const uint8_t *)"xxWPU-RT1yy", 11u, &result, NULL,
+                  &ol);
+    CHECK(code == WPU_S1F_ERR_OK);
+    code = rt_cmd(f, WPU_S1F_OP_RT_EXEC_END, NULL, 0, &result, out, &ol);
+    CHECK(code == WPU_S1F_ERR_OK && result == 1u);
+    code = rt_exec_hdr(f, WPU_S1F_OP_RT_EXEC, 0xA270u, 4, 0,
+                       (const uint8_t *)"WPU-RT1/WPU-RT1", 15u, &result,
+                       out, &ol);
+    CHECK(code == WPU_S1F_ERR_OK && result == 2u);
+    /* Persistent bytes unchanged by both VM invocations. */
+    code = res_read_cmd(f, 0x11u, handle, 0u, 16u, out, &ol, &result);
+    CHECK(code == WPU_S1F_ERR_OK && ol == 16u && result == 16u);
+    CHECK(memcmp(out, expect, 16u) == 0);
+    code = res_read_cmd(f, 0x11u, handle, 16u, 48u, out, &ol, &result);
+    CHECK(code == WPU_S1F_ERR_OK && ol == 48u && result == 48u);
+    CHECK(memcmp(out, expect + 16, 48u) == 0);
+    CHECK(wpu_a2pico2_slot1_fast_read(f, WPU_S1F_REG_FIFO) == 0u);
+    /* Zero-length read at EOF is legal; past EOF fails BOUNDS. */
+    code = res_read_cmd(f, 0x11u, handle, 64u, 0u, out, &ol, &result);
+    CHECK(code == WPU_S1F_ERR_OK && ol == 0u && result == 0u);
+    code = res_read_cmd(f, 0x11u, handle, 65u, 0u, out, &ol, &result);
+    CHECK(code == WPU_RT_ERR_RES_BOUNDS &&
+          result == (uint32_t)WPU_RES_ERR_RANGE);
+    /* Free reclaims mapping; stale handle rejected; pool scrubbed. */
+    code = res_free_cmd(f, 0x11u, handle, &result);
+    CHECK(code == WPU_S1F_ERR_OK && result == 0u);
+    code = res_read_cmd(f, 0x11u, handle, 0u, 4u, out, &ol, &result);
+    CHECK(code == WPU_RT_ERR_RES_STALE && ol == 0u &&
+          result == (uint32_t)WPU_RES_ERR_STALE);
+    code = res_info_cmd(f, 0u, words, &ol, &result);
+    CHECK(code == WPU_S1F_ERR_OK);
+    CHECK(words[1] == 0u && words[2] == 0u && words[4] == 0u);
+    CHECK(res_pool_all_zero(f));
+}
+
+static void test_res_stale_and_reset(void)
+{
+    wpu_a2pico2_slot1_fast_t *f = &res_f;
+    static uint8_t data[48];
+    uint8_t out[16], out8[8];
+    uint16_t ol = 0;
+    uint32_t result = 0, h1, h2, h3, h4, h5, h6, words[8];
+    uint32_t epoch0;
+    uint8_t code;
+    uint32_t i;
+
+    wpu_a2pico2_slot1_fast_reset(f);
+    rt_reset(f);
+
+    /* FREE invalidates a handle permanently. */
+    CHECK(res_alloc_cmd(f, 0x21u, 32u, 0u, &h1) == WPU_S1F_ERR_OK);
+    CHECK(h1 != 0u);
+    CHECK(res_write_cmd(f, 0x21u, h1, 0u,
+                        (const uint8_t *)"ABCD", 4u, &result) ==
+          WPU_S1F_ERR_OK);
+    CHECK(res_free_cmd(f, 0x21u, h1, &result) == WPU_S1F_ERR_OK);
+    CHECK(result == 0u);
+    CHECK(res_free_cmd(f, 0x21u, h1, &result) == WPU_RT_ERR_RES_STALE);
+    CHECK(result == (uint32_t)WPU_RES_ERR_STALE);
+    CHECK(res_read_cmd(f, 0x21u, h1, 0u, 4u, out, &ol, &result) ==
+          WPU_RT_ERR_RES_STALE);
+    CHECK(ol == 0u && result == (uint32_t)WPU_RES_ERR_STALE);
+    CHECK(res_write_cmd(f, 0x21u, h1, 0u,
+                        (const uint8_t *)"EFGH", 4u, &result) ==
+          WPU_RT_ERR_RES_STALE);
+    CHECK(result == (uint32_t)WPU_RES_ERR_STALE);
+
+    /* REAP invalidates every handle of the owner. */
+    CHECK(res_alloc_cmd(f, 0x21u, 32u, 0u, &h2) == WPU_S1F_ERR_OK);
+    CHECK(res_alloc_cmd(f, 0x21u, 32u, 0u, &h3) == WPU_S1F_ERR_OK);
+    CHECK(res_reap_cmd(f, 0x21u, out8, &ol, &result) == WPU_S1F_ERR_OK);
+    CHECK(ol == 8u);
+    CHECK(rd32_le(out8) == 2u && rd32_le(out8 + 4) == 64u);
+    CHECK(result == ((2u << 16) | 64u));
+    CHECK(res_read_cmd(f, 0x21u, h2, 0u, 4u, out, &ol, &result) ==
+          WPU_RT_ERR_RES_STALE);
+    CHECK(result == (uint32_t)WPU_RES_ERR_STALE);
+    CHECK(res_write_cmd(f, 0x21u, h3, 0u,
+                        (const uint8_t *)"x", 1u, &result) ==
+          WPU_RT_ERR_RES_STALE);
+    CHECK(res_free_cmd(f, 0x21u, h2, &result) == WPU_RT_ERR_RES_STALE);
+
+    /* CTRL.RESET bumps epoch, scrubs the whole pool, and stales handles. */
+    CHECK(res_alloc_cmd(f, 0x21u, 48u, 0u, &h4) == WPU_S1F_ERR_OK);
+    for (i = 0; i < 48u; i++)
+        data[i] = (uint8_t)(0x40u + i);
+    CHECK(res_write_cmd(f, 0x21u, h4, 0u, data, 48u, &result) ==
+          WPU_S1F_ERR_OK);
+    CHECK(data[0] == 0x40u);
+    CHECK(res_read_cmd(f, 0x21u, h4, 0u, 16u, out, &ol, &result) ==
+          WPU_S1F_ERR_OK);
+    CHECK(memcmp(out, data, 16u) == 0);
+    epoch0 = f->res_store.epoch;
+    rt_reset(f);
+    code = res_info_cmd(f, 0u, words, &ol, &result);
+    CHECK(code == WPU_S1F_ERR_OK && ol == 32u);
+    CHECK(words[0] == ((epoch0 >= WPU_RES_EPOCH_MASK) ? 1u
+                                                        : epoch0 + 1u));
+    CHECK(words[1] == 0u && words[2] == 0u && words[4] == 0u);
+    CHECK(res_pool_all_zero(f));
+    CHECK(res_read_cmd(f, 0x21u, h4, 0u, 16u, out, &ol, &result) ==
+          WPU_RT_ERR_RES_STALE);
+    CHECK(result == (uint32_t)WPU_RES_ERR_STALE);
+    CHECK(res_write_cmd(f, 0x21u, h4, 0u, data, 4u, &result) ==
+          WPU_RT_ERR_RES_STALE);
+    CHECK(res_free_cmd(f, 0x21u, h4, &result) == WPU_RT_ERR_RES_STALE);
+    CHECK(res_alloc_cmd(f, 0x21u, 8u, 0u, &h5) == WPU_S1F_ERR_OK);
+    CHECK(WPU_RES_HANDLE_EPOCH(h5) == words[0]);
+
+    /* Full struct reset preserves the epoch across re-init. */
+    CHECK(res_write_cmd(f, 0x21u, h5, 0u,
+                        (const uint8_t *)"WXYZ", 4u, &result) ==
+          WPU_S1F_ERR_OK);
+    wpu_a2pico2_slot1_fast_reset(f);
+    rt_reset(f);
+    CHECK(res_read_cmd(f, 0x21u, h5, 0u, 4u, out, &ol, &result) ==
+          WPU_RT_ERR_RES_STALE);
+    CHECK(result == (uint32_t)WPU_RES_ERR_STALE);
+    CHECK(res_alloc_cmd(f, 0x21u, 8u, 0u, &h6) == WPU_S1F_ERR_OK);
+    CHECK(h6 != 0u && h6 != h5);
+    CHECK(res_write_cmd(f, 0x21u, h6, 0u,
+                        (const uint8_t *)"NEW!", 4u, &result) ==
+          WPU_S1F_ERR_OK);
+    CHECK(res_read_cmd(f, 0x21u, h6, 0u, 4u, out, &ol, &result) ==
+          WPU_S1F_ERR_OK);
+    CHECK(memcmp(out, "NEW!", 4u) == 0);
+}
+
+static void test_res_owner_isolation(void)
+{
+    wpu_a2pico2_slot1_fast_t *f = &res_f;
+    static const uint8_t a_data[16] = {
+        'O', 'W', 'N', 'E', 'R', '-', 'A', '-',
+        'D', 'A', 'T', 'A', '-', '1', '2', '3'
+    };
+    static const uint8_t b_data[8] = {
+        'B', 'B', 'B', 'B', 'B', 'B', 'B', 'B'
+    };
+    uint8_t out[16], out8[8];
+    uint16_t ol = 0;
+    uint32_t result = 0, hA, hB;
+
+    wpu_a2pico2_slot1_fast_reset(f);
+    rt_reset(f);
+    CHECK(res_alloc_cmd(f, 0x31u, 16u, 0u, &hA) == WPU_S1F_ERR_OK);
+    CHECK(res_alloc_cmd(f, 0x32u, 8u, 0u, &hB) == WPU_S1F_ERR_OK);
+    CHECK(res_write_cmd(f, 0x31u, hA, 0u, a_data, 16u, &result) ==
+          WPU_S1F_ERR_OK);
+    CHECK(res_write_cmd(f, 0x32u, hB, 0u, b_data, 8u, &result) ==
+          WPU_S1F_ERR_OK);
+
+    /* Cross-owner WRITE/READ/FREE fail OWNER and touch nothing. */
+    CHECK(res_write_cmd(f, 0x32u, hA, 0u,
+                        (const uint8_t *)"XXXXXXXX", 8u, &result) ==
+          WPU_RT_ERR_RES_OWNER);
+    CHECK(result == (uint32_t)WPU_RES_ERR_OWNER);
+    CHECK(res_read_cmd(f, 0x32u, hA, 0u, 16u, out, &ol, &result) ==
+          WPU_RT_ERR_RES_OWNER);
+    CHECK(ol == 0u && result == (uint32_t)WPU_RES_ERR_OWNER);
+    CHECK(res_free_cmd(f, 0x32u, hA, &result) == WPU_RT_ERR_RES_OWNER);
+    CHECK(result == (uint32_t)WPU_RES_ERR_OWNER);
+    CHECK(res_read_cmd(f, 0x31u, hA, 0u, 16u, out, &ol, &result) ==
+          WPU_S1F_ERR_OK);
+    CHECK(ol == 16u && memcmp(out, a_data, 16u) == 0);
+    CHECK(res_read_cmd(f, 0x32u, hB, 0u, 8u, out, &ol, &result) ==
+          WPU_S1F_ERR_OK);
+    CHECK(ol == 8u && memcmp(out, b_data, 8u) == 0);
+
+    /* Stale is classified before owner mismatch. */
+    CHECK(res_free_cmd(f, 0x31u, hA, &result) == WPU_S1F_ERR_OK);
+    CHECK(res_read_cmd(f, 0x32u, hA, 0u, 4u, out, &ol, &result) ==
+          WPU_RT_ERR_RES_STALE);
+    CHECK(result == (uint32_t)WPU_RES_ERR_STALE);
+
+    /* Unknown owner cancel -> OWNER; owner_id 0 is PARAM everywhere. */
+    CHECK(res_cancel_cmd(f, 0x33u, &result) == WPU_RT_ERR_RES_OWNER);
+    CHECK(result == (uint32_t)WPU_RES_ERR_OWNER);
+    CHECK(res_alloc_cmd(f, 0u, 8u, 0u, &result) ==
+          WPU_RT_ERR_RES_PARAM);
+    CHECK(result == (uint32_t)WPU_RES_ERR_PARAM);
+    CHECK(res_write_cmd(f, 0u, hB, 0u, b_data, 4u, &result) ==
+          WPU_RT_ERR_RES_PARAM);
+    CHECK(res_read_cmd(f, 0u, hB, 0u, 4u, out, &ol, &result) ==
+          WPU_RT_ERR_RES_PARAM);
+    CHECK(res_free_cmd(f, 0u, hB, &result) == WPU_RT_ERR_RES_PARAM);
+    CHECK(res_reap_cmd(f, 0u, out8, &ol, &result) ==
+          WPU_RT_ERR_RES_PARAM);
+    CHECK(res_cancel_cmd(f, 0u, &result) == WPU_RT_ERR_RES_PARAM);
+    /* hB still valid for owner 0x32. */
+    CHECK(res_read_cmd(f, 0x32u, hB, 0u, 8u, out, &ol, &result) ==
+          WPU_S1F_ERR_OK);
+    CHECK(memcmp(out, b_data, 8u) == 0);
+}
+
+static void test_res_quotas_and_bounds(void)
+{
+    wpu_a2pico2_slot1_fast_t *f = &res_f;
+    static uint8_t pattern[16], tail[8], out[16];
+    uint16_t ol = 0;
+    uint32_t result = 0, h[8], h1, h2, h3, hb;
+    uint32_t i;
+
+    wpu_a2pico2_slot1_fast_reset(f);
+    rt_reset(f);
+    /* TOO_BIG / PARAM allocation failures. */
+    CHECK(res_alloc_cmd(f, 0x41u, WPU_RT_RES_POOL_BYTES + 1u, 0u,
+                        &result) == WPU_RT_ERR_RES_TOO_BIG);
+    CHECK(result == (uint32_t)WPU_RES_ERR_TOO_BIG);
+    CHECK(res_alloc_cmd(f, 0x41u, 0xFFFFFFFFu, 0u, &result) ==
+          WPU_RT_ERR_RES_TOO_BIG);
+    CHECK(result == (uint32_t)WPU_RES_ERR_TOO_BIG);
+    CHECK(res_alloc_cmd(f, 0x41u, 0u, 0u, &result) ==
+          WPU_RT_ERR_RES_PARAM);
+    CHECK(result == (uint32_t)WPU_RES_ERR_PARAM);
+
+    /* Per-owner handle quota (8): ninth allocation -> FULL. */
+    for (i = 0; i < 8u; i++) {
+        CHECK(res_alloc_cmd(f, 0x41u, 8u, i, &h[i]) == WPU_S1F_ERR_OK);
+        CHECK(h[i] != 0u);
+    }
+    CHECK(res_alloc_cmd(f, 0x41u, 8u, 0u, &result) ==
+          WPU_RT_ERR_RES_FULL);
+    CHECK(result == (uint32_t)WPU_RES_ERR_FULL);
+    CHECK(res_free_cmd(f, 0x41u, h[0], &result) == WPU_S1F_ERR_OK);
+    CHECK(res_alloc_cmd(f, 0x41u, 8u, 0u, &h[0]) == WPU_S1F_ERR_OK);
+
+    /* Global pool quota: two 8 KiB allocations fill the 16 KiB pool. */
+    wpu_a2pico2_slot1_fast_reset(f);
+    rt_reset(f);
+    CHECK(res_alloc_cmd(f, 0x42u, 8192u, 0u, &h1) == WPU_S1F_ERR_OK);
+    CHECK(res_alloc_cmd(f, 0x43u, 8192u, 0u, &h2) == WPU_S1F_ERR_OK);
+    CHECK(res_alloc_cmd(f, 0x44u, 8u, 0u, &result) ==
+          WPU_RT_ERR_RES_FULL);
+    CHECK(result == (uint32_t)WPU_RES_ERR_FULL);
+    CHECK(res_free_cmd(f, 0x43u, h2, &result) == WPU_S1F_ERR_OK);
+    CHECK(res_alloc_cmd(f, 0x42u, 8192u, 0u, &h3) == WPU_S1F_ERR_OK);
+    CHECK(res_alloc_cmd(f, 0x42u, 8u, 0u, &result) ==
+          WPU_RT_ERR_RES_FULL);
+    CHECK(result == (uint32_t)WPU_RES_ERR_FULL);
+
+    /* Owner-record quota (4): fifth distinct owner -> FULL. */
+    wpu_a2pico2_slot1_fast_reset(f);
+    rt_reset(f);
+    CHECK(res_alloc_cmd(f, 0x51u, 8u, 0u, &h1) == WPU_S1F_ERR_OK);
+    CHECK(res_alloc_cmd(f, 0x52u, 8u, 0u, &h2) == WPU_S1F_ERR_OK);
+    CHECK(res_alloc_cmd(f, 0x53u, 8u, 0u, &h3) == WPU_S1F_ERR_OK);
+    CHECK(res_alloc_cmd(f, 0x54u, 8u, 0u, &hb) == WPU_S1F_ERR_OK);
+    CHECK(res_alloc_cmd(f, 0x55u, 8u, 0u, &result) ==
+          WPU_RT_ERR_RES_FULL);
+    CHECK(result == (uint32_t)WPU_RES_ERR_FULL);
+    CHECK(res_free_cmd(f, 0x54u, hb, &result) == WPU_S1F_ERR_OK);
+    CHECK(res_alloc_cmd(f, 0x55u, 8u, 0u, &hb) == WPU_S1F_ERR_OK);
+
+    /* Bounds checks and overflow-safe offset+len. */
+    wpu_a2pico2_slot1_fast_reset(f);
+    rt_reset(f);
+    for (i = 0; i < 16u; i++)
+        pattern[i] = (uint8_t)(0x70u + i);
+    for (i = 0; i < 8u; i++)
+        tail[i] = (uint8_t)(0xE0u + i);
+    CHECK(res_alloc_cmd(f, 0x61u, 16u, 0u, &hb) == WPU_S1F_ERR_OK);
+    CHECK(res_write_cmd(f, 0x61u, hb, 0u, pattern, 16u, &result) ==
+          WPU_S1F_ERR_OK);
+    CHECK(result == 16u);
+    CHECK(res_write_cmd(f, 0x61u, hb, 16u, tail, 1u, &result) ==
+          WPU_RT_ERR_RES_BOUNDS);
+    CHECK(result == (uint32_t)WPU_RES_ERR_RANGE);
+    CHECK(res_write_cmd(f, 0x61u, hb, 17u, tail, 0u, &result) ==
+          WPU_RT_ERR_RES_BOUNDS);
+    CHECK(res_write_cmd(f, 0x61u, hb, 10u, tail, 7u, &result) ==
+          WPU_RT_ERR_RES_BOUNDS);
+    CHECK(res_write_cmd(f, 0x61u, hb, 0xFFFFFFFFu, tail, 2u, &result) ==
+          WPU_RT_ERR_RES_BOUNDS);
+    CHECK(result == (uint32_t)WPU_RES_ERR_RANGE);
+    CHECK(res_read_cmd(f, 0x61u, hb, 0u, 16u, out, &ol, &result) ==
+          WPU_S1F_ERR_OK);
+    CHECK(memcmp(out, pattern, 16u) == 0); /* failed writes untouched */
+    CHECK(res_write_cmd(f, 0x61u, hb, 8u, tail, 8u, &result) ==
+          WPU_S1F_ERR_OK);
+    CHECK(result == 8u);
+    CHECK(res_read_cmd(f, 0x61u, hb, 0u, 16u, out, &ol, &result) ==
+          WPU_S1F_ERR_OK);
+    CHECK(memcmp(out, pattern, 8u) == 0 && memcmp(out + 8, tail, 8u) == 0);
+    CHECK(res_read_cmd(f, 0x61u, hb, 16u, 1u, out, &ol, &result) ==
+          WPU_RT_ERR_RES_BOUNDS);
+    CHECK(result == (uint32_t)WPU_RES_ERR_RANGE && ol == 0u);
+    CHECK(res_read_cmd(f, 0x61u, hb, 0xFFFFFFFFu, 1u, out, &ol, &result) ==
+          WPU_RT_ERR_RES_BOUNDS);
+    CHECK(res_read_cmd(f, 0x61u, hb, 12u, 5u, out, &ol, &result) ==
+          WPU_RT_ERR_RES_BOUNDS);
+    CHECK(res_read_cmd(f, 0x61u, hb, 16u, 0u, out, &ol, &result) ==
+          WPU_S1F_ERR_OK);
+    CHECK(result == 0u && ol == 0u);
+}
+
+static void test_res_malformed_and_outlen_cap(void)
+{
+    wpu_a2pico2_slot1_fast_t *f = &res_f;
+    static uint8_t big[8192];
+    static uint8_t out[WPU_RT_MAX_OUTPUT_BYTES];
+    uint8_t buf[20];
+    uint16_t ol = 0, i;
+    uint32_t result = 0, hb, hbig;
+
+    wpu_a2pico2_slot1_fast_reset(f);
+    rt_reset(f);
+    CHECK(res_alloc_cmd(f, 0x71u, 16u, 0u, &hb) == WPU_S1F_ERR_OK);
+    for (i = 0; i < 16u; i++)
+        big[i] = (uint8_t)(0x11u + i);
+    CHECK(res_write_cmd(f, 0x71u, hb, 0u, big, 16u, &result) ==
+          WPU_S1F_ERR_OK);
+    memset(buf, 0x5Au, sizeof buf);
+    wr32(buf, 0x71u);
+    wr32(buf + 4, hb);
+    wr32(buf + 8, 0u);
+
+    /* Malformed frame lengths fail PARAM; handle survives. */
+    CHECK(rt_cmd(f, WPU_S1F_OP_RES_ALLOC, buf, 11u, &result, NULL,
+                 NULL) == WPU_RT_ERR_RES_PARAM);
+    CHECK(result == (uint32_t)WPU_RES_ERR_PARAM);
+    CHECK(rt_cmd(f, WPU_S1F_OP_RES_ALLOC, buf, 13u, &result, NULL,
+                 NULL) == WPU_RT_ERR_RES_PARAM);
+    CHECK(rt_cmd(f, WPU_S1F_OP_RES_ALLOC, buf, 0u, &result, NULL,
+                 NULL) == WPU_RT_ERR_RES_PARAM);
+    CHECK(rt_cmd(f, WPU_S1F_OP_RES_WRITE, buf, 11u, &result, NULL,
+                 NULL) == WPU_RT_ERR_RES_PARAM);
+    CHECK(rt_cmd(f, WPU_S1F_OP_RES_WRITE, buf, 0u, &result, NULL,
+                 NULL) == WPU_RT_ERR_RES_PARAM);
+    CHECK(rt_cmd(f, WPU_S1F_OP_RES_READ, buf, 15u, &result, NULL,
+                 NULL) == WPU_RT_ERR_RES_PARAM);
+    CHECK(rt_cmd(f, WPU_S1F_OP_RES_READ, buf, 17u, &result, NULL,
+                 NULL) == WPU_RT_ERR_RES_PARAM);
+    CHECK(rt_cmd(f, WPU_S1F_OP_RES_READ, buf, 0u, &result, NULL,
+                 NULL) == WPU_RT_ERR_RES_PARAM);
+    CHECK(rt_cmd(f, WPU_S1F_OP_RES_FREE, buf, 7u, &result, NULL,
+                 NULL) == WPU_RT_ERR_RES_PARAM);
+    CHECK(rt_cmd(f, WPU_S1F_OP_RES_FREE, buf, 9u, &result, NULL,
+                 NULL) == WPU_RT_ERR_RES_PARAM);
+    CHECK(rt_cmd(f, WPU_S1F_OP_RES_FREE, buf, 0u, &result, NULL,
+                 NULL) == WPU_RT_ERR_RES_PARAM);
+    CHECK(rt_cmd(f, WPU_S1F_OP_RES_REAP, buf, 3u, &result, NULL,
+                 NULL) == WPU_RT_ERR_RES_PARAM);
+    CHECK(rt_cmd(f, WPU_S1F_OP_RES_REAP, buf, 5u, &result, NULL,
+                 NULL) == WPU_RT_ERR_RES_PARAM);
+    CHECK(rt_cmd(f, WPU_S1F_OP_RES_CANCEL, buf, 3u, &result, NULL,
+                 NULL) == WPU_RT_ERR_RES_PARAM);
+    CHECK(rt_cmd(f, WPU_S1F_OP_RES_CANCEL, buf, 5u, &result, NULL,
+                 NULL) == WPU_RT_ERR_RES_PARAM);
+    CHECK(rt_cmd(f, WPU_S1F_OP_RES_INFO, buf, 3u, &result, NULL,
+                 NULL) == WPU_RT_ERR_RES_PARAM);
+    CHECK(rt_cmd(f, WPU_S1F_OP_RES_INFO, buf, 5u, &result, NULL,
+                 NULL) == WPU_RT_ERR_RES_PARAM);
+    CHECK(res_read_cmd(f, 0x71u, hb, 0u, 16u, out, &ol, &result) ==
+          WPU_S1F_ERR_OK);
+    CHECK(memcmp(out, big, 16u) == 0);
+
+    /* OUTLEN cap: 8 KiB resource, 4096 B max read window. */
+    wpu_a2pico2_slot1_fast_reset(f);
+    rt_reset(f);
+    for (i = 0; i < 8192u; i++)
+        big[i] = (uint8_t)((i * 13u) + 7u);
+    CHECK(res_alloc_cmd(f, 0x72u, 8192u, 0u, &hbig) == WPU_S1F_ERR_OK);
+    CHECK(res_write_cmd(f, 0x72u, hbig, 0u, big, 4084u, &result) ==
+          WPU_S1F_ERR_OK);
+    CHECK(result == 4084u);
+    CHECK(res_write_cmd(f, 0x72u, hbig, 4084u, big + 4084, 4084u,
+                        &result) == WPU_S1F_ERR_OK);
+    CHECK(result == 4084u);
+    CHECK(res_write_cmd(f, 0x72u, hbig, 8168u, big + 8168, 24u, &result) ==
+          WPU_S1F_ERR_OK);
+    CHECK(result == 24u);
+    CHECK(res_read_cmd(f, 0x72u, hbig, 0u,
+                       WPU_RT_MAX_OUTPUT_BYTES + 1u, out, &ol, &result) ==
+          WPU_RT_ERR_RES_TOO_BIG);
+    CHECK(result == (uint32_t)WPU_RES_ERR_TOO_BIG && ol == 0u);
+    CHECK(res_read_cmd(f, 0x72u, hbig, 0u, 0xFFFFFFFFu, out, &ol,
+                       &result) == WPU_RT_ERR_RES_TOO_BIG);
+    CHECK(result == (uint32_t)WPU_RES_ERR_TOO_BIG && ol == 0u);
+    CHECK(res_read_cmd(f, 0x72u, hbig, 0u, 4096u, out, &ol, &result) ==
+          WPU_S1F_ERR_OK);
+    CHECK(ol == 4096u && result == 4096u);
+    CHECK(memcmp(out, big, 4096u) == 0);
+    CHECK(res_read_cmd(f, 0x72u, hbig, 4096u, 4096u, out, &ol, &result) ==
+          WPU_S1F_ERR_OK);
+    CHECK(ol == 4096u && result == 4096u);
+    CHECK(memcmp(out, big + 4096, 4096u) == 0);
+    CHECK(res_read_cmd(f, 0x72u, hbig, 0xFFFFFFFFu, 4u, out, &ol,
+                       &result) == WPU_RT_ERR_RES_BOUNDS);
+    CHECK(result == (uint32_t)WPU_RES_ERR_RANGE && ol == 0u);
+    CHECK(res_read_cmd(f, 0x72u, hbig, 8192u, 4u, out, &ol, &result) ==
+          WPU_RT_ERR_RES_BOUNDS);
+
+    /* Oversize staged RES_WRITE (4097 B > FIFO ceiling) fails closed
+     * and leaves the active handle untouched. */
+    for (i = 0; i < WPU_S1F_MAX_INPUT; i++)
+        wpu_a2pico2_slot1_fast_write(f, WPU_S1F_REG_FIFO, 0x00u);
+    wpu_a2pico2_slot1_fast_write(f, WPU_S1F_REG_FIFO, 0x00u);
+    CHECK((rd_status(f) & (WPU_S1F_STATUS_ERR |
+                           WPU_S1F_STATUS_CODE_MASK)) ==
+          (WPU_S1F_STATUS_ERR | WPU_S1F_ERR_OVERFLOW));
+    wpu_a2pico2_slot1_fast_write(f, WPU_S1F_REG_OP,
+                                 WPU_S1F_OP_RES_WRITE);
+    wpu_a2pico2_slot1_fast_write(f, WPU_S1F_REG_LENLO, 0x01u);
+    wpu_a2pico2_slot1_fast_write(f, WPU_S1F_REG_LENHI, 0x10u);
+    wpu_a2pico2_slot1_fast_write(f, WPU_S1F_REG_CTRL,
+                                 WPU_S1F_CTRL_START);
+    CHECK(rd_status(f) == (uint8_t)(WPU_S1F_STATUS_ERR |
+                                    WPU_S1F_ERR_TOO_BIG));
+    wpu_a2pico2_slot1_fast_write(f, WPU_S1F_REG_CTRL,
+                                 WPU_S1F_CTRL_CLEAR);
+    CHECK((rd_status(f) & (WPU_S1F_STATUS_DONE |
+                           WPU_S1F_STATUS_ERR)) == 0u);
+    CHECK(res_read_cmd(f, 0x72u, hbig, 0u, 16u, out, &ol, &result) ==
+          WPU_S1F_ERR_OK);
+    CHECK(memcmp(out, big, 16u) == 0);
+    CHECK(rd_status(f) == WPU_S1F_STATUS_DONE);
+}
+
+static void test_res_cancel_and_reap_cleanup(void)
+{
+    wpu_a2pico2_slot1_fast_t *f = &res_f;
+    static uint8_t data[200], expect_b[64];
+    uint8_t out[64], out8[8];
+    uint16_t ol = 0;
+    uint32_t result = 0, h1, h2, h3, hb, words[8];
+    uint32_t epoch0;
+    uint32_t i;
+
+    wpu_a2pico2_slot1_fast_reset(f);
+    rt_reset(f);
+    for (i = 0; i < 200u; i++)
+        data[i] = (uint8_t)(i + 1u);
+    for (i = 0; i < 64u; i++)
+        expect_b[i] = (uint8_t)(0xC0u + i);
+    CHECK(res_alloc_cmd(f, 0x51u, 100u, 1u, &h1) == WPU_S1F_ERR_OK);
+    CHECK(res_alloc_cmd(f, 0x51u, 200u, 2u, &h2) == WPU_S1F_ERR_OK);
+    CHECK(res_alloc_cmd(f, 0x51u, 50u, 3u, &h3) == WPU_S1F_ERR_OK);
+    CHECK(res_alloc_cmd(f, 0x52u, 64u, 4u, &hb) == WPU_S1F_ERR_OK);
+    CHECK(res_write_cmd(f, 0x51u, h1, 0u, data, 100u, &result) ==
+          WPU_S1F_ERR_OK);
+    CHECK(res_write_cmd(f, 0x51u, h2, 0u, data + 100, 100u, &result) ==
+          WPU_S1F_ERR_OK);
+    CHECK(res_write_cmd(f, 0x52u, hb, 0u, expect_b, 64u, &result) ==
+          WPU_S1F_ERR_OK);
+    CHECK(res_info_cmd(f, 0x51u, words, &ol, &result) == WPU_S1F_ERR_OK);
+    CHECK(words[6] == 3u && words[7] == 350u);
+    CHECK(words[1] == 4u && words[2] == 414u && words[4] == 2u);
+    epoch0 = words[0];
+
+    /* RES_CANCEL marks in-flight ops; synchronous wire ops leave none,
+     * so the count is 0 and handles/bytes remain intact. */
+    CHECK(res_cancel_cmd(f, 0x51u, &result) == WPU_S1F_ERR_OK);
+    CHECK(result == 0u);
+    CHECK(res_read_cmd(f, 0x51u, h1, 0u, 16u, out, &ol, &result) ==
+          WPU_S1F_ERR_OK);
+    CHECK(memcmp(out, data, 16u) == 0);
+
+    /* RES_REAP / RES_CANCEL process-death cleanup. */
+    CHECK(res_reap_cmd(f, 0x51u, out8, &ol, &result) == WPU_S1F_ERR_OK);
+    CHECK(ol == 8u);
+    CHECK(rd32_le(out8) == 3u && rd32_le(out8 + 4) == 350u);
+    CHECK(result == ((3u << 16) | 350u));
+    CHECK(res_info_cmd(f, 0u, words, &ol, &result) == WPU_S1F_ERR_OK);
+    CHECK(words[0] == epoch0);
+    CHECK(words[1] == 1u && words[2] == 64u && words[4] == 1u);
+    CHECK(res_info_cmd(f, 0x51u, words, &ol, &result) == WPU_S1F_ERR_OK);
+    CHECK(words[5] == 0x51u && words[6] == 0u && words[7] == 0u);
+    /* Unrelated owner's bytes survive the reap. */
+    CHECK(res_read_cmd(f, 0x52u, hb, 0u, 64u, out, &ol, &result) ==
+          WPU_S1F_ERR_OK);
+    CHECK(ol == 64u && memcmp(out, expect_b, 16u) == 0);
+    CHECK(res_read_cmd(f, 0x52u, hb, 48u, 16u, out, &ol, &result) ==
+          WPU_S1F_ERR_OK);
+    CHECK(ol == 16u && memcmp(out, expect_b + 48, 16u) == 0);
+    CHECK(res_read_cmd(f, 0x51u, h1, 0u, 4u, out, &ol, &result) ==
+          WPU_RT_ERR_RES_STALE);
+    CHECK(res_write_cmd(f, 0x51u, h2, 0u, data, 4u, &result) ==
+          WPU_RT_ERR_RES_STALE);
+    CHECK(res_free_cmd(f, 0x51u, h3, &result) == WPU_RT_ERR_RES_STALE);
+    /* Reap is idempotent; cancel on a reaped owner -> OWNER. */
+    CHECK(res_reap_cmd(f, 0x51u, out8, &ol, &result) == WPU_S1F_ERR_OK);
+    CHECK(ol == 8u && rd32_le(out8) == 0u && rd32_le(out8 + 4) == 0u);
+    CHECK(result == 0u);
+    CHECK(res_cancel_cmd(f, 0x51u, &result) == WPU_RT_ERR_RES_OWNER);
+    CHECK(result == (uint32_t)WPU_RES_ERR_OWNER);
+    /* Reap the last owner: 100% handles/bytes reclaimed and scrubbed. */
+    CHECK(res_reap_cmd(f, 0x52u, out8, &ol, &result) == WPU_S1F_ERR_OK);
+    CHECK(ol == 8u && rd32_le(out8) == 1u && rd32_le(out8 + 4) == 64u);
+    CHECK(result == ((1u << 16) | 64u));
+    CHECK(res_info_cmd(f, 0u, words, &ol, &result) == WPU_S1F_ERR_OK);
+    CHECK(words[1] == 0u && words[2] == 0u && words[4] == 0u);
+    CHECK(words[3] == WPU_RT_RES_POOL_BYTES && words[0] == epoch0);
+    CHECK(res_pool_all_zero(f));
+    /* Full-pool capacity recovered after reap. */
+    CHECK(res_alloc_cmd(f, 0x53u, WPU_RT_RES_POOL_BYTES, 0u, &h1) ==
+          WPU_S1F_ERR_OK);
+    CHECK(res_free_cmd(f, 0x53u, h1, &result) == WPU_S1F_ERR_OK);
+    CHECK(res_alloc_cmd(f, 0x53u, 8192u, 0u, &h1) == WPU_S1F_ERR_OK);
+    CHECK(res_alloc_cmd(f, 0x54u, 8192u, 0u, &h2) == WPU_S1F_ERR_OK);
+    CHECK(res_reap_cmd(f, 0x53u, out8, &ol, &result) == WPU_S1F_ERR_OK);
+    CHECK(res_reap_cmd(f, 0x54u, out8, &ol, &result) == WPU_S1F_ERR_OK);
+    CHECK(res_pool_all_zero(f));
+    CHECK(res_info_cmd(f, 0u, words, &ol, &result) == WPU_S1F_ERR_OK);
+    CHECK(words[1] == 0u && words[2] == 0u && words[4] == 0u);
+}
+
+static void test_res_cancel_inflight_and_rt_cancel(void)
+{
+    wpu_a2pico2_slot1_fast_t *f = &res_f;
+    static uint8_t img[WPU_RT_MAX_MODULE_BYTES];
+    uint8_t out[16], payload[20];
+    uint16_t img_len, ol = 0;
+    uint32_t result = 0, h;
+    uint8_t code;
+
+    wpu_a2pico2_slot1_fast_reset(f);
+    rt_reset(f);
+    img_len = build_substr(img, sizeof img, "WPU-RT1");
+    CHECK(rt_load(f, img, img_len, 0xA270u, 4096u) == WPU_S1F_ERR_OK);
+    CHECK(res_alloc_cmd(f, 0x61u, 8u, 0u, &h) == WPU_S1F_ERR_OK);
+    CHECK(res_write_cmd(f, 0x61u, h, 0u,
+                        (const uint8_t *)"ORIGINAL", 8u, &result) ==
+          WPU_S1F_ERR_OK);
+
+    /* Stage RES_WRITE but CTRL.CANCEL before the worker runs it. */
+    wr32(payload, 0x61u);
+    wr32(payload + 4, h);
+    wr32(payload + 8, 0u);
+    memcpy(payload + 12, "CHANGED!", 8u);
+    rt_stage(f, WPU_S1F_OP_RES_WRITE, payload, 20u);
+    wpu_a2pico2_slot1_fast_write(f, WPU_S1F_REG_CTRL,
+                                 WPU_S1F_CTRL_CANCEL);
+    wpu_a2pico2_slot1_fast_poll(f);
+    drive_quiet(f);
+    CHECK(rd_status(f) == (uint8_t)(WPU_S1F_STATUS_ERR |
+                                    WPU_RT_ERR_CANCELLED));
+    /* The cancelled write never executed; handle and module survive. */
+    CHECK(res_read_cmd(f, 0x61u, h, 0u, 8u, out, &ol, &result) ==
+          WPU_S1F_ERR_OK);
+    CHECK(ol == 8u && memcmp(out, "ORIGINAL", 8u) == 0);
+    code = rt_exec_hdr(f, WPU_S1F_OP_RT_EXEC, 0xA270u, 4, 0,
+                       (const uint8_t *)"WPU-RT1", 7u, &result, out,
+                       &ol);
+    CHECK(code == WPU_S1F_ERR_OK && result == 1u);
+
+    /* RT_CANCEL preserves resource handles and published modules. */
+    CHECK(res_write_cmd(f, 0x61u, h, 0u,
+                        (const uint8_t *)"CHANGED!", 8u, &result) ==
+          WPU_S1F_ERR_OK);
+    CHECK(rt_cmd(f, WPU_S1F_OP_RT_CANCEL, NULL, 0u, &result, NULL,
+                 NULL) == WPU_S1F_ERR_OK);
+    CHECK(res_read_cmd(f, 0x61u, h, 0u, 8u, out, &ol, &result) ==
+          WPU_S1F_ERR_OK);
+    CHECK(ol == 8u && memcmp(out, "CHANGED!", 8u) == 0);
+    code = rt_exec_hdr(f, WPU_S1F_OP_RT_EXEC, 0xA270u, 4, 0,
+                       (const uint8_t *)"WPU-RT1", 7u, &result, out,
+                       &ol);
+    CHECK(code == WPU_S1F_ERR_OK && result == 1u);
+
+    /* Idle CTRL.CLEAR request stays scoped to session cleanup too. */
+    wpu_a2pico2_slot1_fast_write(f, WPU_S1F_REG_CTRL,
+                                 WPU_S1F_CTRL_CLEAR);
+    CHECK(res_read_cmd(f, 0x61u, h, 0u, 8u, out, &ol, &result) ==
+          WPU_S1F_ERR_OK);
+    CHECK(memcmp(out, "CHANGED!", 8u) == 0);
+}
+
 /* Linked into the test_wpu_a2pico2_slot1_fast binary (SLOT1_FAST_SRC);
  * returns its failure count. */
 int wpu_rt_fast_test_run(void)
@@ -1358,6 +2168,13 @@ int wpu_rt_fast_test_run(void)
     test_sd_cache_caps_and_hit();
     test_sd_cache_errors_preserve_state();
     test_sd_cache_write_through();
+    test_res_caps_and_roundtrip();
+    test_res_stale_and_reset();
+    test_res_owner_isolation();
+    test_res_quotas_and_bounds();
+    test_res_malformed_and_outlen_cap();
+    test_res_cancel_and_reap_cleanup();
+    test_res_cancel_inflight_and_rt_cancel();
     printf("test_wpu_rt_fast: %d checks, %d failures\n", checks, failures);
     return failures;
 }

@@ -1,10 +1,13 @@
-# WPU Persistent Resource Handle Store — GH #102 Slice 1 (A2-4167)
+# WPU Persistent Resource Handle Store — GH #102 Slices 1 & 2 (A2-4167 / A2-4180)
 
-**Status:** Slice 1 HOST-qualified pure-C Core-0 resource store in
+**Status:** Slice 1 pure-C Core-0 resource store and Slice 2 Slot-1
+`wpu_rt_fast` wire bridge (`0x1C..0x22`, CAPS bit 7
+`WPU_S1F_CAP_RES_HANDLES`) are HOST-qualified in
 `firmware/wpu-rp2350/`. **Nothing flashed; no hardware or MAME run was
-performed; 0 guest 65C02/kernel bytes changed.** This slice deliberately
-does **not** wire Slot-1 opcodes or change `src/wpu_rt_fast.c` /
-`include/wpu_a2pico2_slot1_fast.h`; that is Slice 2 once this store lands.
+performed; 0 guest 65C02/kernel/SDK bytes changed.** Slice 1 added the
+store (`include/wpu_res_store.h`, `src/wpu_res_store.c`); Slice 2 wires
+it into `include/wpu_a2pico2_slot1_fast.h`, `src/wpu_rt_fast.c`,
+`src/wpu_a2pico2_slot1_fast.c` and `tests/test_wpu_rt_fast.c`.
 
 ## Purpose & Arena Separation
 
@@ -112,18 +115,155 @@ owner returns `OWNER` without touching any state or bytes.
 - `free` or `reap_owner` during an active op aborts the op, scrubs the
   payload, and invalidates the handle (`end_op` -> `STALE`).
 
-## Core-1 Isolation & Slice 2 Boundary
+## Slice 2 Wire Protocol (A2-4180, GH #102)
 
-This slice adds no Slot-1 protocol opcodes, no `CAPS` bit, and no
-Core-1 code. `src/wpu_rt_fast.c` and `include/wpu_a2pico2_slot1_fast.h`
-are untouched by the strict file-disjoint guard; Slice 2 can wire a
-Core-0 resource opcode bridge with a statically allocated
-`wpu_res_store_t` and backing pool while leaving the Core-1 bus/ISR/PIO
-path unchanged. The module uses only `<string.h>` and is compiled with
-`-std=c11 -O2 -Wall -Wextra -Werror -pedantic` on HOST and Cortex-M33
-(`-mcpu=cortex-m33 -mthumb -Os`) with zero warnings.
+`wpu_a2pico2_slot1_fast.h` adds capability bit 7
+`WPU_S1F_CAP_RES_HANDLES = 0x80` (bits 0..6 were already used in ABI
+v1.0; older clients ignore unknown CAPS bits). `wpu_rt_fast_caps()` and
+`wpu_a2pico2_slot1_fast_caps()` advertise it together with bit 5 only
+when the dynamic runtime is linked (`WPU_S1F_CAPS_RUNTIME` includes
+both bits). `RT_INFO` feature flags stay `0x07` for compatibility.
 
-## HOST Verification (A2-4167)
+### Opcodes (Core-0 executed through the existing FIFO/OP/IN_LEN/STATUS plane)
+
+All multi-byte fields are little-endian. Payloads live in the existing
+4096 B staged input bank; outputs use the existing `rt_out` / FIFO
+drain path (`OUT_LEN`/$E-$F) gated by `result_gen`.
+
+| Opcode | Name | Input payload | On success |
+|---:|---|---|---|
+| `0x1C` | `WPU_S1F_OP_RES_ALLOC` | `[owner:u32, size:u32, kind_tag:u32]` (12 B) | `RESULT = handle` (nonzero opaque epoch+gen+slot) |
+| `0x1D` | `WPU_S1F_OP_RES_WRITE` | `[owner:u32, handle:u32, offset:u32, data:N]` (12+N B, N <= 4084) | `RESULT = N` bytes written |
+| `0x1E` | `WPU_S1F_OP_RES_READ` | `[owner:u32, handle:u32, offset:u32, len:u32]` (16 B) | copies `len` bytes into `rt_out`; `OUT_LEN = len`, `RESULT = len` |
+| `0x1F` | `WPU_S1F_OP_RES_FREE` | `[owner:u32, handle:u32]` (8 B) | `RESULT = 0` (slot invalidated, payload scrubbed/compacted) |
+| `0x20` | `WPU_S1F_OP_RES_REAP` | `[owner:u32]` (4 B) | `OUT_LEN = 8` LE `[handles:u32, bytes:u32]`; `RESULT = (handles << 16) | (bytes & 0xFFFF)` |
+| `0x21` | `WPU_S1F_OP_RES_CANCEL` | `[owner:u32]` (4 B) | calls `wpu_res_cancel_owner()`; `RESULT = cancelled_count` |
+| `0x22` | `WPU_S1F_OP_RES_INFO` | `[owner:u32]` (4 B; `0` = global) | `OUT_LEN = 32`, `RESULT = 32`; 8-word LE stats payload |
+
+Opcodes `0x23..0x2F` remain reserved and fail closed `UNSUPPORTED`;
+legacy gaps `0x09..0x0F` keep the frozen `NO_OP` behavior.
+
+`RES_INFO` 32-byte payload (8 x u32 LE):
+
+| Word | Offset | Field |
+|---:|---:|---|
+| 0 | +0 | `epoch` (store reset epoch) |
+| 1 | +4 | `active_handles` (global) |
+| 2 | +8 | `used_bytes` (global) |
+| 3 | +12 | `pool_cap_bytes` (16384) |
+| 4 | +16 | `active_owners` (global) |
+| 5 | +20 | queried `owner_id` (0 = global query) |
+| 6 | +24 | owner handles (0 when querying global/absent) |
+| 7 | +28 | owner used bytes (0 when querying global/absent) |
+
+`RES_READ` is bounded by the 4096 B `rt_out` capacity: a requested
+`len > WPU_RT_MAX_OUTPUT_BYTES` fails `RES_TOO_BIG` before touching the
+store. `RES_WRITE` payload bytes are bounded by the existing FIFO
+staging ceiling (12 + N <= 4096; N <= 4084). An oversized staged frame
+(IN_LEN > 4096) fails the existing `WPU_S1F_ERR_TOO_BIG` (3) at START
+without invoking the store or mutating any handle. Malformed frame
+lengths for `0x1C..0x22` fail `RES_PARAM`.
+
+### Error Mapping (`wpu_res_status_t` -> STATUS code 23..31)
+
+Existing runtime codes 0..22 are untouched. The nine new codes fill the
+remaining 5-bit STATUS code space; on any `RES_*` error `RESULT`
+carries the raw `wpu_res_status_t` value as secondary detail.
+
+| `wpu_res_status_t` | Value | `WPU_RT_ERR_*` | Code |
+|---|---:|---|---:|
+| `WPU_RES_OK` | 0 | `WPU_S1F_ERR_OK` | 0 |
+| `WPU_RES_ERR_PARAM` | 1 | `WPU_RT_ERR_RES_PARAM` (`WPU_S1F_RT_ERR_PARAM`/`..._RES_PARAM`) | 23 |
+| `WPU_RES_ERR_TOO_BIG` | 2 | `WPU_RT_ERR_RES_TOO_BIG` | 24 |
+| `WPU_RES_ERR_FULL` | 3 | `WPU_RT_ERR_RES_FULL` | 25 |
+| `WPU_RES_ERR_STALE` | 4 | `WPU_RT_ERR_RES_STALE` | 26 |
+| `WPU_RES_ERR_OWNER` | 5 | `WPU_RT_ERR_RES_OWNER` | 27 |
+| `WPU_RES_ERR_RANGE` | 6 | `WPU_RT_ERR_RES_BOUNDS` | 28 |
+| `WPU_RES_ERR_BAD_STATE` | 7 | `WPU_RT_ERR_RES_BAD_STATE` | 29 |
+| `WPU_RES_ERR_BUSY` | 8 | `WPU_RT_ERR_RES_BUSY` | 30 |
+| `WPU_RES_ERR_CANCELLED` | 9 | `WPU_RT_ERR_RES_CANCELLED` | 31 |
+
+`RES_CANCEL` returns the count of newly cancelled in-flight ops (delta
+of the owner's `cancelled_ops` across `wpu_res_cancel_owner()`). In the
+synchronous wire model each `RES_WRITE`/`RES_READ` completes inside one
+Core-0 job and does not hold an open `begin_op` across commands, so a
+present owner normally reports `0`; an owner with no tracked resources
+fails `RES_OWNER`. `RES_REAP` is idempotent (`0/0`) for an absent
+owner.
+
+## Core-1 Isolation, Reset/Cancel Invariants & Arena Separation
+
+- **Core-1 untouched:** `src/wpu_a2pico2_slot1_fast.c` changes are
+  limited to opcode classification (`s1f_is_rt_op` 0x10..0x22 and the
+  0x23..0x2F reserved guard) and preserving the store epoch hint across
+  `wpu_a2pico2_slot1_fast_reset()`. All `wpu_res_store` calls run
+  strictly on Core 0 inside `wpu_rt_fast_exec()` / command dispatch;
+  the Core-1 bus ISR/loop and PIO paths are unchanged (no locks, no
+  callbacks on Core 1).
+- **VM arena clearing preserved:** `RT_EXEC`, `RT_EXEC_BEGIN`,
+  `RT_EXEC_CHUNK`, `RT_EXEC_END` keep their existing `rt_arena`
+  clearing. The embedded store lives in separate
+  `res_store`/`res_pool` members (8-byte aligned 16 KiB pool) and never
+  aliases `rt_arena`; tests poison the arena, prove the next
+  `RT_EXEC_BEGIN` zeroes the module's 8192 B window, and verify
+  persistent bytes survive both one-shot and streaming VM invocations.
+- **CTRL.RESET / full runtime reset:** Core-0 reset reconciliation
+  (`wpu_rt_fast_on_reset()`, the runtime reset handler invoked from
+  `rt_reconcile_gens()` on `CTRL.RESET`/IRQ reset) calls
+  `wpu_res_reset_all()`: global epoch bumps (skipping zero), all
+  slots/owners/ops clear, and every pool byte is volatile-scrubbed to
+  zero. `wpu_a2pico2_slot1_fast_reset()` (full struct reset) preserves
+  the prior epoch in `res_reset_epoch_hint`, zeroes the struct, and the
+  next Core-0 store init adopts the successor epoch and volatile-scrubs
+  the pool. Pre-reset handles fail `RES_STALE` and `RES_INFO` reports
+  zero handles/bytes with the advanced epoch.
+- **CTRL.CANCEL / RT_CANCEL / idle CLEAR:** abort only the in-flight
+  job/session (`wpu_rt_fast_idle_cleanup()` clears load/session/output)
+  and preserve published modules plus all owners' persistent handles.
+  A staged `RES_WRITE` cancelled before the worker runs never executes
+  (verified through the real register/FIFO interface).
+- **Fail closed:** malformed frame lengths, oversize read windows,
+  oversize staged writes, quota exhaustion, range overflow and
+  cross-owner accesses leave active handles, bytes and modules intact.
+
+## SRAM Footprint (Cortex-M33 `-Os`, crosscheck)
+
+`wpu_a2pico2_slot1_fast_t` grows from **95,264 B** to **112,192 B**
+(**+16,928 B**: 16,384 B pool + 544 B store metadata/epoch hint/
+alignment). On RP2350B 520 KiB SRAM (532,480 B) that leaves **420,288 B**
+before other statics/stack. `make -C firmware/wpu-rp2350 crosscheck`
+(24 objects, 0 warnings, `-mcpu=cortex-m33 -mthumb -Os`):
+`.text 25,194 -> 26,060 B (+866)`, `.rodata 1,637 -> 1,647 B (+10)`,
+`.data 0 B`, `.bss 36,904 B (unchanged)` in the partial-linked
+`libwpu-rp2350.o`. Stack usage (`-fstack-usage`): `wpu_rt_fast_exec`
+192 B (was 104 B; includes inlined `rt_res_op`), `rt_res_ensure` 40 B,
+`rt_run_vm` 1088 B unchanged max; `wpu_res_store.c` max 56 B. The
+embedded pool lives in the `g_fast` `.bss` instance
+(`pico/main_a2pico2_slot1.c`), not in a global.
+
+## HOST Verification (A2-4180)
+
+- `A2_MAKE_JOBS=4 make -C firmware/wpu-rp2350 -j4 test` (plain +
+  ASan/UBSan, 0 failures, 0 warnings): `test_wpu_rt_fast: 15130 checks,
+  0 failures` in both builds (14,650 existing checks preserved + 480
+  new Slice-2 checks); `test_wpu_a2pico2_slot1_fast: 2226 checks, 0
+  failures`; `test_wpu_res_store: 4126 checks, 0 failures`; all other
+  suites unchanged and passing.
+- New `tests/test_wpu_rt_fast.c` cases through the real `$C090`
+  register/FIFO interface: CAPS bit 7 + `RES_INFO` global/owner stats;
+  `ALLOC -> multi-chunk WRITE -> RT_EXEC/EXEC_CHUNK` arena-clear proof
+  -> `READ` round-trip; stale after FREE/REAP/`CTRL.RESET`/full struct
+  reset + pool scrub; cross-owner WRITE/READ/FREE `OWNER` with bytes
+  untouched; quota `FULL` (handles, pool, owners), `TOO_BIG`, offset/
+  length overflow `BOUNDS`, malformed frame length `PARAM`, `OUTLEN`
+  4096 cap; oversize staged write fail-closed; `RES_CANCEL` +
+  `RES_REAP` process-death cleanup reclaiming 100% handles/pool bytes
+  and preserving unrelated owners; `CTRL.CANCEL` in-flight abort,
+  `RT_CANCEL`/idle `CLEAR` preserving handles and modules.
+- HOST only; no MAME, no hardware, no flashing, 0 guest 65C02/kernel/
+  SDK bytes changed.
+
+## HOST Verification (A2-4167, Slice 1)
 
 - `A2_MAKE_JOBS=4 make -C firmware/wpu-rp2350 -j4 test` (plain +
   ASan/UBSan): all suites pass; new `test_wpu_res_store: 4126 checks,
@@ -137,4 +277,5 @@ path unchanged. The module uses only `<string.h>` and is compiled with
   0 B; maximum stack usage 56 B (`wpu_res_free` and
   `wpu_res_reap_owner`), next 48 B.
 - No binaries, guest/kernel files, `os/maux/`, `sdk/maux/`,
-  `apps/maux/`, or `wpu_rt_fast.*` files changed.
+  `apps/maux/` files changed; Slice 2 files were added separately by
+  A2-4180.

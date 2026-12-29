@@ -67,6 +67,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "wpu_res_store.h"
 #include "wpu_sd_cache.h"
 
 #define WPU_S1F_REG_ID0    0x0u
@@ -96,10 +97,16 @@
  * reports a card. Bit 6 was reserved in ABI v1.0; older clients ignore
  * unknown CAPS bits. */
 #define WPU_S1F_CAP_SD_CACHE 0x40u
+/* A2-4180 (GH #102 Slice 2): persistent owner-scoped resource handles
+ * (opcodes 0x1C..0x22). Bit 7 was free in ABI v1.0 (bits 0..6 used);
+ * advertised together with CAPS bit5 when the dynamic runtime is
+ * linked, and older clients ignore unknown CAPS bits. */
+#define WPU_S1F_CAP_RES_HANDLES 0x80u
 #define WPU_S1F_CAPS \
     (WPU_S1F_CAP_MAILBOX | WPU_S1F_CAP_FIFO | WPU_S1F_CAP_CRC32 | \
      WPU_S1F_CAP_SHA256 | WPU_S1F_CAP_STREAM)
-#define WPU_S1F_CAPS_RUNTIME (WPU_S1F_CAPS | WPU_S1F_CAP_RUNTIME)
+#define WPU_S1F_CAPS_RUNTIME \
+    (WPU_S1F_CAPS | WPU_S1F_CAP_RUNTIME | WPU_S1F_CAP_RES_HANDLES)
 #define WPU_S1F_CAPS_RUNTIME_SD (WPU_S1F_CAPS_RUNTIME | WPU_S1F_CAP_SD_CACHE)
 
 #define WPU_S1F_STATUS_DONE 0x80u
@@ -165,6 +172,29 @@
 #define WPU_RT_ERR_CACHE_IO      20u
 #define WPU_RT_ERR_CACHE_SIZE    21u
 #define WPU_RT_ERR_CACHE_HASH    22u
+/* A2-4180 (GH #102 Slice 2): persistent resource-handle errors. They
+ * map 1:1 from wpu_res_status_t and occupy the remaining 5-bit STATUS
+ * code space 23..31; RESULT carries the raw wpu_res_status_t value as
+ * secondary detail. Short WPU_S1F_RT_ERR_* aliases follow. */
+#define WPU_RT_ERR_RES_PARAM      23u
+#define WPU_RT_ERR_RES_TOO_BIG    24u
+#define WPU_RT_ERR_RES_FULL       25u
+#define WPU_RT_ERR_RES_STALE      26u
+#define WPU_RT_ERR_RES_OWNER      27u
+#define WPU_RT_ERR_RES_BOUNDS     28u
+#define WPU_RT_ERR_RES_BAD_STATE  29u
+#define WPU_RT_ERR_RES_BUSY       30u
+#define WPU_RT_ERR_RES_CANCELLED  31u
+#define WPU_S1F_RT_ERR_PARAM       WPU_RT_ERR_RES_PARAM
+#define WPU_S1F_RT_ERR_RES_PARAM   WPU_RT_ERR_RES_PARAM
+#define WPU_S1F_RT_ERR_RES_TOO_BIG WPU_RT_ERR_RES_TOO_BIG
+#define WPU_S1F_RT_ERR_RES_FULL    WPU_RT_ERR_RES_FULL
+#define WPU_S1F_RT_ERR_RES_STALE   WPU_RT_ERR_RES_STALE
+#define WPU_S1F_RT_ERR_RES_OWNER   WPU_RT_ERR_RES_OWNER
+#define WPU_S1F_RT_ERR_RES_BOUNDS  WPU_RT_ERR_RES_BOUNDS
+#define WPU_S1F_RT_ERR_RES_BAD_STATE WPU_RT_ERR_RES_BAD_STATE
+#define WPU_S1F_RT_ERR_RES_BUSY    WPU_RT_ERR_RES_BUSY
+#define WPU_S1F_RT_ERR_RES_CANCELLED WPU_RT_ERR_RES_CANCELLED
 
 /* A2-3971 runtime opcodes (RFC #125 section 3.2.1); legacy 1..8 frozen. */
 #define WPU_S1F_OP_RT_INFO        0x10u
@@ -178,9 +208,17 @@
 #define WPU_S1F_OP_RT_EXEC_END    0x18u
 #define WPU_S1F_OP_RT_CANCEL      0x19u
 #define WPU_S1F_OP_RT_UNLOAD      0x1Au
-/* A2-4161: additive cached-load opcode; reserved 0x1C..0x1F stay
- * fail-closed UNSUPPORTED. */
+/* A2-4161: additive cached-load opcode. A2-4180 (GH #102 Slice 2)
+ * adds the persistent resource-handle opcodes 0x1C..0x22; reserved
+ * 0x23..0x2F stay fail-closed UNSUPPORTED. All payloads are LE. */
 #define WPU_S1F_OP_RT_LOAD_CACHED 0x1Bu
+#define WPU_S1F_OP_RES_ALLOC  0x1Cu /* [owner,size,kind] -> RESULT=handle */
+#define WPU_S1F_OP_RES_WRITE  0x1Du /* [owner,handle,off,data...] -> RESULT=N */
+#define WPU_S1F_OP_RES_READ   0x1Eu /* [owner,handle,off,len] -> rt_out */
+#define WPU_S1F_OP_RES_FREE   0x1Fu /* [owner,handle] -> RESULT=0 */
+#define WPU_S1F_OP_RES_REAP   0x20u /* [owner] -> packed RESULT + 8 B rt_out */
+#define WPU_S1F_OP_RES_CANCEL 0x21u /* [owner] -> RESULT=cancelled_count */
+#define WPU_S1F_OP_RES_INFO   0x22u /* [owner] -> 32 B LE stats rt_out */
 
 /* A2-3971 frozen INFO descriptor values (RFC #125 section 3.1.3). */
 #define WPU_RT_SIGNATURE              0x54525057u
@@ -198,6 +236,11 @@
 #define WPU_RT_FEATURE_FLAGS_V1       0x07u
 #define WPU_RT_STAGE_BYTES            4096u
 #define WPU_RT_WORKER_QUANTUM         64u
+/* A2-4180: persistent resource pool embedded in the fast-plane state
+ * (8-byte aligned, never aliases rt_arena). 16 KiB matches the default
+ * per-owner/single-allocation ceilings and leaves >390 KiB of RP2350B
+ * 520 KiB SRAM after the ~113 KiB fast-plane object. */
+#define WPU_RT_RES_POOL_BYTES (16u * 1024u)
 
 #define WPU_S1F_MAX_INPUT  4096u
 #define WPU_S1F_MAX_OUTPUT 32u
@@ -382,6 +425,15 @@ typedef struct {
      * atomic-loads sd_present and never invokes SD/FatFs I/O. */
     const wpu_sd_store_ops_t *sd_store;
     volatile uint8_t sd_present;
+    /* A2-4180 (GH #102 Slice 2): Core-0 persistent owner-scoped
+     * resource store with its own static backing pool. Never aliases
+     * rt_arena; only Core 0 initializes, mutates and scrubs it.
+     * res_reset_epoch_hint carries the previous store epoch across a
+     * full struct reset so the next Core-0 init continues the monotonic
+     * epoch instead of reviving stale handles. */
+    uint32_t res_reset_epoch_hint;
+    wpu_res_store_t res_store;
+    _Alignas(WPU_RES_POOL_ALIGN) uint8_t res_pool[WPU_RT_RES_POOL_BYTES];
 } wpu_a2pico2_slot1_fast_t;
 
 void wpu_a2pico2_slot1_fast_reset(wpu_a2pico2_slot1_fast_t *f);
@@ -442,11 +494,14 @@ void wpu_rt_fast_attach_sd(wpu_a2pico2_slot1_fast_t *f,
                            const wpu_sd_store_ops_t *ops);
 int wpu_rt_fast_sd_present_refresh(wpu_a2pico2_slot1_fast_t *f);
 uint8_t wpu_rt_fast_caps(const wpu_a2pico2_slot1_fast_t *f);
-/* Live CAPS value: bit5 only when the runtime is actually linked. */
+/* Live CAPS value: bit5+bit7 only when the runtime is actually linked. */
 static inline uint8_t wpu_a2pico2_slot1_fast_caps(void)
 {
     return (uint8_t)(WPU_S1F_CAPS |
-                     (wpu_rt_fast_available() ? WPU_S1F_CAP_RUNTIME : 0u));
+                     (wpu_rt_fast_available()
+                          ? (WPU_S1F_CAP_RUNTIME |
+                             WPU_S1F_CAP_RES_HANDLES)
+                          : 0u));
 }
 /* State-aware live CAPS: adds bit6 only when the runtime is linked, a
  * backend is attached, cached card presence is 1, and sd_cache linked. */
