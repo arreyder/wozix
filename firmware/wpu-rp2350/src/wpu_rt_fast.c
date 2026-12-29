@@ -52,8 +52,9 @@ uint8_t wpu_rt_fast_caps(const wpu_a2pico2_slot1_fast_t *f)
 
     if (wpu_rt_fast_available())
         caps |= WPU_S1F_CAP_RUNTIME;
-    if (f != NULL && f->sd_store != NULL &&
-        wpu_sd_cache_load_frame != NULL &&
+    /* Core-1-safe: single acquire load of the Core-0-maintained cached
+     * flag; never dereferences sd_store or calls store callbacks. */
+    if (f != NULL &&
         __atomic_load_n(&f->sd_present, __ATOMIC_ACQUIRE) != 0u)
         caps |= WPU_S1F_CAP_SD_CACHE;
     return caps;
@@ -68,8 +69,12 @@ void wpu_rt_fast_attach_sd(wpu_a2pico2_slot1_fast_t *f,
 
     if (f == NULL)
         return;
-    if (!rt_sd_ops_valid(ops))
+    if (!rt_sd_ops_valid(ops) || wpu_sd_cache_load_frame == NULL)
         ops = NULL;
+    /* Publish sd_present=0 before changing sd_store so a concurrent
+     * Core-1 caps() acquire-load can never see the bit without a valid
+     * attached backend. */
+    __atomic_store_n(&f->sd_present, 0u, __ATOMIC_RELEASE);
     f->sd_store = ops;
     if (ops != NULL)
         present = ops->is_present(ops->ctx) != 0;
@@ -83,7 +88,7 @@ int wpu_rt_fast_sd_present_refresh(wpu_a2pico2_slot1_fast_t *f)
 
     if (f == NULL)
         return 0;
-    if (rt_sd_ops_valid(f->sd_store))
+    if (rt_sd_ops_valid(f->sd_store) && wpu_sd_cache_load_frame != NULL)
         present = f->sd_store->is_present(f->sd_store->ctx) != 0;
     __atomic_store_n(&f->sd_present, present ? 1u : 0u, __ATOMIC_RELEASE);
     return present;
@@ -481,8 +486,10 @@ uint8_t wpu_rt_fast_exec(wpu_a2pico2_slot1_fast_t *f, uint8_t op,
         size_t got = 0;
         uint32_t req_id;
 
-        if (len != WPU_SD_REQUEST_BYTES)
+        if (len != WPU_SD_REQUEST_BYTES) {
+            f->work_result = (uint32_t)WPU_SD_ERR_PARAM;
             return WPU_RT_ERR_BAD_PAYLOAD;
+        }
         if (f->rt_load_active || f->rt_exec_active)
             return WPU_RT_ERR_BAD_STATE;
         if (f->sd_store == NULL || wpu_sd_cache_load_frame == NULL) {
@@ -508,6 +515,8 @@ uint8_t wpu_rt_fast_exec(wpu_a2pico2_slot1_fast_t *f, uint8_t op,
         rc = rt_publish_module(f, f->rt_load_image, (uint32_t)got, req_id);
         if (rc != WPU_S1F_ERR_OK) {
             memset(f->rt_load_image, 0, sizeof f->rt_load_image);
+            /* Cached-load RESULT uses the wpu_sd_status_t namespace. */
+            f->work_result = (uint32_t)WPU_SD_ERR_VERIFY;
             return rc;
         }
         return WPU_S1F_ERR_OK;

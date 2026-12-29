@@ -864,6 +864,7 @@ typedef struct {
     int present;
     int read_only;
     int io_error;
+    int force_size;
     int has_file;
     char path[WPU_SD_PATH_MAX];
     uint8_t data[WPU_SD_MAX_IMAGE_BYTES];
@@ -893,6 +894,11 @@ static int rt_fake_read_file(void *ctx, const char *path, uint8_t *buf,
     s->read_calls++;
     if (s->io_error)
         return WPU_SD_ERR_IO;
+    if (s->force_size) {
+        if (out_len != NULL)
+            *out_len = cap + 1u;
+        return WPU_SD_ERR_SIZE;
+    }
     if (!s->has_file || strcmp(s->path, path) != 0)
         return WPU_SD_ERR_MISS;
     if (s->len > cap) {
@@ -1119,6 +1125,45 @@ static void test_sd_cache_errors_preserve_state(void)
                       (const uint8_t *)"WPU-RT1", 7, &result, out,
                       &out_len) == WPU_S1F_ERR_OK && result == 1u);
 
+    /* Detached store: explicit NO_CARD, CAPS bit clear, armed ok. */
+    store.present = 1;
+    wpu_rt_fast_attach_sd(&f, NULL);
+    CHECK((wpu_a2pico2_slot1_fast_read(&f, WPU_S1F_REG_CAPS) &
+           WPU_S1F_CAP_SD_CACHE) == 0u);
+    code = rt_cmd(&f, WPU_S1F_OP_RT_LOAD_CACHED, frame,
+                  WPU_SD_REQUEST_BYTES, &result, NULL, NULL);
+    CHECK(code == WPU_RT_ERR_CACHE_NO_CARD);
+    CHECK(result == (uint32_t)WPU_SD_ERR_NO_CARD);
+    CHECK(rt_exec_hdr(&f, WPU_S1F_OP_RT_EXEC, 0xA270u, 4, 0,
+                      (const uint8_t *)"WPU-RT1", 7, &result, out,
+                      &out_len) == WPU_S1F_ERR_OK && result == 1u);
+    wpu_rt_fast_attach_sd(&f, &ops);
+    CHECK((wpu_a2pico2_slot1_fast_read(&f, WPU_S1F_REG_CAPS) &
+           WPU_S1F_CAP_SD_CACHE) != 0u);
+
+    /* Backend I/O error: explicit CACHE_IO, armed module untouched. */
+    rt_fake_set_file(&store, 0xA270u, img, img_len);
+    store.io_error = 1;
+    code = rt_cmd(&f, WPU_S1F_OP_RT_LOAD_CACHED, frame,
+                  WPU_SD_REQUEST_BYTES, &result, NULL, NULL);
+    CHECK(code == WPU_RT_ERR_CACHE_IO);
+    CHECK(result == (uint32_t)WPU_SD_ERR_IO);
+    CHECK(rt_exec_hdr(&f, WPU_S1F_OP_RT_EXEC, 0xA270u, 4, 0,
+                      (const uint8_t *)"WPU-RT1", 7, &result, out,
+                      &out_len) == WPU_S1F_ERR_OK && result == 1u);
+    store.io_error = 0;
+
+    /* Oversized image: explicit CACHE_SIZE, armed module untouched. */
+    store.force_size = 1;
+    code = rt_cmd(&f, WPU_S1F_OP_RT_LOAD_CACHED, frame,
+                  WPU_SD_REQUEST_BYTES, &result, NULL, NULL);
+    CHECK(code == WPU_RT_ERR_CACHE_SIZE);
+    CHECK(result == (uint32_t)WPU_SD_ERR_SIZE);
+    CHECK(rt_exec_hdr(&f, WPU_S1F_OP_RT_EXEC, 0xA270u, 4, 0,
+                      (const uint8_t *)"WPU-RT1", 7, &result, out,
+                      &out_len) == WPU_S1F_ERR_OK && result == 1u);
+    store.force_size = 0;
+
     /* 1-bit corrupt blob under the expected digest path: HASH. */
     store.present = 1;
     memcpy(corrupt, img, img_len);
@@ -1153,10 +1198,55 @@ static void test_sd_cache_errors_preserve_state(void)
         code = rt_cmd(&f, WPU_S1F_OP_RT_LOAD_CACHED, frame, flen,
                       &result, NULL, NULL);
         CHECK(code == WPU_RT_ERR_BAD_PAYLOAD);
+        CHECK(result == (uint32_t)WPU_SD_ERR_PARAM);
         CHECK(rt_exec_hdr(&f, WPU_S1F_OP_RT_EXEC, 0xA270u, 4, 0,
                           (const uint8_t *)"WPU-RT1", 7, &result, out,
                           &out_len) == WPU_S1F_ERR_OK && result == 1u);
     }
+
+    /* RT_LOAD_CACHED during an active $C090 load session: BAD_STATE,
+     * staging contents and load progress untouched. */
+    {
+        uint8_t lhdr[6];
+        uint8_t staged[16];
+
+        rt_build_frame(0xA270u, img, img_len, frame);
+        wr32(lhdr, 0xA270u);
+        wr16(lhdr + 4, img_len);
+        CHECK(rt_cmd(&f, WPU_S1F_OP_RT_LOAD_BEGIN, lhdr, 6, NULL, NULL,
+                     NULL) == WPU_S1F_ERR_OK);
+        CHECK(rt_cmd(&f, WPU_S1F_OP_RT_LOAD_CHUNK, img, 16, NULL, NULL,
+                     NULL) == WPU_S1F_ERR_OK);
+        memcpy(staged, f.rt_load_image, sizeof staged);
+        CHECK(f.rt_load_active == 1u && f.rt_load_received == 16u);
+        result = 0xDEADBEEFu;
+        code = rt_cmd(&f, WPU_S1F_OP_RT_LOAD_CACHED, frame,
+                      WPU_SD_REQUEST_BYTES, &result, NULL, NULL);
+        CHECK(code == WPU_RT_ERR_BAD_STATE);
+        CHECK(result == 0u);
+        CHECK(f.rt_load_active == 1u && f.rt_load_received == 16u);
+        CHECK(memcmp(f.rt_load_image, staged, sizeof staged) == 0);
+        CHECK(rt_cmd(&f, WPU_S1F_OP_RT_LOAD_CHUNK, img + 16,
+                     (uint16_t)(img_len - 16u), NULL, NULL,
+                     NULL) == WPU_S1F_ERR_OK);
+        CHECK(rt_cmd(&f, WPU_S1F_OP_RT_LOAD_END, NULL, 0, &result, NULL,
+                     NULL) == WPU_S1F_ERR_OK);
+        CHECK(result == 0u);
+        CHECK(rt_exec_hdr(&f, WPU_S1F_OP_RT_EXEC, 0xA270u, 4, 0,
+                          (const uint8_t *)"WPU-RT1", 7, &result, out,
+                          &out_len) == WPU_S1F_ERR_OK && result == 1u);
+    }
+
+    /* RT_LOAD_CACHED during an active EXEC session: BAD_STATE. */
+    CHECK(rt_exec_hdr(&f, WPU_S1F_OP_RT_EXEC_BEGIN, 0xA270u, 4, 0,
+                      NULL, 0, &result, NULL, NULL) == WPU_S1F_ERR_OK);
+    result = 0xDEADBEEFu;
+    code = rt_cmd(&f, WPU_S1F_OP_RT_LOAD_CACHED, frame,
+                  WPU_SD_REQUEST_BYTES, &result, NULL, NULL);
+    CHECK(code == WPU_RT_ERR_BAD_STATE);
+    CHECK(result == 0u);
+    CHECK(rt_cmd(&f, WPU_S1F_OP_RT_CANCEL, NULL, 0, NULL, NULL,
+                 NULL) == WPU_S1F_ERR_OK);
 
     /* Transparent $C090 streaming fallback after all cache errors. */
     CHECK(rt_load(&f, img, img_len, 0xA270u, 4096u) == WPU_S1F_ERR_OK);
