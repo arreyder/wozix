@@ -236,6 +236,9 @@ int cogs_open_default(struct cogs_aq *aq, struct cogs_port *port,
 
     (void)port;
     (void)slot_hint;
+    /* A2-1492: match the real cogs_open_default() fresh-session contract.
+     * top.c keeps aq on the stack, so the stub must zero it before open. */
+    memset(aq, 0, sizeof *aq);
     memset(&hst_f, 0, sizeof hst_f);
     hst_f.step = 10;
     if (strcmp(s, "absent") == 0 || strcmp(s, "noop3") == 0) {

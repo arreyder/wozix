@@ -147,7 +147,9 @@ static void fx_push(struct fake *f, unsigned char op,
 static void fx_reset(struct fake *f)
 {
     memset(f, 0, sizeof *f);
-    f->step = 10;
+    /* A2-4146: 5 ticks (~83 ms) per poll keeps the two-poll foreign-event
+     * case inside the 300 ms (18 tick) deadline after F1's tick conversion. */
+    f->step = 5;
 }
 
 /* ---- the STATUS reply shapes -------------------------------------------- */
