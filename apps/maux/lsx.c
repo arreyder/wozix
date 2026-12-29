@@ -309,8 +309,14 @@ LSX_LC static long lx_now_secs(void)
     parm[0] = c;
     if (maux_syscall(7, parm) != 0)
         return 0;
-    return (long)maux_prodos_time((unsigned)c[0] | ((unsigned)c[1] << 8),
-                                  (unsigned)c[2] | ((unsigned)c[3] << 8));
+    {
+        long now = (long)maux_prodos_time((unsigned)c[0] | ((unsigned)c[1] << 8),
+                                          (unsigned)c[2] | ((unsigned)c[3] << 8));
+        /* A2-4208: SYS_CLOCK's ProDOS date/time is minute-resolution.  A
+         * file written later in the current minute carries seconds > :00,
+         * so round now up to the end of that minute or it looks future. */
+        return now > 0 ? now + 59 : 0;
+    }
 #else
     return (long)time((time_t *)0);
 #endif
