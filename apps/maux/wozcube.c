@@ -7,6 +7,9 @@
  *                         4-line HUD (local console only; exit 3 if not)
  *   wozcube --backend dlores 80x40 16-color Mixed-Mode Double Lo-Res
  *                         Main+Aux page 1 + 4-line 80-col HUD (A2-4142)
+ *   wozcube --backend fpga  runtime-discovered Slot-4 Bank-2 Discovery v2
+ *                         raster (Config 2 280x192 1-bpp; A2-4224)
+ *   wozcube --backend auto  probe FPGA raster then fall back to ascii
  *   wozcube -h|--help     usage, exit 0; bad args exit 2
  *   --engine cpu|wpu|auto geometry provider (A2-4106): wpu is forced and
  *                         exits 3 with a reason if unavailable; auto probes
@@ -34,6 +37,7 @@
 #include "wozcube_dlores.h"
 #include "wozgl.h"
 #include "wozgl_wpu.h"
+#include "wozcube_fpga.h"
 
 /* Frame rows now live in the ASCII backend buffer (A2-4088).  The emit
  * staging buffer is flushed at row boundaries when full (A2-4127 size
@@ -105,13 +109,13 @@ static int woz_diff_end(woz_diff_t *d, int nrows)
     return prev;
 }
 
-static void usage(int fd)
+static WOZCUBE_LC void usage(int fd)
 {
-    const char *u = "usage: wozcube [--frames N] [--backend ascii|lores|dlores|--ascii] [--engine cpu|wpu|auto]\n"
+    const char *u = "usage: wozcube [--frames N] [--backend ascii|lores|dlores|fpga|auto] [--engine cpu|wpu|auto]\n"
                     "               [--mesh cube|icosa|torus32|mesh64]\n"
-                    "  ascii 80x24 (diff ANSI; --ascii plain); lores 40x40 page1;\n"
-                    "  dlores 80x40 Main+Aux page1 + 4-line HUD; local console only (exit 3)\n"
-                    "  keys: q quit, space pause, +/- speed, a axes, r reset, w/e CPU<->WPU, m mesh\n";
+                    "  ascii 80x24; lores 40x40 page1; dlores 80x40 page1+HUD (console, exit 3)\n"
+                    "  fpga Slot-4 Discovery v2 raster; auto falls back to ascii\n"
+                    "  keys: q, space, +/-, a, r, w/e engine, m mesh\n";
     (void)write(fd, u, strlen(u));
 }
 static unsigned long now_ticks(void)
@@ -245,10 +249,11 @@ static uint8_t g_mesh, g_req_engine, g_wpu_reason;
 static wz_mesh_t g_handle[WPU_GEOM_MESH_COUNT];
 static unsigned g_fps[WPU_GEOM_MESH_COUNT][2]; /* sampled fps x10 per engine */
 static int g_ascii;
+static uint8_t g_fpga;
 
-static void present_cb(void)
+static WOZCUBE_LC void present_cb(void)
 {
-    if (g_lores) return;          /* direct page-1 backend writes no stdout */
+    if (g_lores || g_fpga) return; /* direct page/framebuffer writes no stdout */
     if (g_ascii) emit_ascii(); else emit_diff();
 }
 
@@ -304,7 +309,7 @@ static WOZCUBE_NOINLINE void woz_build_hud_lores(char *buf, const woz_state_t *s
     *p = '\0';
 }
 /* One frame through WozGL. Returns WZ_OK or WZ_ERR_GEOM (WPU failed). */
-static int woz_frame(const woz_state_t *s, unsigned fps_x10)
+static WOZCUBE_LC int woz_frame(const woz_state_t *s, unsigned fps_x10)
 {
     char hud[200];  /* > max 4x40 text + 3 newlines + NUL before set_hud clips */
     int rc;
@@ -320,7 +325,7 @@ static int woz_frame(const woz_state_t *s, unsigned fps_x10)
     if (g_lores) {
         woz_build_hud_lores(hud, s, fps_x10);
         wz.be->set_hud(hud);
-    } else {
+    } else if (!g_fpga) {
         woz_build_hud(hud, s, fps_x10);
         woz_ascii_set_hud(hud);
     }
@@ -380,6 +385,7 @@ int main(int argc, char **argv)
     if (pr == 1) { usage(1); return 0; }
     if (pr != 0) { usage(2); return 2; }
     g_lores = 0;
+    g_fpga = 0;
     if (backend_name) {
         if (woz_streq(backend_name, "ascii")) {
             /* default ASCII backend (diff ANSI or --ascii plain rows) */
@@ -397,8 +403,31 @@ int main(int argc, char **argv)
                 g_lores = 1;
                 be = &woz_lores_fast_backend;
             }
+        } else if (woz_streq(backend_name, "fpga")) {
+            int fr;
+            if (g_ascii) {
+                const char *bad = "wozcube: --backend fpga conflicts with --ascii\n";
+                (void)write(2, bad, strlen(bad));
+                return 2;
+            }
+            fr = wozcube_fpga_prepare();
+            if (fr != WZFPGA_OK) {
+                const char *bad = "wozcube: --backend fpga unavailable: ";
+                (void)write(2, bad, strlen(bad));
+                (void)write(2, wozcube_fpga_reason(),
+                            strlen(wozcube_fpga_reason()));
+                (void)write(2, "\n", 1);
+                return 3;
+            }
+            g_fpga = 1;
+            be = &wozcube_fpga_backend;
+        } else if (woz_streq(backend_name, "auto")) {
+            if (!g_ascii && wozcube_fpga_prepare() == WZFPGA_OK) {
+                g_fpga = 1;
+                be = &wozcube_fpga_backend;
+            }
         } else {
-            const char *bad = "wozcube: unknown backend; supported backends: ascii, lores, dlores\n";
+            const char *bad = "wozcube: unknown backend; supported backends: ascii, lores, dlores, fpga, auto\n";
             (void)write(2, bad, strlen(bad));
             return 2;
         }
@@ -411,7 +440,8 @@ int main(int argc, char **argv)
     }
 #endif
     if (wzInit(be, present_cb, g_lores ? "direct-page1" :
-               (g_ascii ? "plain-rows" : "ansi-diff")) != WZ_OK) {
+               (g_fpga ? "swap-vblank" :
+                (g_ascii ? "plain-rows" : "ansi-diff"))) != WZ_OK) {
 #if defined(__mos__)
         if (g_lores) {
             const char *bad = "wozcube: --backend lores/dlores init failed (local console/signal setup)\n";
@@ -466,7 +496,7 @@ int main(int argc, char **argv)
         }
         done = i;
         t1 = now_ticks();
-        if (g_lores) wzShutdown(); /* leave Lo-Res before printing DONE/STATS */
+        if (g_lores || g_fpga) wzShutdown(); /* leave display before DONE/STATS */
         {
             uint32_t el = (uint32_t)(t1 - t0);
             unsigned fx = el ? (unsigned)((done * 600UL) / el) : 0;
@@ -490,7 +520,7 @@ int main(int argc, char **argv)
             (void)put_str(line);
         }
         wzw_detach();
-        if (!g_lores) wzShutdown();
+        if (!g_lores && !g_fpga) wzShutdown();
         return 0;
     }
 

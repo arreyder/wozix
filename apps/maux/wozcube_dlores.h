@@ -26,6 +26,17 @@
 
 #define WOZ_DLORES_HUD_LINES 4
 
+/* A2-4229: unified lores/dlores color backend is cold on guest LC builds
+ * relative to the ascii render loop; park it in .lc.text. Shared guard:
+ * first includer defines WOZCUBE_LC (see woz_fpga.h for the same block). */
+#ifndef WOZCUBE_LC
+#if defined(WOZCUBE_USE_LC) && (defined(__mos__) || defined(__CC65__))
+#define WOZCUBE_LC __attribute__((noinline, section(".lc.text")))
+#else
+#define WOZCUBE_LC
+#endif
+#endif
+
 #if defined(__mos__)
 #define WOZCUBE_DLORES_AUX_PAGE  ((uint8_t *)0x0400u)
 #define WOZCUBE_DLORES_MAIN_PAGE ((uint8_t *)0x0400u)
@@ -39,7 +50,7 @@ WOZ_LORES_INLINE int wozcube_color_is_dbl(void)
     return g_lores == 2;
 }
 
-static void wozcube_color_fill(uint8_t fill, uint8_t dbl)
+static WOZCUBE_LC void wozcube_color_fill(uint8_t fill, uint8_t dbl)
 {
 #if defined(__mos__)
     uint8_t *p = dbl ? woz_dlores_raw : woz_lores_fb;
@@ -58,7 +69,7 @@ static void wozcube_color_fill(uint8_t fill, uint8_t dbl)
 #endif
 }
 
-static int wozcube_color_init(void)
+static WOZCUBE_LC int wozcube_color_init(void)
 {
     uint8_t dbl = (uint8_t)(g_lores == 2);
     woz_lores_stop_flag = 0;
@@ -83,13 +94,13 @@ static int wozcube_color_init(void)
     return 0;
 }
 
-static void wozcube_color_begin(void)
+static WOZCUBE_LC void wozcube_color_begin(void)
 {
     uint8_t dbl = (uint8_t)wozcube_color_is_dbl();
     wozcube_color_fill(0u, dbl);
 }
 
-static void wozcube_color_plot(uint8_t x, uint8_t y, uint8_t color,
+static WOZCUBE_LC void wozcube_color_plot(uint8_t x, uint8_t y, uint8_t color,
                                uint8_t dbl)
 {
     uint8_t *p;
@@ -114,7 +125,7 @@ static void wozcube_color_plot(uint8_t x, uint8_t y, uint8_t color,
         *p = (uint8_t)((*p & 0xF0u) | c);
 }
 
-static void wozcube_color_draw_edge(int16_t x0, int16_t y0, int16_t x1,
+static WOZCUBE_LC void wozcube_color_draw_edge(int16_t x0, int16_t y0, int16_t x1,
                                     int16_t y1, uint8_t depth)
 {
     /* Coordinates, differences, error and step counters fit 8 bits for
@@ -179,14 +190,14 @@ static void wozcube_color_draw_edge(int16_t x0, int16_t y0, int16_t x1,
     }
 }
 
-static void wozcube_color_draw_vertex(int16_t x, int16_t y, uint8_t depth)
+static WOZCUBE_LC void wozcube_color_draw_vertex(int16_t x, int16_t y, uint8_t depth)
 {
     wozcube_color_plot((uint8_t)x, (uint8_t)y,
                        wozcube_lores_vertex_color(depth),
                        (uint8_t)wozcube_color_is_dbl());
 }
 
-static void wozcube_color_set_hud(const char *text)
+static WOZCUBE_LC void wozcube_color_set_hud(const char *text)
 {
     const char *p = text ? text : "";
     uint8_t dbl = (uint8_t)wozcube_color_is_dbl();
@@ -214,7 +225,7 @@ static void wozcube_color_set_hud(const char *text)
     }
 }
 
-static int wozcube_color_end(void)
+static WOZCUBE_LC int wozcube_color_end(void)
 {
     if (wozcube_color_is_dbl())
         woz_dlores_blit(WOZCUBE_DLORES_AUX_PAGE, WOZCUBE_DLORES_MAIN_PAGE,
@@ -224,7 +235,7 @@ static int wozcube_color_end(void)
     return 0;
 }
 
-static void wozcube_color_shutdown(void)
+static WOZCUBE_LC void wozcube_color_shutdown(void)
 {
     uint8_t dbl = (uint8_t)wozcube_color_is_dbl();
 #if defined(__mos__)

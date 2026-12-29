@@ -463,9 +463,14 @@ classic-tools: $(addprefix $(BIN)/maux-llvm/,$(addsuffix .bin,stty mem peek poke
 # A2-4106: WozGL facade (wozgl.h) + Slot-1 wpu_rt geometry client; the
 # verified 0xA2C3 module image is generated into wozgl_geom_img.h and the
 # CPU/WPU geometry ABI header is read (not modified) from wpu-runtime.
-$(BIN)/maux-llvm/wozcube.bin: apps/maux/wozcube.c apps/maux/wozcube_core.h apps/maux/wozcube_geom.h apps/maux/wozcube_ascii.h apps/maux/wozgl.h apps/maux/wozgl_wpu.h apps/maux/wozgl_geom_img.h firmware/wpu-runtime/include/wpu_geom_ref.h $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
+# A2-4229: baseline flat image had only 18 B spare under $BE00
+# (check-tool-stack); the Slot-4 FPGA backend (probe/clip/MMIO submit) is
+# cold relative to the render loop, so it links as .lc.text ($D000 overlay)
+# via WOZ_FPGA_LC, keeping the flat image generously below $BE00.
+$(BIN)/maux-llvm/wozcube.bin: apps/maux/wozcube.c apps/maux/wozcube_core.h apps/maux/wozcube_geom.h apps/maux/wozcube_ascii.h apps/maux/wozcube_lores.h apps/maux/wozcube_dlores.h apps/maux/woz_fpga.h apps/maux/wozcube_fpga.h apps/maux/wozgl.h apps/maux/wozgl_wpu.h apps/maux/wozgl_geom_img.h firmware/wpu-runtime/include/wpu_geom_ref.h $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0-lc.o sdk/maux/llvm-mos/link-lc.ld $(MAUX_LLVM) scripts/lc-build-id.py
 	@mkdir -p $(@D)
-	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -Ifirmware/wpu-runtime/include -Wl,-Map=$(@:.bin=.map) -o $@ $<
+	bid=$$($(MAUX_LC_BID) --flags "MAUX_NOSTDIO=1 MAUX_LC=1 -mcpu=mos65c02 -Oz -DWOZCUBE_USE_LC"); \
+	MAUX_NOSTDIO=1 MAUX_LC=1 $(MAUX_LLVM) -Oz -DWOZCUBE_USE_LC -Ifirmware/wpu-runtime/include -Wl,-O2 -Wl,--defsym=__maux_lc_build_id=0x$$bid -Wl,-Map=$(@:.bin=.map) -o $@ $<
 
 # A2-666: the remote-display apps link libx11-lite directly (it is not in the SDK).
 X11_SRC := os/maux/x11/x11_proto.c os/maux/x11/x11_client.c

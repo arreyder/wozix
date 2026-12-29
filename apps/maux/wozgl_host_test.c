@@ -350,6 +350,25 @@ int main(int argc, char **argv)
             ok += (unsigned)run_case(m, NULL, 0, ax, ay, az, VW[v], VH[v], asx, asy, seed);
         }
     }
+    /* A2-4229: FPGA display-capability reporting (wzSetDisplayCaps /
+     * wzGetCaps): discovered Slot-4 fields round-trip, and zeroed caps
+     * fall back to the active backend width/height. */
+    {
+        wz_caps_t c;
+        wzSetDisplayCaps(280u, 192u, 1u, 0x0Fu, 2u, 1u);
+        wzGetCaps(&c);
+        CHECK(c.fb_w == 280u && c.fb_h == 192u && c.fb_bpp == 1u &&
+              c.fb_flags == 0x0Fu && c.fpga_abi == 2u &&
+              c.fpga_target_class == 1u,
+              "fpga caps %u %u bpp%u flags%u abi%u tgt%u", c.fb_w, c.fb_h,
+              c.fb_bpp, c.fb_flags, c.fpga_abi, c.fpga_target_class);
+        wzSetDisplayCaps(0u, 0u, 0u, 0u, 0u, 0u);
+        wzGetCaps(&c);
+        CHECK(c.fb_w == (wz.be ? wz.be->width : 0u) &&
+              c.fb_h == (wz.be ? wz.be->height : 0u) &&
+              c.fb_bpp == 0u && c.fpga_abi == 0u,
+              "caps default to backend %u %u", c.fb_w, c.fb_h);
+    }
     printf("WOZGL_HOST seed=0x%x property_ok=%u checks=%lu failures=%d\n", seed, ok,
            g_checks, g_fail);
     if (g_fail) { printf("WOZGL_HOST FAIL\n"); return 1; }

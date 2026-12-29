@@ -31,7 +31,11 @@
  * after wzShutdown()/re-init, are rejected (WZ_ERR_STALE).
  *
  * Providers are reported separately: geometry (cpu / wpu-rt / wpu-vm),
- * raster (ascii), present (ansi-diff / plain-rows).
+ * raster (ascii / lores / dlores / fpga), present (ansi-diff / plain-rows /
+ * direct-page1 / swap-vblank). Display backends publish framebuffer
+ * capability fields (fb_w, fb_h, fb_bpp, fb_flags, fpga_abi,
+ * fpga_target_class) via wzSetDisplayCaps(); for non-FPGA backends the
+ * framebuffer dimensions default to the backend width/height.
  *
  * Tests: apps/maux/wozgl_host_test.c (independent double-precision oracle,
  * CPU == WPU parity on the real wpu_rt_host + 0xA2C3 module), driven by
@@ -75,11 +79,17 @@ typedef void (*wz_present_fn)(void);
 
 typedef struct {
     const char *geom;     /* active geometry provider */
-    const char *raster;   /* "ascii" */
-    const char *present;  /* "ansi-diff" / "plain-rows" */
+    const char *raster;   /* "ascii" / "lores" / "dlores" / "fpga" */
+    const char *present;  /* "ansi-diff" / "plain-rows" / "swap-vblank" */
     uint8_t wpu_bound;
     uint8_t max_verts;
     uint8_t max_edges;
+    uint16_t fb_w;        /* display framebuffer geometry (discovered) */
+    uint16_t fb_h;
+    uint8_t fb_bpp;
+    uint8_t fb_flags;
+    uint8_t fpga_abi;
+    uint8_t fpga_target_class;
 } wz_caps_t;
 
 typedef struct {
@@ -108,8 +118,20 @@ static struct {
     wz_slot_t mesh[WZ_MAX_MESHES];
     uint8_t req[WPU_GEOM_REQ_BYTES + 3u * WPU_GEOM_MAX_VERTS];
     uint8_t pts[4u * WPU_GEOM_MAX_VERTS];
+    uint16_t fb_w, fb_h;
+    uint8_t fb_bpp, fb_flags, fpga_abi, fpga_target_class;
     wz_stats_t st;
 } wz;
+
+static WPU_GEOM_UNUSED void wzSetDisplayCaps(uint16_t fb_w, uint16_t fb_h,
+                                             uint8_t fb_bpp, uint8_t fb_flags,
+                                             uint8_t fpga_abi,
+                                             uint8_t fpga_target_class)
+{
+    wz.fb_w = fb_w; wz.fb_h = fb_h;
+    wz.fb_bpp = fb_bpp; wz.fb_flags = fb_flags;
+    wz.fpga_abi = fpga_abi; wz.fpga_target_class = fpga_target_class;
+}
 
 static WPU_GEOM_UNUSED int wzInit(const woz_backend_t *be, wz_present_fn present,
                                   const char *present_name)
@@ -127,6 +149,8 @@ static WPU_GEOM_UNUSED int wzInit(const woz_backend_t *be, wz_present_fn present
     wz.st.draws = wz.st.wpu_calls = wz.st.wpu_errors = 0;
     wz.st.bytes_in = wz.st.bytes_out = wz.st.upload_inline_bytes = 0;
     wz.st.last_err = 0;
+    wz.fb_w = wz.fb_h = 0;
+    wz.fb_bpp = wz.fb_flags = wz.fpga_abi = wz.fpga_target_class = 0;
     if (be->init() != 0) return WZ_ERR_STATE;
     wz.inited = 1;
     return WZ_OK;
@@ -151,6 +175,12 @@ static WPU_GEOM_UNUSED void wzGetCaps(wz_caps_t *c)
     c->wpu_bound = wz.wpu != NULL;
     c->max_verts = (uint8_t)WZ_MAX_VERTS;
     c->max_edges = (uint8_t)WZ_MAX_EDGES;
+    c->fb_w = wz.fb_w ? wz.fb_w : (wz.be ? wz.be->width : 0);
+    c->fb_h = wz.fb_h ? wz.fb_h : (wz.be ? wz.be->height : 0);
+    c->fb_bpp = wz.fb_bpp;
+    c->fb_flags = wz.fb_flags;
+    c->fpga_abi = wz.fpga_abi;
+    c->fpga_target_class = wz.fpga_target_class;
 }
 static WPU_GEOM_UNUSED int wzViewport(uint16_t w, uint8_t h, uint8_t asx, uint8_t asy)
 {
