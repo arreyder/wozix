@@ -139,6 +139,45 @@ def matrix():
                     yield kind, n, ao, mo, eb
 
 
+PAGE0 = 0x40  # main ZP bytes $40-$BF hold P0PAT for page-0 sources
+P0PAT = bytes((i * 37 + 0x11) & 0xFF for i in range(0x80))
+
+
+def page0_case(work, drv, var, kind, n, addr):
+    """A2-4165: source high byte 0 and a borrowing low subtract.
+
+    Kind 0/1 are vfs read/write, kind 2 is file read; in each the source is
+    the caller's pointer. Page 0 is not moved by RAMRD, so the bytes come
+    from main zero page. Checks the destination and its guards.
+    """
+    dst = 0x4000 if kind == 1 else (0x6000 if kind == 0 else 0xB800)
+    region = 'aux59' if kind == 1 else 'main'
+    tag = work / ('p0-%s-%d-%d-%d' % (var.name, kind, n, addr))
+    Path(str(tag) + 'z').write_bytes(P0PAT)
+    Path(str(tag) + 'd').write_bytes(bytes([0xC3]) * (n + 2 * G))
+    aux, main = (dst, addr) if kind == 1 else (addr, dst)
+    Path(str(tag) + 'p').write_bytes(bytes([
+        n & 0xFF, n >> 8, kind, 0, 0, 0, aux & 0xFF, aux >> 8,
+        main & 0xFF, main >> 8]))
+    cmd = [A2EMU, '--load', 'main:0x300:%s' % drv,
+           '--load', 'main:0x10:%sp' % tag,
+           '--load', 'main:%#x:%sz' % (PAGE0, tag),
+           '--load', '%s:%#x:%sd' % (region, dst - G, tag),
+           '--load', 'lchi:0xE100:%s' % (var / 'bulkio.lc'),
+           '--load', 'lcb1:0xD000:%s' % (var / 'bank1.bin'),
+           '--pc', '0x300', '--halt-pc', '0x500', '--max-cycles', '4000000',
+           '--dump', 'main:0x10:15',
+           '--dump', '%s:%#x:%d' % (region, dst - G, n + 2 * G)]
+    out = run(cmd)
+    t = tag.name
+    assert 'HALT=HALT_PC' in out, (t, out[-300:])
+    fill = bytes([0xC3]) * G
+    exp = fill + P0PAT[addr - PAGE0:addr - PAGE0 + n] + fill
+    assert dump(out, region, dst - G) == exp, (t, 'destination/guards')
+    st = dump(out, 'main', 0x10)
+    assert st[4] == 0xA5 and st[0xB] == 0 and st[0xC] == 0, (t, 'state')
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--cycles', action='store_true')
@@ -178,7 +217,13 @@ def main():
         with ThreadPoolExecutor(4) as ex:
             cyc = dict(zip(jobs, ex.map(
                 lambda j: case(work, drv, *j), jobs)))
-        print('PASS: %d bulk copy cases (plain + tmpfs)' % len(jobs))
+        p0 = [(v, k, n, ad) for v in vars_ for k in range(3)
+              for n, ad in ((1, 0x40), (5, 0x41), (32, 0x60), (145, 0x40))
+              if n + ad <= PAGE0 + len(P0PAT)]
+        with ThreadPoolExecutor(4) as ex:
+            list(ex.map(lambda j: page0_case(work, drv, *j), p0))
+        print('PASS: %d bulk copy cases (plain + tmpfs), %d page-0 source'
+              % (len(jobs), len(p0)))
         if a.cycles or a.base_rev:
             for n in (0, 1, 5, 16, 145, 146, 255, 512, 2048):
                 after = cyc[(vars_[0], 0, n, 0, 0, 0)]

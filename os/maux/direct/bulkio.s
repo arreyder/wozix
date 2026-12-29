@@ -149,7 +149,8 @@ copy:   .assert * = BULK_COPY, lderror, "bulk copy address"
         eor #2
         tax
         lda BULK_KCPY_PROC,x
-        sbc BULK_KCPY_LEN       ; C=1 from the src hi subtract above
+        sec                     ; A2-4165: a page-0 source left C=0
+        sbc BULK_KCPY_LEN
         sta bulk_sst+1
         lda BULK_KCPY_PROC+1,x
         sbc #0
@@ -170,8 +171,8 @@ copy:   .assert * = BULK_COPY, lderror, "bulk copy address"
 @write: lda #BULK_WRITE_AUX
         sta BULK_MODE
         sta $C005
-@start: bcs bulk_sloop
-        cli
+@start: cli                     ; shared by both arms; C unchanged
+        bcs bulk_sloop
         jsr B1_BULK_LOOP
 bulk_tail:  sei
         sta $C002
@@ -185,7 +186,7 @@ bulk_out:
         bit $C083
 :
 @ret:   rts
-bulk_sloop: cli
+bulk_sloop:
         ldx BULK_KCPY_LEN
 bulk_sld:   lda $FFFF,x
 bulk_sst:   sta $FFFF,x
