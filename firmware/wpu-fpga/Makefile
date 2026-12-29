@@ -440,7 +440,10 @@ hdmi-overlay-check: $(RASTER_RTL) $(RASTER_REF) rtl/a2fpga_hdmi_overlay.v rtl/tb
 	@echo "hdmi-overlay-check: PASS (46,080/46,080 HDMI pixels, palette/bypass/160x96, tap+proactive+MB4 coexistence, 0 BSRAM/0 DSP)"
 
 # A2-4176 (gh#69 Slice 3) RING_AW=9 integrated coproc_top + HDMI
-# overlay 8-seed nextpnr probe gate.
+# overlay 8-seed nextpnr probe gate.  Owner-approved Option 1 (GH #69
+# comment 8189410175, 2026-12-29 08:50 CST): this integrated probe only
+# uses --lut-pct 50 (6,088 LUT1-4 cap); check_coproc_pnr.py default and
+# legacy coproc-pnr/coproc-raster-pnr retain the 35% (4,261) baseline.
 coproc-ring9-pnr:
 	mkdir -p build/synth
 	@echo "coproc-ring9-pnr: NON-DEPLOYABLE-PROBE (integrated RING_AW=9 tap+proactive+raster+HDMI overlay, 8+ nextpnr seeds; NOT full-card a2n20v2 timing closure; never flash)"
@@ -454,7 +457,7 @@ coproc-ring9-pnr:
 	  for s in $$(seq 1 $(COP_RING9_SEEDS)); do \
 	    grep -E "Max frequency" build/synth/coproc-ring9-seed-$$s.log | tail -1; \
 	  done; \
-	  python3 -I -B $(COPROC_GATE) --stat build/synth/coproc-ring9-synth.log --seeds build/synth/coproc-ring9-seed-*.log; \
+	  python3 -I -B $(COPROC_GATE) --lut-pct 50 --stat build/synth/coproc-ring9-synth.log --seeds build/synth/coproc-ring9-seed-*.log; \
 	else echo "coproc-ring9-pnr: yosys/nextpnr-himbaechel-gowin not installed -- skipped"; fi
 
 a2n20v2-fullcard-synth:
