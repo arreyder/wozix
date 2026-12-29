@@ -13,7 +13,7 @@
  * Rendering goes through the WozGL facade (wozgl.h, gh#70). */
 #include <string.h>
 #include <unistd.h>
-#if defined(__MOS__) || defined(__llvm_mos__)
+#if defined(__mos__) || defined(__MOS__) || defined(__llvm_mos__)
 #include <termios.h>
 #include <kstat.h>
 #include <maux.h>
@@ -31,7 +31,7 @@
 #include "wozgl_wpu.h"
 
 /* Frame rows now live in the ASCII backend buffer (A2-4088). */
-static char outbuf[4096];
+static char outbuf[2176];
 static tui_diff_t diffc;
 
 static void usage(int fd)
@@ -45,7 +45,7 @@ static void usage(int fd)
 }
 static unsigned long now_ticks(void)
 {
-#if defined(__MOS__) || defined(__llvm_mos__)
+#if defined(__mos__) || defined(__MOS__) || defined(__llvm_mos__)
     struct maux_tickinfo ti;
     return maux_tick(&ti) == 0 ? ti.ticks : 0;
 #else
@@ -62,7 +62,7 @@ static int put_str(const char *s) { return (int)write(1, s, strlen(s)); }
 static int wait_key(unsigned ticks)
 {
     unsigned char c;
-#if defined(__MOS__) || defined(__llvm_mos__)
+#if defined(__mos__) || defined(__MOS__) || defined(__llvm_mos__)
     struct maux_tickinfo ti;
     int r;
     if (maux_tick(&ti) != 0) return -1;

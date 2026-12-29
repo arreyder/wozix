@@ -30,7 +30,7 @@ static const char *const wzw_reason_names[] = {
     "WPU_ERROR"
 };
 
-#if defined(__MOS__) || defined(__llvm_mos__)
+#if defined(__mos__) || defined(__MOS__) || defined(__llvm_mos__)
 #include "wpu.h"
 #include "wpu_rt.h"
 #include "wozgl_geom_img.h"

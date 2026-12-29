@@ -10,8 +10,15 @@
 - wozcube host builds (no WPU / WOZCUBE_HOST_WPU=1): --engine/--mesh parsing,
   forced wpu fails cleanly (exit 3 + reason, never CPU), auto falls back with
   reason, CPU vs WPU frames identical for all 4 meshes.
-No MAME, no card. Usage: test-a2-A2-4106-wozgl.py
+- shipped-binary guest stage (A2-4122 EVID-01): builds cmdsim (vrEmu6502,
+  os/maux/direct/test/cmdsim.c, same harness as bench-a2-A2-4106-wozcube.py)
+  and runs the real 65C02 build/bin/maux-llvm/wozcube.bin --frames/--mesh/
+  --engine cases (exit 2 bad args, exit 3 forced wpu with no card, auto
+  fallback reason, ANSI-diff present) checked against host reference frames.
+  FAILS (never skips) if wozcube.bin is missing and cannot be built.
+No MAME, no card. Usage: test-a2-A2-4106-wozgl.py [WOZCUBE_BIN=path]
 """
+import os
 import re
 import subprocess
 import sys
@@ -100,6 +107,79 @@ def main():
             if "bytes_in=%d bytes_out=%d" % (24 * 12, 24 * 4 * n) not in rw.stdout:
                 fails.append("%s byte accounting" % m)
         print("wozcube engines/meshes checked")
+        # --- Shipped 65C02 binary under cmdsim (A2-4122 EVID-01) ---
+        # Host builds cannot see __mos__ linkage / 16-bit-int geometry bugs,
+        # so this stage executes the real wozcube.bin. Missing binary is a
+        # FAIL, never a skip: try to build it first, then re-check.
+        binp = Path(os.environ.get("WOZCUBE_BIN",
+                                   str(ROOT / "build/bin/maux-llvm/wozcube.bin")))
+        if not binp.exists():
+            env = dict(os.environ, A2_MAKE_JOBS="4")
+            br = subprocess.run(
+                ["make", "-j4", str(binp)], cwd=str(ROOT), env=env,
+                capture_output=True, text=True, timeout=1200)
+            if br.returncode != 0:
+                print(br.stdout[-2000:], br.stderr[-2000:])
+        if not binp.exists():
+            fails.append("shipped wozcube.bin missing at %s (guest stage must not skip)" % binp)
+        else:
+            vr = ROOT / "tools/vendor/vrEmu6502/src"
+            sim = td / "cmdsim"
+            cr = run(["gcc", "-std=gnu99", "-O2", "-DVR_EMU_6502_STATIC",
+                      "-Wno-error=maybe-uninitialized", "-I", str(vr),
+                      "-o", str(sim), str(ROOT / "os/maux/direct/test/cmdsim.c"),
+                      str(vr / "vrEmu6502.c")])
+            if cr.returncode != 0:
+                print(cr.stderr[-3000:])
+                fails.append("cmdsim build")
+            else:
+                def guest(args):
+                    with tempfile.TemporaryDirectory(prefix="wozgl-guest-") as gd:
+                        g = Path(gd)
+                        (g / "i").write_bytes(b"")
+                        cmd = [str(sim), str(binp), str(g / "i"), str(g / "o"),
+                               str(g / "e"), "400000000"]
+                        for x in ["wozcube"] + list(args):
+                            cmd += ["--arg", x]
+                        rr = subprocess.run(cmd, capture_output=True, text=True,
+                                            timeout=300)
+                        out = (g / "o").read_bytes() if (g / "o").exists() else b""
+                        err = (g / "e").read_bytes() if (g / "e").exists() else b""
+                        clean = lambda b: bytes(
+                            c if c == 0x1B else c & 0x7F for c in b).decode("latin-1").replace("\r", "\n")
+                        return rr.returncode, clean(out), clean(err)
+                def norm_lines(txt):
+                    body = [l.rstrip() for l in txt.splitlines()
+                            if not l.startswith("WOZCUBE")]
+                    return [re.sub(r"fps=\d+\.\d", "fps=X", l) for l in body]
+                for m in MESHES:
+                    rc, gout, gerr = guest(["--frames", "2", "--ascii",
+                                            "--mesh", m, "--engine", "cpu"])
+                    hr, hbody = frames(p1, "--frames", "2", "--ascii",
+                                       "--mesh", m, "--engine", "cpu")
+                    if rc != 0 or "WOZCUBE_DONE frames=2" not in gout \
+                            or ("WOZCUBE frame=" not in gout) or norm_lines(gout) != norm_lines(hr.stdout):
+                        fails.append("guest %s frames != host reference (rc=%d)" % (m, rc))
+                    if "@" not in gout and "*" not in gout:
+                        fails.append("guest %s has no drawn pixels" % m)
+                for args in (["--engine"], ["--engine", "gpu", "--frames", "1"],
+                             ["--mesh", "teapot", "--frames", "1"],
+                             ["--mesh"], ["--bogus"]):
+                    rc, gout, gerr = guest(args)
+                    if rc != 2 or "WOZCUBE_DONE" in gout:
+                        fails.append("guest bad-arg %r want exit 2 got %d" % (args, rc))
+                rc, gout, gerr = guest(["--frames", "1", "--ascii", "--engine", "wpu"])
+                if rc != 3 or "WPU_ABSENT" not in gerr or "WOZCUBE_DONE" in gout:
+                    fails.append("guest forced wpu without card must exit 3 with reason (rc=%d)" % rc)
+                rc, gout, gerr = guest(["--frames", "2", "--ascii", "--engine", "auto",
+                                        "--mesh", "cube"])
+                if rc != 0 or "ENG:CPU(WPU_ABSENT)" not in gout \
+                        or "geom=cpu" not in gout or "wpu=WPU_ABSENT" not in gout:
+                    fails.append("guest auto fallback reason")
+                rc, gout, gerr = guest(["--frames", "2", "--mesh", "cube"])
+                if rc != 0 or "WOZCUBE_DONE frames=2" not in gout or "\x1b[" not in gout:
+                    fails.append("guest ANSI-diff present mode")
+                print("wozcube shipped-binary cmdsim guest stage checked")
     src = (ROOT / "apps/maux/wozcube.c").read_text()
     if "fopen(" in src:
         fails.append("guest fopen forbidden")

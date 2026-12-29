@@ -20,6 +20,14 @@ MODEL (explicit assumptions, Trusted until RP2350 PHYSICAL):
 WPU frame = cpu frame - geometry + bus + protocol + max(0, compute) (the
 65C02 waits synchronously for the one-shot result).
 Usage: bench-a2-A2-4106-wozcube.py [--out DIR] [--protocol-cycles N]
+       bench-a2-A2-4106-wozcube.py --baseline-bin MAIN_WOZCUBE_BIN
+           [--baseline-frames N] [--out DIR]
+Bar 3 gate (A2-4122 PERF-01): with --baseline-bin, runs this head's binary
+and the replaced main binary under the same cmdsim harness with the same
+--frames N in --ascii (plain) and ANSI-diff modes (default cube, CPU path;
+no --engine/--mesh flags, which the replaced binary does not accept),
+reports per-frame cube cycles for each, and exits 1 if the head regresses
+by more than +10% in either mode. Writes bar3-baseline.json under --out.
 """
 import argparse
 import json
@@ -52,6 +60,9 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", type=Path, default=ROOT / "build/bench-wozcube")
     ap.add_argument("--protocol-cycles", type=int, default=0)
+    ap.add_argument("--baseline-bin", type=Path, default=None,
+                    help="replaced main wozcube.bin for the Bar 3 <=+10%% gate")
+    ap.add_argument("--baseline-frames", type=int, default=5)
     a = ap.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
     binp = ROOT / "build/bin/maux-llvm/wozcube.bin"
@@ -64,11 +75,11 @@ def main():
     if r.returncode:
         sys.exit("cmdsim build failed\n" + r.stderr)
 
-    def cmdsim(args):
+    def cmdsim(args, binary=None):
         with tempfile.TemporaryDirectory(prefix="a2-4106-sim") as td:
             o, e, i = Path(td) / "o", Path(td) / "e", Path(td) / "i"
             i.write_bytes(b"")
-            cmd = [str(sim), str(binp), str(i), str(o), str(e), "400000000"]
+            cmd = [str(sim), str(binary or binp), str(i), str(o), str(e), "400000000"]
             for x in ["wozcube"] + list(args):
                 cmd += ["--arg", x]
             rr = run(cmd)
@@ -78,6 +89,40 @@ def main():
             if rr.returncode != 0 or not m:
                 sys.exit("cmdsim failed %r rc=%d\n%s" % (args, rr.returncode, err[-2000:]))
             return int(m.group(1)), out
+
+    if a.baseline_bin is not None:
+        # Bar 3 (A2-4122 PERF-01): same harness, same --frames N, both modes.
+        if not a.baseline_bin.exists():
+            sys.exit("baseline binary missing (must not skip): %s" % a.baseline_bin)
+        def per_frame(binary, flag):
+            cum = []
+            for f in range(1, a.baseline_frames + 1):
+                cyc, out = cmdsim(["--frames", str(f), *flag], binary=binary)
+                if "WOZCUBE_DONE frames=%d" % f not in out:
+                    sys.exit("missing DONE %s f=%d" % (binary, f))
+                cum.append(cyc)
+            per = [cum[i] - cum[i - 1] for i in range(1, len(cum))]
+            return {"cumulative": cum, "per_frame": per,
+                    "median": statistics.median(per)}
+        rows = {"head": str(binp), "baseline": str(a.baseline_bin),
+                "frames": a.baseline_frames, "modes": {}}
+        bad = False
+        for mode, flag in (("plain-ascii", ["--ascii"]), ("ansi-diff", [])):
+            h = per_frame(binp, flag)
+            b = per_frame(a.baseline_bin, flag)
+            reg = (h["median"] - b["median"]) / b["median"] * 100.0
+            rows["modes"][mode] = {"head": h, "baseline": b,
+                                   "regression_pct": round(reg, 3)}
+            print("%s: head median/frame=%s baseline median/frame=%s regression=%+.3f%%"
+                  % (mode, h["median"], b["median"], reg))
+            if reg > 10.0:
+                bad = True
+        (a.out / "bar3-baseline.json").write_text(json.dumps(rows, indent=1))
+        print("json:", a.out / "bar3-baseline.json")
+        if bad:
+            sys.exit("Bar 3 FAIL: head regresses > +10% vs replaced main binary")
+        print("Bar 3 PASS: regression <= +10% in both modes")
+        return 0
 
     # Geometry-only + bus loop on a2emu65 via the A2-4098 bench (read-only use).
     r = run([sys.executable, "-I", "-B", str(RT / "test/bench_geom_3way.py")], cwd=ROOT)
