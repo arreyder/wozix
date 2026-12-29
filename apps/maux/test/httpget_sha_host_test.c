@@ -1,11 +1,13 @@
-/* A2-4076: host ASan/UBSan test of httpget_sha.h -- FIPS 180-4 vectors at
- * every chunking, the strict 64-hex parser, and the temp-file rename
- * fail-closed contract httpget applies to -o with --sha256 (the dst only
- * appears on an exact digest match of a complete body). */
+/* A2-4076/A2-4160: host ASan/UBSan test of httpget_sha.h -- FIPS 180-4
+ * vectors at every chunking, the strict 64-hex parser, the HTTP_DONE
+ * total_len truncation check (F6), and the temp-file rename fail-closed
+ * contract httpget applies to -o with --sha256 (the dst only appears on an
+ * exact digest match of a complete body). */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include "../cogsfetch_core.h"
 #include "../httpget_sha.h"
 
 static int fails;
@@ -97,6 +99,34 @@ int main(void)
             CHECK(strcmp(hx, ref) == 0);
         }
         printf("big4096 %s\n", ref);
+    }
+    /* A2-4160 F6: HTTP_DONE total_len exact-length pass + mismatch reject */
+    {
+        unsigned char done[7];
+        unsigned st = 0;
+        unsigned long tot = 0;
+
+        done[0] = 0; done[1] = 200; done[2] = 0;
+        done[3] = 11; done[4] = 0; done[5] = 0; done[6] = 0;
+        CHECK(cogsfetch_httpdone_parse(done, sizeof done, NULL, &st, &tot) == 0);
+        CHECK(st == 200 && tot == 11);
+        CHECK(hg_total_ok(11, tot) == 1);     /* exact length passes */
+        CHECK(hg_total_ok(10, tot) == 0);     /* truncated stream fails */
+        CHECK(hg_total_ok(12, tot) == 0);     /* overlong stream fails */
+        /* LE32 total_len > 16 bits (65536) and mismatch */
+        done[3] = 0; done[4] = 0; done[5] = 1; done[6] = 0;
+        CHECK(cogsfetch_httpdone_parse(done, sizeof done, NULL, &st, &tot) == 0 &&
+              tot == 65536UL);
+        CHECK(hg_total_ok(65536UL, tot) == 1);
+        CHECK(hg_total_ok(65535UL, tot) == 0);
+        /* total_len 0 (not reported) imposes no constraint */
+        done[3] = 0; done[4] = 0; done[5] = 0; done[6] = 0;
+        CHECK(cogsfetch_httpdone_parse(done, sizeof done, NULL, &st, &tot) == 0 &&
+              tot == 0);
+        CHECK(hg_total_ok(0, tot) == 1 && hg_total_ok(7, tot) == 1);
+        /* a pre-total_len 3-byte HTTP_DONE has no total_len to compare */
+        CHECK(cogsfetch_httpdone_parse(done, 3, NULL, &st, &tot) == -1);
+        printf("httpdone total_len check: PASS (exact pass, short/long mismatch fail, absent tolerated)\n");
     }
     /* parser */
     CHECK(hg_hex_digest(ABC, md) == 0);

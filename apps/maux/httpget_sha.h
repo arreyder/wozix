@@ -7,8 +7,8 @@
  * rolling 16-word window kept inside the context (not on the soft stack).
  * Byte counts are 32-bit (a 4 GiB body is far beyond any ProDOS volume).
  *
- * Define HG_SHA_ATTR before including to place the functions (httpget puts
- * them in the Language Card overlay, .lc.text) and HG_SHA_RODATA for the
+ * Define HG_SHA_ATTR before including to place the functions in a specific
+ * section (empty by default: flat .text) and HG_SHA_RODATA for the
  * round-constant table. */
 #ifndef HTTPGET_SHA_H
 #define HTTPGET_SHA_H
@@ -131,6 +131,16 @@ static HG_SHA_ATTR void hg_sha_final(hg_sha256 *s, unsigned char md[32])
     hg_sha_block(s);
     for (i = 0; i < 32; i++)
         md[i] = (unsigned char)(s->h[i >> 2] >> (24 - 8 * (i & 3)));
+}
+
+/* A2-4160 F6: HTTP_DONE ($95) total_len is the sum of the DATA payload
+ * lengths delivered for the request (techref 5.7). When the card reports a
+ * nonzero total, the received count must match exactly or the stream was
+ * truncated/corrupted and the body must not be accepted. A zero total (a
+ * card/firmware that does not report one) imposes no constraint. */
+static inline int hg_total_ok(unsigned long got, unsigned long total)
+{
+    return total == 0 || got == total;
 }
 
 /* Exactly 64 hex digits (either case), nothing else. 0 = ok, -1 = reject. */

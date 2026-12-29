@@ -4,7 +4,8 @@
 
 1. Host: apps/maux/test/httpget_sha_host_test.c under ASan+UBSan with
    -fstrict-aliasing -Wstrict-aliasing=1 -Werror (FIPS vectors at every
-   chunking, strict 64-hex parser, -o temp/rename fail-closed contract).
+   chunking, strict 64-hex parser, HTTP_DONE total_len exact/mismatch/absent
+   check (A2-4160 F6), -o temp/rename fail-closed contract).
 2. 65C02 guest (cmdsim / vrEmu6502), the actual built httpget.bin: CLI
    acceptance/rejection (-h, valid --sha256, '@', backtick, 63 chars,
    missing argument, -I --sha256) -- all rejected during argv parsing,
@@ -52,6 +53,8 @@ def main():
                         str(root / "apps/maux/test/httpget_sha_host_test.c")], check=True)
         r = subprocess.run([str(hb)], capture_output=True, timeout=60)
         check("host asan+ubsan httpget_sha_host_test", r.returncode == 0, r.stderr[-400:])
+        check("host HTTP_DONE total_len exact/mismatch/absent (F6)",
+              b"httpdone total_len check: PASS" in r.stdout, r.stdout[-300:])
 
         # guest builds
         vr = root / "tools/vendor/vrEmu6502/src"
