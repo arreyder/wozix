@@ -45,13 +45,13 @@
 #include <cogs_port.h>
 
 #include "tinyfmt.h"
+#include "httpget_fmt.h"
 
-/* A2-4160: printf/snprintf pull the ~5 KiB LLVM-MOS printf core, so route
- * all formatting (including netd_ipc.h's inline sites) through a tiny
- * local snprintf with just the conversions this tool uses. This frees the
- * flat region for the SHA-256 core (moved back out of the .lc overlay)
- * and for the HTTP_DONE total_len truncation check (F6). */
-static int hg_snprintf(char *dst, size_t cap, const char *fmt, ...);
+/* A2-4160/A2-4172: printf/snprintf pull the ~5 KiB LLVM-MOS printf core, so
+ * route all formatting (including netd_ipc.h's inline sites) through the
+ * compact local formatter in httpget_fmt.h (shared with its host test).
+ * This frees the flat region for the SHA-256 core (moved back out of the
+ * .lc overlay) and for the HTTP_DONE total_len truncation check (F6). */
 #define snprintf hg_snprintf
 #include "../../os/maux/netd/netd_ipc.h"
 #undef snprintf
@@ -67,43 +67,6 @@ static int hg_snprintf(char *dst, size_t cap, const char *fmt, ...);
  * wpu_s1_sha256_* SDK costs 2,531 B and the image would end 1,434 B past
  * $BE00 (A2-4076 report), so no unleased or dead MMIO code ships either. */
 #include "httpget_sha.h"
-
-/* Flat tiny formatter: literal text plus %s, %c, %d, %u, %x/%X with an
- * optional '0' flag and decimal width. Standard snprintf truncation/NUL
- * and return-would-be-length semantics. Decimal avoids /10 on 16-bit
- * values via a small subtraction table so no division helper is linked. */
-struct hg_out {
-    char *d;
-    unsigned cap;
-    unsigned n;
-};
-
-static void hgo_c(struct hg_out *o, char c)
-{
-    if (o->cap && o->n < o->cap - 1)
-        o->d[o->n] = c;
-    o->n++;
-}
-
-static unsigned hgo_u16(char *d, unsigned v)
-{
-    static const unsigned p10[4] = { 10000, 1000, 100, 10 };
-    unsigned i, n = 0, started = 0;
-
-    for (i = 0; i < 4; i++) {
-        unsigned c = 0;
-        while (v >= p10[i]) {
-            v -= p10[i];
-            c++;
-        }
-        if (c || started) {
-            d[n++] = (char)('0' + c);
-            started = 1;
-        }
-    }
-    d[n++] = (char)('0' + v);
-    return n;
-}
 
 /* Small fd emitters keep tinyfmt's 32-bit tf_i32/tf_u32 (and the 443 B
  * __udivmodsi4 helper) out of this image; values here fit 16 bits. */
@@ -122,109 +85,6 @@ static void eo_i(int v)
     } else {
         eo_u((unsigned)v);
     }
-}
-
-static void hgo_num(struct hg_out *o, unsigned v, unsigned width, char pad,
-                    int base, int upper)
-{
-    char t[16];
-    unsigned i = 0, d;
-
-    if (base == 10) {
-        if (width > 5) width = 5;
-        /* width is the minimum field width; format digits once in t[] */
-        char tmp[6];
-        unsigned n = hgo_u16(tmp, v);
-        for (d = n; d < width; d++)
-            hgo_c(o, pad);
-        while (i < n)
-            hgo_c(o, tmp[i++]);
-        return;
-    }
-    if (v == 0)
-        t[i++] = '0';
-    while (v) {
-        unsigned x = v & 15u;
-        t[i++] = (char)(x < 10 ? '0' + x : (upper ? 'A' : 'a') + x - 10);
-        v >>= 4;
-    }
-    for (d = i; d < width; d++)
-        hgo_c(o, pad);
-    while (i)
-        hgo_c(o, t[--i]);
-}
-
-static int hg_vsnprintf(char *dst, size_t cap, const char *fmt, va_list ap)
-{
-    struct hg_out o;
-
-    o.d = dst;
-    o.cap = cap;
-    o.n = 0;
-    while (*fmt) {
-        char c, pad = ' ';
-        unsigned width = 0;
-
-        if (*fmt != '%') {
-            hgo_c(&o, *fmt++);
-            continue;
-        }
-        fmt++;
-        if (*fmt == '0') {
-            pad = '0';
-            fmt++;
-        }
-        while (*fmt >= '0' && *fmt <= '9') {
-            width = width * 10u + (unsigned)(*fmt - '0');
-            fmt++;
-        }
-        if (*fmt == '.') {
-            fmt++;
-            while (*fmt >= '0' && *fmt <= '9')
-                fmt++;
-        }
-        if (*fmt == 'l')
-            fmt++;
-        c = *fmt ? *fmt++ : 0;
-        if (c == 's') {
-            const char *s = va_arg(ap, const char *);
-            if (!s)
-                s = "(null)";
-            while (*s)
-                hgo_c(&o, *s++);
-        } else if (c == 'c') {
-            hgo_c(&o, (char)va_arg(ap, int));
-        } else if (c == 'u') {
-            hgo_num(&o, va_arg(ap, unsigned), width, pad, 10, 0);
-        } else if (c == 'd') {
-            int v = va_arg(ap, int);
-            unsigned u = v < 0 ? (unsigned)(-(v + 1)) + 1u : (unsigned)v;
-            if (v < 0)
-                hgo_c(&o, '-');
-            hgo_num(&o, u, width, pad, 10, 0);
-        } else if (c == 'x' || c == 'X') {
-            hgo_num(&o, va_arg(ap, unsigned), width, pad, 16, c == 'X');
-        } else if (c == '%') {
-            hgo_c(&o, '%');
-        } else if (c) {
-            hgo_c(&o, '%');
-            hgo_c(&o, c);
-        }
-    }
-    if (cap)
-        dst[o.n < cap ? o.n : cap - 1] = '\0';
-    return (int)o.n;
-}
-
-static int hg_snprintf(char *dst, size_t cap, const char *fmt, ...)
-{
-    va_list ap;
-    int r;
-
-    va_start(ap, fmt);
-    r = hg_vsnprintf(dst, cap, fmt, ap);
-    va_end(ap);
-    return r;
 }
 
 #define BUF_MAX 512             /* what one read from a chip socket gives */

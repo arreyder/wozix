@@ -1,14 +1,16 @@
-/* A2-4076/A2-4160: host ASan/UBSan test of httpget_sha.h -- FIPS 180-4
- * vectors at every chunking, the strict 64-hex parser, the HTTP_DONE
- * total_len truncation check (F6), and the temp-file rename fail-closed
+/* A2-4076/A2-4160/A2-4172: host ASan/UBSan test of httpget_sha.h -- FIPS
+ * 180-4 vectors at every chunking, the strict 64-hex parser, the HTTP_DONE
+ * total_len truncation check (F6), the temp-file rename fail-closed
  * contract httpget applies to -o with --sha256 (the dst only appears on an
- * exact digest match of a complete body). */
+ * exact digest match of a complete body), and the shared httpget_fmt.h
+ * formatter (all supported conversions, width/padding, truncation). */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include "../cogsfetch_core.h"
 #include "../httpget_sha.h"
+#include "../httpget_fmt.h"
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "FAIL %s:%d %s\n", __FILE__, __LINE__, #c); fails++; } } while (0)
@@ -127,6 +129,29 @@ int main(void)
         /* a pre-total_len 3-byte HTTP_DONE has no total_len to compare */
         CHECK(cogsfetch_httpdone_parse(done, 3, NULL, &st, &tot) == -1);
         printf("httpdone total_len check: PASS (exact pass, short/long mismatch fail, absent tolerated)\n");
+    }
+    /* A2-4172 USER-01/02: shared hg_snprintf formatter patterns; no %l or
+     * %.N used by reachable httpget/netd_ipc sites (verified by source scan). */
+    {
+        char b[64];
+        int n;
+
+        n = hg_snprintf(b, sizeof b, "%s:%c:%u:%d", "hi", 'Z', 42u, -123);
+        CHECK(n == (int)strlen(b) && strcmp(b, "hi:Z:42:-123") == 0);
+        n = hg_snprintf(b, sizeof b, "%02x/%X/%05u", 0xAu, 0xABCu, 7u);
+        CHECK(n == 12 && strcmp(b, "0a/ABC/00007") == 0);
+        n = hg_snprintf(b, sizeof b, "v=%u/%u", 12345u, 42u);
+        CHECK(n == (int)strlen(b) && strcmp(b, "v=12345/42") == 0);
+        n = hg_snprintf(b, sizeof b, "%5u/%s", 7u, "xy");
+        CHECK(n == 8 && strcmp(b, "    7/xy") == 0);
+        n = hg_snprintf(b, sizeof b, "%u.%u.%u.%u", 1u, 2u, 3u, 4u);
+        CHECK(n == 7 && strcmp(b, "1.2.3.4") == 0);
+        memset(b, 'X', sizeof b);
+        n = hg_snprintf(b, 5, "abcdef");
+        CHECK(n == 6 && strcmp(b, "abcd") == 0);
+        n = hg_snprintf(b, sizeof b, "100%%");
+        CHECK(n == 4 && strcmp(b, "100%") == 0);
+        printf("hg_snprintf format check: PASS (conversions, width, truncation)\n");
     }
     /* parser */
     CHECK(hg_hex_digest(ABC, md) == 0);

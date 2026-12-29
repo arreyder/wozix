@@ -5,7 +5,9 @@
 1. Host: apps/maux/test/httpget_sha_host_test.c under ASan+UBSan with
    -fstrict-aliasing -Wstrict-aliasing=1 -Werror (FIPS vectors at every
    chunking, strict 64-hex parser, HTTP_DONE total_len exact/mismatch/absent
-   check (A2-4160 F6), -o temp/rename fail-closed contract).
+   check (A2-4160 F6), shared httpget_fmt.h hg_snprintf patterns including
+   conversions/width/truncation (A2-4172 USER-01/02), and -o temp/rename
+   fail-closed contract).
 2. 65C02 guest (cmdsim / vrEmu6502), the actual built httpget.bin: CLI
    acceptance/rejection (-h, valid --sha256, '@', backtick, 63 chars,
    missing argument, -I --sha256) -- all rejected during argv parsing,
@@ -19,7 +21,7 @@
 Needs mos65c02 (LLVM-MOS) + cmdsim, hence a2-host-only: no.
 Usage: test-a2-A2-4076-httpget-sha256.py [--root DIR] [--keep]
 """
-import argparse, hashlib, re, shutil, subprocess, sys, tempfile
+import argparse, hashlib, os, re, shutil, subprocess, sys, tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -35,7 +37,8 @@ def main():
     ap.add_argument("--root", default=str(ROOT))
     ap.add_argument("--keep", action="store_true")
     a = ap.parse_args()
-    root = Path(a.root)
+    root = Path(a.root).resolve()
+    jobs = os.environ.get("A2_MAKE_JOBS", "4")
     tmp = Path(tempfile.mkdtemp(prefix="a2-4076-"))
     fails = []
 
@@ -55,15 +58,26 @@ def main():
         check("host asan+ubsan httpget_sha_host_test", r.returncode == 0, r.stderr[-400:])
         check("host HTTP_DONE total_len exact/mismatch/absent (F6)",
               b"httpdone total_len check: PASS" in r.stdout, r.stdout[-300:])
+        check("host hg_snprintf format patterns (A2-4172 USER-01/02)",
+              b"hg_snprintf format check: PASS" in r.stdout, r.stdout[-300:])
 
         # guest builds
         vr = root / "tools/vendor/vrEmu6502/src"
         sim = tmp / "cmdsim"
         subprocess.run(["gcc", "-std=gnu99", "-O2", "-DVR_EMU_6502_STATIC", "-I", str(vr), "-o", str(sim),
                         str(root / "os/maux/direct/test/cmdsim.c"), str(vr / "vrEmu6502.c")], check=True)
-        hg = root / "build/bin/maux-llvm/httpget.bin"
-        subprocess.run(["make", "-C", str(root), "-j4", str(hg)], check=True,
-                       stdout=subprocess.DEVNULL)
+        # Pass the repo-relative target (EVID-01). Makefile expands
+        # $(BIN) through ROOT := $(abspath .), so a tiny supplemental makefile
+        # aliases that relative target to the exact $(BIN) target; resolves
+        # --root once, clean trees build, and stale sources cannot slip past
+        # an existing binary because the real target keeps its dependencies.
+        hg_target = "build/bin/maux-llvm/httpget.bin"
+        hg = root / hg_target
+        alias_mk = tmp / "httpget-target.mk"
+        alias_mk.write_text("build/bin/maux-llvm/httpget.bin: $(BIN)/maux-llvm/httpget.bin\n")
+        subprocess.run(["make", "-C", str(root), "-f", "Makefile",
+                        "-f", str(alias_mk), f"-j{jobs}", hg_target],
+                       check=True, stdout=subprocess.DEVNULL)
         drv = tmp / "shaguest.bin"
         subprocess.run([str(root / "sdk/maux/bin/mos-maux-clang"), "-Oz", "-o", str(drv),
                         str(root / "apps/maux/test/httpget_sha_guest.c")], check=True, cwd=root)
