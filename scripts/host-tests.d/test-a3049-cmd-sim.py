@@ -95,26 +95,46 @@ def find_bins(work, targets_only=False):
 
 
 def build_stub(work):
+    """Assemble the two stub placements; returns {lc_linked: (stub, gate)}, halt.
+
+    Flat guests keep the stub at $F880.  A2-4226: an LC-linked guest (link-lc.ld)
+    owns $D000-$FEFF of LC bank 1, and its crt0 copy of .lc overwrote the $F880
+    stub once ls grew past it, so that variant runs from LC bank 2 at $D000:
+    $FF00 is BIT $C080 / JMP $D000 and $FF10 is PHP / BIT $C08B x2 / PLP / RTS.
+    A guest that makes the stub touch $C08x would swap it out (df's 4 KiB image
+    does), which is why flat guests do not use it."""
     if not MERLIN.exists():
         fail(f"merlin32 not found at {MERLIN}")
     if not EMU.exists():
         fail(f"a2emu65 not found at {EMU} (set A2EMU65 or build tools/a2emu65)")
-    src = work / "stub.s"
-    src.write_text(STUB_SRC)
-    r = subprocess.run([str(MERLIN), "stub.s"], cwd=work, capture_output=True, text=True)
-    if r.returncode != 0 or not (work / "stub").exists():
-        fail("merlin32 assemble of $FF00 stub failed: " + (r.stdout + r.stderr)[-2000:])
-    if (work / "stub").stat().st_size > 0x680:
-        fail("stub exceeds $F880-$FF00 window (LC collision guard)")
-    gate = work / "gate.bin"; gate.write_bytes(b"\x4c\x80\xf8")   # JMP $F880
+    tail = b"\x08\x2c\x8b\xc0\x2c\x8b\xc0\x28\x60"
+    lc_src = STUB_SRC.replace("org   $F880", "org   $D000").replace(
+        "lda   $CF27\n            rts\n", "lda   $CF27\n            jmp   $FF10\n")
+    variants = {
+        False: ("stub", STUB_SRC, 0x680, b"\x4c\x80\xf8"),            # JMP $F880
+        True: ("stublc", lc_src, 0x1000,
+               b"\x2c\x80\xc0\x4c\x00\xd0".ljust(0x10, b"\x00") + tail),
+    }
+    assert lc_src.count("$D000") and "jmp   $FF10" in lc_src
+    built = {}
+    for lc, (name, text, window, gate_bytes) in variants.items():
+        (work / f"{name}.s").write_text(text)
+        r = subprocess.run([str(MERLIN), f"{name}.s"], cwd=work, capture_output=True, text=True)
+        out = work / name
+        if r.returncode != 0 or not out.exists():
+            fail("merlin32 assemble of $FF00 stub failed: " + (r.stdout + r.stderr)[-2000:])
+        if out.stat().st_size > window:
+            fail(f"{name} exceeds its ${window:X}-byte LC window")
+        gate = work / f"gate-{name}.bin"; gate.write_bytes(gate_bytes)
+        built[lc] = (out, gate)
     halt = work / "halt.bin"; halt.write_bytes(b"\x4c\xf0\xff")   # JMP $FFF0
-    return work / "stub", gate, halt
+    return built, halt
 
 
 class Guest:
-    def __init__(self, work, bins, stub, gate, halt):
+    def __init__(self, work, bins, stubs, halt):
         self.work, self.bins = work, bins
-        self.stub, self.gate, self.halt = stub, gate, halt
+        self.stubs, self.halt = stubs, halt
 
     def run(self, tool, args, stdin=b"", files=(), clock=b"\x00\x00\x00\x00", clock_fail=0, vstatfs_mode=0, vstatfs_blob=b""):
         """files: sequence of (name, bytes). Returns (exit, stdout, stderr, [filebytes])."""
@@ -173,13 +193,16 @@ class Guest:
         # Files load FIRST: a 4 KiB df image at SLOT0 ($BA00) spans the state
         # page ($BF00) and stdout ($C900); state/canned/stdin loads after it
         # must win their own bytes (image sb bytes 256+ are never parsed).
+        lc = tool == "ls"  # the only LC-linked tool in TOOLS
+        stub, gate = self.stubs[lc]
         loads = [f"main:0x{SLOT_BASES[i]:04X}:{w/f'file{i}.bin'}" for i in range(len(files))]
         loads += [f"main:0x0800:{self.bins[tool]}", f"main:0x0200:{w/'argv.bin'}",
                  f"main:0x0300:{w/'strs.bin'}", f"main:0x{STDIN_ADDR:04X}:{w/'stdin.bin'}",
                  f"main:0xBF00:{w/'state.bin'}", f"main:0xB800:{w/'canned.bin'}",
-                 f"rom:0xF880:{self.stub}", f"lchi:0xF880:{self.stub}",
-                 f"rom:0xFF00:{self.gate}", f"lchi:0xFF00:{self.gate}",
+                 f"rom:0xFF00:{gate}", f"lchi:0xFF00:{gate}",
                  f"rom:0xFFF0:{self.halt}", f"lchi:0xFFF0:{self.halt}"]
+        loads += ([f"lcb2:0xD000:{stub}"] if lc
+                  else [f"rom:0xF880:{stub}", f"lchi:0xF880:{stub}"])
         cmd = [str(EMU)] + sum([["--load", l] for l in loads], []) + [
             "--pc", "0x0800", "--halt-pc", f"0x{HALT_PC:04X}", "--lc-ram",
             "--max-cycles", "40000000",
@@ -264,11 +287,14 @@ def prodos_time(date, time):
     return ((days * 24 + ((time >> 8) & 0x1F)) * 3600 + (time & 0x3F) * 60) & 0xFFFFFFFF
 
 def fmt_date(mdate, mtime):
+    """A2-4194 12-char date.  The stub fails SYS_CLOCK, so ls has no current
+    time and always prints the "Mon DD  YYYY" form; 12 dashes when unset."""
     t = prodos_time(mdate, mtime)
     if t == 0:
-        return "-" * 16
+        return "-" * 12
     dt = datetime.datetime(1970, 1, 1) + datetime.timedelta(seconds=t)
-    return dt.strftime("%Y-%m-%d %H:%M")
+    mon = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()[dt.month - 1]
+    return f"{mon} {dt.day:2d}  {dt.year:04d}"
 
 def perm_str(mode):
     t = mode & 0o170000
@@ -469,7 +495,7 @@ def build_cases():
         return {"name": name, "ptype": ptype, "blocks": blocks, "size": size, "storage": storage}
 
     def lline(name, meta, datalen):
-        return (f"{perm_str(meta.get('mode', 0o100644))} 1 0 0 {stat_size(meta, datalen)} "
+        return (f"{perm_str(meta.get('mode', 0o100644))}  1 {'0':<4} {'0':<4} {stat_size(meta, datalen):>6} "
                 f"{fmt_date(meta.get('mdate', 0), meta.get('mtime', 0))} {name}\n").encode()
 
     # ================= STAT =================
@@ -903,8 +929,8 @@ def main():
     work = Path(tempfile.mkdtemp(prefix="a3049-sim."))
     try:
         bins = find_bins(work, targets_only=opts.targets_only)
-        stub, gate, halt = build_stub(work)
-        g = Guest(work, bins, stub, gate, halt)
+        stubs, halt = build_stub(work)
+        g = Guest(work, bins, stubs, halt)
         cases = build_cases()
         npass = 0
         per_tool = {}
