@@ -22,6 +22,7 @@ static uint32_t ev_at; static unsigned char ev_mask, ev_on;
 static unsigned long sleeps, blocking_calls, max_wake_lat;
 static int polls;       /* total maux_poll calls (A2-4118 no-repark checks) */
 static int eintr_mode;  /* 0=off, 1=next poll, 2=next blocking poll */
+static int poll_fail_errno; /* A2-4124 SDK-03: nonzero/negative forced poll error */
 static int failures;
 
 static void check(int c, const char *w)
@@ -49,6 +50,12 @@ int maux_poll(unsigned char mask, unsigned long dl)
         errno = EINTR;
         return -1;
     }
+    if (poll_fail_errno) {
+        int e = poll_fail_errno;
+        poll_fail_errno = 0;
+        errno = e > 0 ? e : 0;
+        return -1;
+    }
     if (mask & closed) { errno = EBADF; return -1; }
     if (mask & ready) return mask & ready;
     if (nonblocking) return 0;
@@ -64,7 +71,7 @@ int maux_poll(unsigned char mask, unsigned long dl)
     return mask & ready;
 }
 
-static void reset(uint32_t t) { now_t = t; ready = closed = 0; ev_on = 0; sleeps = 0; polls = 0; eintr_mode = 0; }
+static void reset(uint32_t t) { now_t = t; ready = closed = 0; ev_on = 0; sleeps = 0; polls = 0; eintr_mode = 0; poll_fail_errno = 0; }
 
 /* ---- peers ---- */
 static volatile unsigned long peer_iters; static volatile int peer_stop;
@@ -94,6 +101,19 @@ static void *intr_peer(void *a)
     errno = 0;
     intr_res = pthread_wait_fd(4, PTHREAD_WAIT_IN, PTHREAD_WAIT_FOREVER);
     intr_err = errno;
+    return 0;
+}
+
+/* A2-4124 SDK-01: peer waits forever, then after unwinding its EINTR it
+ * publishes fd 3 readiness so the retrying fiber can finish. */
+static void *retry_peer(void *a)
+{
+    (void)a;
+    errno = 0;
+    intr_res = pthread_wait_fd(4, PTHREAD_WAIT_IN, PTHREAD_WAIT_FOREVER);
+    intr_err = errno;
+    if (intr_res == -1 && intr_err == EINTR)
+        ready |= 1u << 3;
     return 0;
 }
 
@@ -226,6 +246,25 @@ int main(void)
           "F10: multi-fiber idle-sleep peer waiter returns EINTR");
     check(polls == 3 && sleeps == 1 && now_t == 14000,
           "F10: multi-fiber EINTR wakes all without re-parking");
+    /* A2-4124 SDK-01: after EINTR, a fiber retries pthread_wait_fd()
+     * immediately while its peer still has PW_INTR pending. pw_idle_sleep()
+     * must see the peer's PW_INTR and yield rather than block in maux_poll. */
+    reset(14500);
+    intr_res = intr_err = 0;
+    eintr_mode = 2;
+    pthread_create(&a, 0, retry_peer, 0);
+    r = pthread_wait_fd(3, PTHREAD_WAIT_IN, PTHREAD_WAIT_FOREVER);
+    main_err = errno;
+    check(r == -1 && main_err == EINTR,
+          "SDK-01: retry scenario first wait returns EINTR");
+    r = pthread_wait_fd(3, PTHREAD_WAIT_IN, PTHREAD_WAIT_FOREVER);
+    check(r == PTHREAD_WAIT_IN,
+          "SDK-01: immediate retry wakes after peer unwinds EINTR");
+    pthread_join(a, 0);
+    check(intr_res == -1 && intr_err == EINTR,
+          "SDK-01: peer still unwinds its pending EINTR");
+    check(polls == 5 && sleeps == 1 && now_t == 14500,
+          "SDK-01: idle_sleep sees peer PW_INTR (no blocking re-park)");
     /* pthread_wait_probe(..., FOREVER) idle sleep gets EINTR */
     reset(15000);
     intr_probes = 0;
@@ -240,6 +279,36 @@ int main(void)
     r = pthread_wait_fd(3, PTHREAD_WAIT_IN, 100);
     check(r == PTHREAD_WAIT_IN && now_t == 16005,
           "F10: wait works normally after earlier EINTR");
+
+    /* A2-4124 SDK-02: at now==0 the nonblocking poll deadline must be
+     * strictly in the past, not 1 (which would block for a tick). */
+    reset(0);
+    r = pthread_wait_fd(3, PTHREAD_WAIT_IN, 0);
+    check(r == 0 && errno == ETIMEDOUT,
+          "SDK-02: timeout 0 at tick 0 returns ETIMEDOUT");
+    check(polls == 1 && sleeps == 0 && now_t == 0,
+          "SDK-02: tick 0 timeout poll is nonblocking (0 sleeps)");
+    reset(0);
+    peer_iters = 0; peer_stop = 0;
+    pthread_create(&a, 0, spinner, (void *)(uintptr_t)1);
+    r = pthread_wait_fd(3, PTHREAD_WAIT_IN, PTHREAD_WAIT_FOREVER);
+    check(r == PTHREAD_WAIT_IN && sleeps == 0 && now_t == 0,
+          "SDK-02: tick 0 runnable-peer poll is nonblocking");
+    peer_stop = 1; pthread_join(a, 0);
+
+    /* A2-4124 SDK-03: preserve non-EINTR maux_poll errno; fall back EBADF */
+    reset(17000);
+    poll_fail_errno = ENOSYS;
+    r = pthread_wait_fd(3, PTHREAD_WAIT_IN, 100);
+    check(r == -1 && errno == ENOSYS,
+          "SDK-03: non-EINTR poll errno preserved");
+    check(polls == 1 && sleeps == 0,
+          "SDK-03: poll error returns immediately");
+    reset(17100);
+    poll_fail_errno = -1;
+    r = pthread_wait_fd(3, PTHREAD_WAIT_IN, 100);
+    check(r == -1 && errno == EBADF && polls == 1 && sleeps == 0,
+          "SDK-03: poll error with errno 0 falls back to EBADF");
 
     /* 8. non-pollable device adapter: bounded probes, sleeps between */
     reset(7000); probes = 0; probe_done_at = 4; probe_fail = 0;

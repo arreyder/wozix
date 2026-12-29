@@ -28,7 +28,6 @@ extern int _pthread_nlive(void); /* pthread.c: runnable fibers */
 #define PW_INTR 0x02u
 
 struct pw_slot {
-    pthread_t owner;
     unsigned char kind;
     unsigned char mask;      /* fd bit for W_FD */
     unsigned char has_dl;
@@ -77,10 +76,8 @@ static void pw_interrupt_all(void)
 static struct pw_slot *pw_get(void)
 {
     unsigned char i;
-    pthread_t me = pthread_self();
     for (i = 0; i < PTHREAD_MAX_THREADS; i++)
         if (pw_tbl[i].kind == W_NONE) {
-            pw_tbl[i].owner = me;
             pw_tbl[i].kick = 0;
             return &pw_tbl[i];
         }
@@ -106,8 +103,8 @@ static void pw_idle_sleep(uint32_t now)
         struct pw_slot *s = &pw_tbl[i];
         if (!s->kind)
             continue;
-        if (s->kick & PW_KICK)
-            return;               /* someone must recheck now */
+        if (s->kick & (PW_KICK | PW_INTR))
+            return;               /* peer must recheck/unwind EINTR now */
         if (s->kind == W_FD)
             mask |= s->mask;
         else
@@ -161,14 +158,16 @@ static int pw_wait(struct pw_slot *s, pthread_probe_fn probe, void *ctx,
         now = pthread_wait_now();
         pthread_wait_rechecks++;
         if (s->kind == W_FD) {
-            r = maux_poll(s->mask, now ? now : 1);   /* non-blocking */
+            /* 0xFFFFFFFF is strictly past tick 0 (signed wrap compare),
+             * so now==0 stays a non-blocking poll instead of deadline 1. */
+            r = maux_poll(s->mask, now ? now : 0xFFFFFFFFul);
             if (r > 0)
                 break;
             if (r < 0) {
                 if (errno == EINTR) {
                     pw_interrupt_all();   /* propagate to all parked waiters */
                     errno = EINTR;
-                } else {
+                } else if (!errno) {
                     errno = EBADF;
                 }
                 break;
