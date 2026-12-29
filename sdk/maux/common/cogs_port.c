@@ -58,7 +58,7 @@ void cogs_port_host_wr(unsigned char slot, unsigned char reg, unsigned char v);
 int cogs_port_host_pid_live(int pid);
 
 /* Host-build accessors: the test supplies a modeled register window. */
-#define SLOT_ACCESSORS(k) \
+#define SLOT_ACCESSORS(k, h) \
 static unsigned char sst_##k(void) { return cogs_port_host_rd((unsigned char)(k), STATUS); } \
 static unsigned char srxlo_##k(void) { return cogs_port_host_rd((unsigned char)(k), RXLO); } \
 static unsigned char srxhi_##k(void) { return cogs_port_host_rd((unsigned char)(k), RXHI); } \
@@ -66,41 +66,43 @@ static unsigned char sdata_##k(void) { return cogs_port_host_rd((unsigned char)(
 static void swdata_##k(unsigned char v) { cogs_port_host_wr((unsigned char)(k), DATA, v); }
 #else
 /* Every access has a constant address in its instruction: a read of DATA pops
- * the card's FIFO, so an indexed or computed access is not safe. php/plp keep
- * the flags the compiler may be holding. Same idiom as cogsctl.c. */
-#define SLOT_ACCESSORS(k) \
+ * the card's FIFO, so an indexed or computed access is not safe. Slot n's
+ * base is $C080 + n*$10 (slot 1 $C090 ... slot 7 $C0F0); h is its hex high
+ * nibble. php/plp keep the flags the compiler may be holding. Same idiom as
+ * cogsctl.c. */
+#define SLOT_ACCESSORS(k, h) \
 static __attribute__((always_inline)) inline unsigned char sst_##k(void) { \
     unsigned char v; \
-    __asm__ volatile("php\n\tlda $C0" #k "1\n\tplp" : "=a"(v) :: "memory"); \
+    __asm__ volatile("php\n\tlda $C0" #h "1\n\tplp" : "=a"(v) :: "memory"); \
     return v; \
 } \
 static __attribute__((always_inline)) inline unsigned char srxlo_##k(void) { \
     unsigned char v; \
-    __asm__ volatile("php\n\tlda $C0" #k "2\n\tplp" : "=a"(v) :: "memory"); \
+    __asm__ volatile("php\n\tlda $C0" #h "2\n\tplp" : "=a"(v) :: "memory"); \
     return v; \
 } \
 static __attribute__((always_inline)) inline unsigned char srxhi_##k(void) { \
     unsigned char v; \
-    __asm__ volatile("php\n\tlda $C0" #k "3\n\tplp" : "=a"(v) :: "memory"); \
+    __asm__ volatile("php\n\tlda $C0" #h "3\n\tplp" : "=a"(v) :: "memory"); \
     return v; \
 } \
 static __attribute__((always_inline)) inline unsigned char sdata_##k(void) { \
     unsigned char v; \
-    __asm__ volatile("php\n\tlda $C0" #k "0\n\tplp" : "=a"(v) :: "memory"); \
+    __asm__ volatile("php\n\tlda $C0" #h "0\n\tplp" : "=a"(v) :: "memory"); \
     return v; \
 } \
 static __attribute__((always_inline)) inline void swdata_##k(unsigned char v) { \
-    __asm__ volatile("sta $C0" #k "0" :: "a"(v) : "memory"); \
+    __asm__ volatile("sta $C0" #h "0" :: "a"(v) : "memory"); \
 }
 #endif
 
-SLOT_ACCESSORS(1)
-SLOT_ACCESSORS(2)
-SLOT_ACCESSORS(3)
-SLOT_ACCESSORS(4)
-SLOT_ACCESSORS(5)
-SLOT_ACCESSORS(6)
-SLOT_ACCESSORS(7)
+SLOT_ACCESSORS(1, 9)
+SLOT_ACCESSORS(2, A)
+SLOT_ACCESSORS(3, B)
+SLOT_ACCESSORS(4, C)
+SLOT_ACCESSORS(5, D)
+SLOT_ACCESSORS(6, E)
+SLOT_ACCESSORS(7, F)
 
 #ifdef COGS_LC
 /* A2-1397: a flat-constrained caller (httpget) links LC copies of this
@@ -134,8 +136,6 @@ static unsigned char rxb_##k(unsigned char *dst, unsigned char n) { \
     if (cnt > n) \
         cnt = n; \
     while (got < cnt) \
-        dst[got++] = sdata_##k(); \
-    while (got < n && (sst_##k() & ST_RX)) \
         dst[got++] = sdata_##k(); \
     return got; \
 }
@@ -215,14 +215,6 @@ static int flush_card(unsigned char slot)
 
 /* ---- PID-owned lease with stale-owner reclaim (A2-4120 F4) ------------- */
 
-#ifdef COGS_PORT_HOST_TEST
-static char cg_pidbuf[16];
-#else
-static char cg_pidbuf[8];
-static int cg_pidfd, cg_pidn;
-static char cg_rbuf[48];
-#endif
-
 /* Read an owner pid from path: >0 pid, 0 empty, -1 open/read/format error.
  * Existing leases/locks with -1 are contention, never stale. */
 static int cg_lease_read_pid_at(const char *path)
@@ -230,39 +222,41 @@ static int cg_lease_read_pid_at(const char *path)
 #ifdef COGS_PORT_HOST_TEST
     int fd = open(path, O_RDONLY);
     ssize_t n;
+    char buf[16];
     int v = 0, i;
     if (fd < 0)
         return -1;
-    n = read(fd, cg_pidbuf, sizeof cg_pidbuf - 1);
+    n = read(fd, buf, sizeof buf - 1);
     close(fd);
     if (n < 0)
         return -1;
     if (n == 0)
         return 0;
-    cg_pidbuf[n] = '\0';
-    for (i = 0; cg_pidbuf[i] >= '0' && cg_pidbuf[i] <= '9'; i++) {
-        if (v > (2147483647 - (cg_pidbuf[i] - '0')) / 10)
+    buf[n] = '\0';
+    for (i = 0; buf[i] >= '0' && buf[i] <= '9'; i++) {
+        if (v > (2147483647 - (buf[i] - '0')) / 10)
             return -1;
-        v = v * 10 + (cg_pidbuf[i] - '0');
+        v = v * 10 + (buf[i] - '0');
     }
     if (i == 0 || v == 0)
         return -1;
     return v;
 #else
-    int i;
+    char buf[8];
+    int fd, n, i;
     unsigned char v = 0;
-    cg_pidfd = open(path, O_RDONLY);
-    if (cg_pidfd < 0)
+    fd = open(path, O_RDONLY);
+    if (fd < 0)
         return -1;
-    cg_pidn = (int)read(cg_pidfd, cg_pidbuf, sizeof cg_pidbuf - 1);
-    close(cg_pidfd);
-    if (cg_pidn < 0 || cg_pidn > 4)
+    n = (int)read(fd, buf, sizeof buf - 1);
+    close(fd);
+    if (n < 0 || n > 4)
         return -1;
-    if (cg_pidn == 0)
+    if (n == 0)
         return 0;
-    cg_pidbuf[cg_pidn] = '\0';
+    buf[n] = '\0';
     for (i = 0; i < 3; i++) {
-        unsigned char c = (unsigned char)cg_pidbuf[i];
+        unsigned char c = (unsigned char)buf[i];
         if (c < '0' || c > '9')
             break;
         if (v > 25 || (v == 25 && (unsigned char)(c - '0') > 5))
@@ -277,6 +271,7 @@ static int cg_lease_read_pid_at(const char *path)
 
 static int cg_lease_write_pid(int fd, int pid)
 {
+    char buf[16];
     int n = 0;
 #ifdef COGS_PORT_HOST_TEST
     int i;
@@ -284,22 +279,22 @@ static int cg_lease_write_pid(int fd, int pid)
     if (pid <= 0)
         pid = 1;
     while (pid > 0 && rn < 8) {
-        cg_pidbuf[8 + rn] = (char)('0' + pid % 10);
+        buf[8 + rn] = (char)('0' + pid % 10);
         pid /= 10;
         rn++;
     }
     for (i = rn - 1; i >= 0; i--)
-        cg_pidbuf[n++] = cg_pidbuf[8 + i];
+        buf[n++] = buf[8 + i];
 #else
     unsigned char p = (unsigned char)pid;
     unsigned char d = 0;
     if (p == 0)
         p = 1;
     if (p >= 200) {
-        cg_pidbuf[n++] = '2';
+        buf[n++] = '2';
         p = (unsigned char)(p - 200);
     } else if (p >= 100) {
-        cg_pidbuf[n++] = '1';
+        buf[n++] = '1';
         p = (unsigned char)(p - 100);
     }
     if (p >= 80) {
@@ -319,11 +314,11 @@ static int cg_lease_write_pid(int fd, int pid)
         p = (unsigned char)(p - 10);
     }
     if (n != 0 || d != 0)
-        cg_pidbuf[n++] = (char)('0' + d);
-    cg_pidbuf[n++] = (char)('0' + p);
+        buf[n++] = (char)('0' + d);
+    buf[n++] = (char)('0' + p);
 #endif
-    cg_pidbuf[n++] = '\n';
-    return write(fd, cg_pidbuf, (size_t)n) == n ? 0 : -1;
+    buf[n++] = '\n';
+    return write(fd, buf, (size_t)n) == n ? 0 : -1;
 }
 
 static const char *cg_reclaim_path(const char *path, char *buf, size_t cap)
@@ -363,6 +358,11 @@ static int cg_pid_live(int pid)
 #endif
 }
 
+static int cg_unlink(const char *path)
+{
+    return unlink(path);
+}
+
 static int cg_pid_conflict(int pid, int self)
 {
     if (pid < 0)
@@ -393,7 +393,7 @@ static int cg_lock_acquire(const char *rpath, int self)
             if (existing == 0 || cg_pid_conflict(existing, self))
                 return 0;
         }
-        (void)unlink(rpath);
+        (void)cg_unlink(rpath);
     }
     return 0;
 }
@@ -404,7 +404,7 @@ static int cg_lock_release(int rfd, const char *rpath, int self)
     close(rfd);
     owned = cg_lease_read_pid_at(rpath) == self;
     if (owned)
-        (void)unlink(rpath);
+        (void)cg_unlink(rpath);
     return owned;
 }
 
@@ -412,7 +412,7 @@ static void cg_lease_cleanup(int fd, const char *path, int self)
 {
     close(fd);
     if (cg_lease_read_pid_at(path) == self)
-        (void)unlink(path);
+        (void)cg_unlink(path);
 }
 
 /* Returns 1 acquired fresh, 2 acquired by reclaiming stale/empty/self,
@@ -422,10 +422,10 @@ static int cg_lease_acquire(const char *path)
     int self = (int)getpid();
 #ifdef COGS_PORT_HOST_TEST
     char rbuf[PATH_MAX];
-    const char *rpath = cg_reclaim_path(path, rbuf, sizeof rbuf);
 #else
-    const char *rpath = cg_reclaim_path(path, cg_rbuf, sizeof cg_rbuf);
+    char rbuf[48];
 #endif
+    const char *rpath = cg_reclaim_path(path, rbuf, sizeof rbuf);
     int lfd, fd, reclaimed = 0;
     if (!rpath) {
         errno = ENAMETOOLONG;
@@ -444,7 +444,7 @@ static int cg_lease_acquire(const char *path)
             (void)cg_lock_release(lfd, rpath, self);
             return 0;
         }
-        (void)unlink(path);
+        (void)cg_unlink(path);
         fd = open(path, O_RDWR | O_CREAT | O_EXCL, 0644);
         if (fd < 0) {
             int err = errno;
@@ -472,7 +472,7 @@ static void cg_lease_release(const char *path)
 {
     int self = (int)getpid();
     if (cg_lease_read_pid_at(path) == self)
-        (void)unlink(path);
+        (void)cg_unlink(path);
 }
 
 /* ---- the transport operations ------------------------------------------ */
@@ -532,7 +532,7 @@ static void port_release(void *ctx)
 
 int cogs_port_break_lease(struct cogs_port *p)
 {
-    return unlink(p->lease ? p->lease : COGS_PORT_LEASE);
+    return cg_unlink(p->lease ? p->lease : COGS_PORT_LEASE);
 }
 
 static int port_send(void *ctx, const unsigned char *frame, unsigned len)
@@ -628,7 +628,7 @@ static int port_recv(void *ctx, unsigned char *payload, unsigned cap,
                 dst = payload + p->rx_off;
                 got = ops->rx_burst(dst, (unsigned char)take);
             } else {
-                static unsigned char discard[16];
+                unsigned char discard[16];
                 if (take > sizeof discard)
                     take = sizeof discard;
                 got = ops->rx_burst(discard, (unsigned char)take);

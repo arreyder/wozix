@@ -99,6 +99,12 @@ def check_header_contract():
                    "unsigned char banks;", "unsigned char timer_mode;",
                    "unsigned char slots[MAUX_HW_SLOTS];"):
         check(needle in kst, "the op-3 record keeps field %r" % needle)
+    port_c = open(os.path.join(COMMON, "cogs_port.c"), errors="replace").read()
+    slots = "".join("SLOT_ACCESSORS(%d, %s)\n" % (k, h)
+                    for k, h in ((1, "9"), (2, "A"), (3, "B"), (4, "C"),
+                                 (5, "D"), (6, "E"), (7, "F")))
+    check(slots in port_c and '$C0" #k ' not in port_c,
+          "cogs_port.c binds slots 1..7 to $C090..$C0F0 constant addresses")
 
 
 def main():

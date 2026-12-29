@@ -29,12 +29,12 @@ use std::collections::BTreeSet;
 
 pub const HN_REV: &str = "2dac8deae0474cbc45ed3f1a6fa28e5c9edb9554";
 
-pub const HN_PORT_SHA: &str = "b6457573c86b098b497a3855bfe80ee246058323f3e75037e58d9ebc3a99d2d0";
-pub const HN_PORT_H_SHA: &str = "d7001f34755285047a32c51e0c5b3e7741c95ac1b4eb3e0051c2bed73880aa97";
+pub const HN_PORT_SHA: &str = "7a72af8e8f9746e20c08ba9f146c06dfc0d44b48b035592afe6e7ac499a09d68";
+pub const HN_PORT_H_SHA: &str = "02794205d4621e75f3234551dde9bc0ccacbdc959a49b02576a5add236beb86a";
 pub const HN_OPEN_SHA: &str = "fcf68fd3c1eeff585056f4a36202fa97e2e69d66cb29a006af808c9f912d5f22";
-pub const HN_FETCH_SHA: &str = "1e70a1d4c54758407a973b888492ed594c0bafb65791d52a6c6ee2026f7ecac6";
+pub const HN_FETCH_SHA: &str = "d6297cc23724d2a510aebb35463fdbbddda7a3707225263c794baff7532e14ec";
 pub const HN_HOST_TEST_SHA: &str = "a6a50b7ff1327212d2289b38864dce68f5db8534a4611a76583975520c48121e";
-pub const HN_SCRIPT_SHA: &str = "9152ba5b73546494ed65ae2202094bc0b7533669e82871c823b349258facb779";
+pub const HN_SCRIPT_SHA: &str = "97d6553aff68d30084e138df5bc939b220002cff740bbd51a8cb6dfb58e9edbb";
 
 const REL_PORT: &str = "sdk/maux/common/cogs_port.c";
 const REL_PORT_H: &str = "sdk/maux/include/cogs_port.h";
@@ -87,7 +87,7 @@ fn text_pins(port: &str, port_h: &str, open: &str, fetch: &str, host: &str, scri
         ("host poll after pop", host.contains("\"poll after the opener's frame popped\"")),
         ("host close after pop", host.contains("\"close after the opener's frame popped releases\"")),
         ("host use-after-return note", host.contains("detect_stack_use_after_return=1")),
-        ("script sanitized runner", script.contains("def run_unit_sanitized(tmp, name, sources):")),
+        ("script sanitized runner", script.contains("def run_unit_sanitized(tmp, name, sources, defs=()):")),
         ("script asan flag", script.contains("\"-fsanitize-address-use-after-return=always\"")),
         ("script asan detect", script.contains("ASAN_OPTIONS=\"detect_stack_use_after_return=1\"")),
         ("script clang preferred", script.contains("shutil.which(\"clang\") or \"gcc\"")),
@@ -262,7 +262,7 @@ fn probe(build: &HnBuild, inp: &HnInput) -> bool {
         (0, 3) => build.host.contains("static void clobber_stack(void)") && build.host.contains("volatile unsigned char buf[768];"),
         (0, 4) => build.host.contains("\"poll after the opener's frame popped\""),
         (0, _) => build.host.contains("\"close after the opener's frame popped releases\""),
-        (1, 0) => build.script.contains("def run_unit_sanitized(tmp, name, sources):"),
+        (1, 0) => build.script.contains("def run_unit_sanitized(tmp, name, sources, defs=()):"),
         (1, 1) => build.script.contains("\"-fsanitize-address-use-after-return=always\""),
         (1, 2) => build.script.contains("ASAN_OPTIONS=\"detect_stack_use_after_return=1\""),
         (1, 3) => build.script.contains("run_unit_sanitized(tmp, \"cogs_open_host_test\","),
