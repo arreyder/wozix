@@ -3,6 +3,8 @@
  *   wozcube               interactive until q/ESC
  *   wozcube --frames N    render N frames, print WOZCUBE_DONE, exit 0
  *   wozcube --ascii       plain rows/frame (--frames mode; no ANSI)
+ *   wozcube --backend lores  40x40 16-color Mixed-Mode Lo-Res page 1 +
+ *                         4-line HUD (local console only; exit 3 if not)
  *   wozcube -h|--help     usage, exit 0; bad args exit 2
  *   --engine cpu|wpu|auto geometry provider (A2-4106): wpu is forced and
  *                         exits 3 with a reason if unavailable; auto probes
@@ -27,18 +29,22 @@
 #include "tui_diff.h"
 #include "wozcube_core.h"
 #include "wozcube_ascii.h"
+#include "wozcube_lores.h"
 #include "wozgl.h"
 #include "wozgl_wpu.h"
 
-/* Frame rows now live in the ASCII backend buffer (A2-4088). */
-static char outbuf[2176];
+/* Frame rows now live in the ASCII backend buffer (A2-4088).  The emit
+ * staging buffer is flushed at row boundaries when full (A2-4127 size
+ * budget: exact same byte stream, 128 B instead of a full 2176 B frame). */
+static char outbuf[128];
 static tui_diff_t diffc;
 
 static void usage(int fd)
 {
-    const char *u = "usage: wozcube [--frames N] [--backend ascii|--ascii] [--engine cpu|wpu|auto]\n"
+    const char *u = "usage: wozcube [--frames N] [--backend ascii|lores|--ascii] [--engine cpu|wpu|auto]\n"
                     "               [--mesh cube|icosa|torus32|mesh64]\n"
                     "  backends: ascii (80x24; --backend ascii = diff ANSI, --ascii = plain)\n"
+                    "            lores (40x40 + 4-line HUD, direct page1; local console only, exit 3 if not)\n"
                     "  (interactive) q quit, space pause, +/- speed, a axes, r reset,\n"
                     "  w/e CPU<->WPU (same pose), m next mesh\n";
     (void)write(fd, u, strlen(u));
@@ -102,12 +108,13 @@ static void emit_diff(void)
             esc[m++] = '\033'; esc[m++] = '[';
             esc[m++] = woz_row2[r][0]; esc[m++] = woz_row2[r][1];
             esc[m++] = ';'; esc[m++] = '1'; esc[m++] = 'H';
-            if (n + m + (int)len + 4 < (int)sizeof outbuf) {
-                memcpy(outbuf + n, esc, (size_t)m); n += m;
-                memcpy(outbuf + n, woz_ascii_buf[r], len); n += (int)len;
-                if (len < WOZ_COLS) {
-                    outbuf[n++] = '\033'; outbuf[n++] = '['; outbuf[n++] = 'K';
-                }
+            if (n && n + m + (int)len + 4 >= (int)sizeof outbuf) {
+                (void)write(1, outbuf, (size_t)n); n = 0;
+            }
+            memcpy(outbuf + n, esc, (size_t)m); n += m;
+            memcpy(outbuf + n, woz_ascii_buf[r], len); n += (int)len;
+            if (len < WOZ_COLS) {
+                outbuf[n++] = '\033'; outbuf[n++] = '['; outbuf[n++] = 'K';
             }
         }
     }
@@ -119,10 +126,11 @@ static void emit_ascii(void)
     int n = 0, r;
     for (r = 0; r < WOZ_ROWS; r++) {
         size_t len = strlen(woz_ascii_buf[r]);
-        if (n + (int)len + 1 < (int)sizeof outbuf) {
-            memcpy(outbuf + n, woz_ascii_buf[r], len); n += (int)len;
-            outbuf[n++] = '\n';
+        if (n && n + (int)len + 1 >= (int)sizeof outbuf) {
+            (void)write(1, outbuf, (size_t)n); n = 0;
         }
+        memcpy(outbuf + n, woz_ascii_buf[r], len); n += (int)len;
+        outbuf[n++] = '\n';
     }
     if (n) (void)write(1, outbuf, (size_t)n);
 }
@@ -147,40 +155,93 @@ static char *cat_fx(char *p, unsigned fx, const char *end)
     if (p + 2 <= end) { *p++ = '.'; *p++ = (char)('0' + (fx % 10u)); }
     return p;
 }
+#if defined(__GNUC__) || defined(__clang__)
+#define WOZCUBE_NOINLINE __attribute__((noinline))
+#else
+#define WOZCUBE_NOINLINE
+#endif
+/* Compact fixed-buffer HUD appenders; non-inlined to keep woz_frame small
+ * while preserving the exact legacy ASCII text and the 4-line Lo-Res text. */
+static WOZCUBE_NOINLINE char *hud_add(char *p, const char *s)
+{
+    while (*s) *p++ = *s++;
+    return p;
+}
+static WOZCUBE_NOINLINE char *hud_dec(char *p, uint32_t v)
+{
+    char t[12];
+    fmt_u32(t, v);
+    return hud_add(p, t);
+}
 
 /* ---- A2-4106 engine/mesh state ---- */
 enum { ENG_CPU = 0, ENG_WPU = 1, ENG_AUTO = 2 };
 static uint8_t g_mesh, g_req_engine, g_wpu_reason;
 static wz_mesh_t g_handle[WPU_GEOM_MESH_COUNT];
 static unsigned g_fps[WPU_GEOM_MESH_COUNT][2]; /* sampled fps x10 per engine */
-static int g_ascii;
+static int g_ascii, g_lores;
 
-static void present_cb(void) { if (g_ascii) emit_ascii(); else emit_diff(); }
+static void present_cb(void)
+{
+    if (g_lores) return;          /* direct page-1 backend writes no stdout */
+    if (g_ascii) emit_ascii(); else emit_diff();
+}
 
 /* HUD: "WOZCUBE frame=N fps=X.X torus32 ENG:WPU x3.1 [w]eng [m]esh [q]uit" */
 static void woz_build_hud(char *buf, const woz_state_t *s, unsigned fps_x10)
 {
-    char *p = buf, *end = buf + WOZ_COLS, t[12];
-    p = cat_s(p, "WOZCUBE frame=", end);
-    fmt_u32(t, s->frame); p = cat_s(p, t, end);
-    p = cat_s(p, " fps=", end); p = cat_fx(p, fps_x10, end);
-    p = cat_s(p, " ", end); p = cat_s(p, wpu_geom_meshes[g_mesh].name, end);
-    p = cat_s(p, wz.engine == WZ_GEOM_WPU ? " ENG:WPU" : " ENG:CPU", end);
+    char *p = buf, *end = buf + 199;
+    p = hud_add(p, "WOZCUBE frame=");
+    p = hud_dec(p, s->frame);
+    p = hud_add(p, " fps="); p = cat_fx(p, fps_x10, end);
+    p = hud_add(p, " "); p = hud_add(p, wpu_geom_meshes[g_mesh].name);
+    p = hud_add(p, wz.engine == WZ_GEOM_WPU ? " ENG:WPU" : " ENG:CPU");
     if (g_req_engine == ENG_AUTO && g_wpu_reason != WZW_OK) {
-        p = cat_s(p, "(", end); p = cat_s(p, wzw_reason_names[g_wpu_reason], end);
-        p = cat_s(p, ")", end);
+        p = hud_add(p, "("); p = hud_add(p, wzw_reason_names[g_wpu_reason]);
+        p = hud_add(p, ")");
     }
     if (g_fps[g_mesh][0] && g_fps[g_mesh][1]) {
         unsigned r = (unsigned)((g_fps[g_mesh][1] * 10UL) / g_fps[g_mesh][0]);
-        p = cat_s(p, " x", end); p = cat_fx(p, r, end);
+        p = hud_add(p, " x"); p = cat_fx(p, r, end);
     }
-    p = cat_s(p, s->axes ? " [w]eng [m]esh [q]uit" : " XY [w]eng [m]esh [q]uit", end);
+    p = hud_add(p, s->axes ? " [w]eng [m]esh [q]uit" : " XY [w]eng [m]esh [q]uit");
+    *p = '\0';
+}
+/* A2-4127 Lo-Res 4-line HUD (newline-separated, rows 20..23 via backend):
+ *   0 WOZCUBE LORES <mesh> ENG:<CPU|WPU>
+ *   1 FPS:<x.x>  SPEEDUP:<x.xx>x  F:<frame>
+ *   2 WPU:<OK|reason> IN:<B> OUT:<B>
+ *   3 [w]CPU/WPU [m]MESH [+/-]SPD [q]QUIT */
+static WOZCUBE_NOINLINE void woz_build_hud_lores(char *buf, const woz_state_t *s, unsigned fps_x10)
+{
+    char *p = buf, *end = buf + 199;
+    unsigned sp10 = 0, sp100 = 0;
+
+    if (g_fps[g_mesh][0] && g_fps[g_mesh][1]) {
+        sp10 = (unsigned)((g_fps[g_mesh][1] * 10UL) / g_fps[g_mesh][0]);
+        sp100 = (unsigned)((g_fps[g_mesh][1] * 100UL) / g_fps[g_mesh][0]);
+    }
+    p = hud_add(p, "WOZCUBE LORES ");
+    p = hud_add(p, wpu_geom_meshes[g_mesh].name);
+    p = hud_add(p, wz.engine == WZ_GEOM_WPU ? " ENG:WPU" : " ENG:CPU");
+    *p++ = '\n';
+    p = hud_add(p, "FPS:"); p = cat_fx(p, fps_x10, end);
+    p = hud_add(p, "  SPEEDUP:"); p = cat_fx(p, sp10, end);
+    *p++ = (char)('0' + (sp100 - sp10 * 10u));
+    p = hud_add(p, "x  F:"); p = hud_dec(p, s->frame);
+    *p++ = '\n';
+    p = hud_add(p, "WPU:");
+    p = hud_add(p, g_wpu_reason == WZW_OK ? "OK" : wzw_reason_names[g_wpu_reason]);
+    p = hud_add(p, " IN:"); p = hud_dec(p, wz.st.bytes_in);
+    p = hud_add(p, " OUT:"); p = hud_dec(p, wz.st.bytes_out);
+    *p++ = '\n';
+    p = hud_add(p, "[w]CPU/WPU [m]MESH [+/-]SPD [q]QUIT");
     *p = '\0';
 }
 /* One frame through WozGL. Returns WZ_OK or WZ_ERR_GEOM (WPU failed). */
 static int woz_frame(const woz_state_t *s, unsigned fps_x10)
 {
-    char hud[WOZ_COLS + 1];
+    char hud[200];  /* > max 4x40 text + 3 newlines + NUL before set_hud clips */
     int rc;
     wzClear();
     wzLoadIdentity();
@@ -191,8 +252,13 @@ static int woz_frame(const woz_state_t *s, unsigned fps_x10)
     wzColor3ub(255, 255, 255);
     rc = wzDrawMesh(g_handle[g_mesh], WZ_LINES);
     if (rc != WZ_OK) return rc;
-    woz_build_hud(hud, s, fps_x10);
-    woz_ascii_set_hud(hud);
+    if (g_lores) {
+        woz_build_hud_lores(hud, s, fps_x10);
+        wz.be->set_hud(hud);
+    } else {
+        woz_build_hud(hud, s, fps_x10);
+        woz_ascii_set_hud(hud);
+    }
     wzSwapBuffers();
     return WZ_OK;
 }
@@ -248,13 +314,42 @@ int main(int argc, char **argv)
     pr = woz_parse(argc, argv, &frames, &has_frames, &g_ascii, &backend_name);
     if (pr == 1) { usage(1); return 0; }
     if (pr != 0) { usage(2); return 2; }
-    if (backend_name && !woz_streq(backend_name, "ascii")) {
-        const char *bad = "wozcube: unknown backend; supported backends: ascii\n";
+    g_lores = 0;
+    if (backend_name) {
+        if (woz_streq(backend_name, "ascii")) {
+            /* default ASCII backend (diff ANSI or --ascii plain rows) */
+        } else if (woz_streq(backend_name, "lores")) {
+            if (g_ascii) {
+                const char *bad = "wozcube: --backend lores conflicts with --ascii\n";
+                (void)write(2, bad, strlen(bad));
+                return 2;
+            }
+            g_lores = 1;
+            be = &woz_lores_backend;
+        } else {
+            const char *bad = "wozcube: unknown backend; supported backends: ascii, lores\n";
+            (void)write(2, bad, strlen(bad));
+            return 2;
+        }
+    }
+#if defined(__mos__)
+    if (g_lores && !woz_lores_stdout_is_local_console()) {
+        const char *bad = "wozcube: --backend lores requires a local console on stdout (fd 1 SYS_FDSTAT 0x80..0x83)\n";
         (void)write(2, bad, strlen(bad));
+        return 3;
+    }
+#endif
+    if (wzInit(be, present_cb, g_lores ? "direct-page1" :
+               (g_ascii ? "plain-rows" : "ansi-diff")) != WZ_OK) {
+#if defined(__mos__)
+        if (g_lores) {
+            const char *bad = "wozcube: --backend lores init failed (local console/signal setup)\n";
+            (void)write(2, bad, strlen(bad));
+            return 3;
+        }
+#endif
         return 2;
     }
-    if (wzInit(be, present_cb, g_ascii ? "plain-rows" : "ansi-diff") != WZ_OK)
-        return 2;
     for (k = 0; k < WPU_GEOM_MESH_COUNT; k++)
         g_handle[k] = wzUploadMesh(wpu_geom_meshes[k].nv, wpu_geom_meshes[k].v,
                                    wpu_geom_meshes[k].ne, wpu_geom_meshes[k].e);
@@ -262,7 +357,11 @@ int main(int argc, char **argv)
     if (g_req_engine != ENG_CPU) {
         g_wpu_reason = (uint8_t)wzw_attach();
         if (g_wpu_reason == WZW_OK) (void)wzSetGeometry(WZ_GEOM_WPU);
-        else if (g_req_engine == ENG_WPU) return die3(wzw_reason_names[g_wpu_reason]);
+        else if (g_req_engine == ENG_WPU) {
+            wzw_detach();
+            wzShutdown();
+            return die3(wzw_reason_names[g_wpu_reason]);
+        }
     }
 
     woz_init(&st);
@@ -272,17 +371,31 @@ int main(int argc, char **argv)
     if (has_frames) {
         uint32_t i;
         for (i = 0; i < frames; i++) {
-            uint32_t el = (uint32_t)(now_ticks() - t0);
-            unsigned fx = el ? (unsigned)((i * 600UL) / el) : 0;
+            uint32_t el;
+            unsigned fx;
+            if (g_lores) {
+                wozcube_lores_service_signals();
+                if (wozcube_lores_stop_requested()) break;
+            }
+            el = (uint32_t)(now_ticks() - t0);
+            fx = el ? (unsigned)((i * 600UL) / el) : 0;
             if (woz_frame(&st, fx) != WZ_OK) {
-                if (g_req_engine == ENG_WPU) { wzw_detach(); return die3("WPU_ERROR"); }
+                if (g_req_engine == ENG_WPU) {
+                    wzw_detach();
+                    wzShutdown();
+                    return die3("WPU_ERROR");
+                }
                 g_wpu_reason = WZW_ERROR; wzw_detach();
-                if (woz_frame(&st, fx) != WZ_OK) return 2;
+                if (woz_frame(&st, fx) != WZ_OK) {
+                    wzShutdown();
+                    return 2;
+                }
             }
             woz_advance(&st);
         }
-        done = frames;
+        done = i;
         t1 = now_ticks();
+        if (g_lores) wzShutdown(); /* leave Lo-Res before printing DONE/STATS */
         {
             uint32_t el = (uint32_t)(t1 - t0);
             unsigned fx = el ? (unsigned)((done * 600UL) / el) : 0;
@@ -306,7 +419,7 @@ int main(int argc, char **argv)
             (void)put_str(line);
         }
         wzw_detach();
-        wzShutdown();
+        if (!g_lores) wzShutdown();
         return 0;
     }
 
@@ -320,14 +433,21 @@ int main(int argc, char **argv)
             raw = orig;
             raw.c_lflag &= (tcflag_t)~(ICANON | ECHO);
             (void)tcsetattr(0, TCSANOW, &raw);
-            (void)put_str("\033[?25l\033[H\033[2J");
+            if (!g_lores) (void)put_str("\033[?25l\033[H\033[2J");
         }
         for (;;) {
             int c;
-            unsigned long now = now_ticks();
-            uint32_t el = (uint32_t)(now - seg_t);
-            unsigned fx = el ? (unsigned)((seg_f * 600UL) / el) : 0;
-            unsigned delay = paused ? 30u : (12u / st.step + 1u);
+            unsigned long now;
+            uint32_t el;
+            unsigned fx, delay;
+            if (g_lores) {
+                wozcube_lores_service_signals();
+                if (wozcube_lores_stop_requested()) break;
+            }
+            now = now_ticks();
+            el = (uint32_t)(now - seg_t);
+            fx = el ? (unsigned)((seg_f * 600UL) / el) : 0;
+            delay = paused ? 30u : (12u / st.step + 1u);
             if (seg_f >= 8 && fx) g_fps[g_mesh][wz.engine == WZ_GEOM_WPU] = fx;
             if (woz_frame(&st, fx) != WZ_OK) {
                 if (g_req_engine == ENG_WPU) { rc = 3; break; }
@@ -338,6 +458,7 @@ int main(int argc, char **argv)
             seg_f++;
             if (!tty) break; /* not a tty: one frame, exit cleanly */
             c = wait_key(delay);
+            if (g_lores && wozcube_lores_stop_requested()) break;
             if (c == 'q' || c == 'Q' || c == 27) break;
             if (c == ' ') { paused = !paused; if (!paused) woz_advance(&st); }
             else if (c == '+' && st.step < 16) st.step++;
@@ -363,7 +484,7 @@ int main(int argc, char **argv)
         }
         if (tty) {
             (void)tcsetattr(0, TCSANOW, &orig);
-            (void)put_str("\033[?25h\n");
+            if (!g_lores) (void)put_str("\033[?25h\n");
         }
         wzw_detach();
         wzShutdown();

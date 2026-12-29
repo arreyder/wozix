@@ -55,16 +55,22 @@ def main():
             return [" ".join(l.split()) for l in txt.splitlines()]
         if strip_fps(r.stdout) != strip_fps(r2.stdout):
             fails.append("determinism (fps-normalized)")
-        for args, want in [(["--help"], 0), (["-h"], 0), (["--bogus"], 2), (["--backend", "lores"], 2), (["--backend"], 2),
+        for args, want in [(["--help"], 0), (["-h"], 0), (["--bogus"], 2), (["--backend", "bogus"], 2), (["--backend"], 2),
                            (["--frames"], 2), (["--frames", "-1"], 2), (["--frames", "x"], 2),
                            (["--backend", "lores", "--ascii", "--frames", "1"], 2),
-                           (["--ascii", "--backend", "lores", "--frames", "1"], 2)]:
+                           (["--ascii", "--backend", "lores", "--frames", "1"], 2),
+                           (["--backend", "lores", "--frames", "1"], 0)]:
             rr = run([str(prog)] + args)
             if rr.returncode != want:
                 fails.append("exit %r want %d got %d" % (args, want, rr.returncode))
-        rr = run([str(prog), "--backend", "lores", "--frames", "1"])
-        if rr.returncode != 2 or "supported backends: ascii" not in (rr.stdout + rr.stderr):
+        rr = run([str(prog), "--backend", "bogus", "--frames", "1"])
+        if rr.returncode != 2 or "supported backends: ascii, lores" not in (rr.stdout + rr.stderr):
             fails.append("unknown backend msg+exit2")
+        rr = run([str(prog), "--backend", "lores", "--frames", "1"])
+        if rr.returncode != 0 or "WOZCUBE_DONE frames=1" not in rr.stdout or \
+                "raster=lores present=direct-page1" not in rr.stdout or \
+                "WOZCUBE frame=" in rr.stdout:
+            fails.append("lores host frames/stats")
         rr = run([str(prog), "--backend", "ascii", "--frames", "2", "--ascii"])
         if rr.returncode != 0 or "WOZCUBE_DONE frames=2" not in rr.stdout:
             fails.append("--backend ascii frames")

@@ -16,6 +16,10 @@
   --engine cases (exit 2 bad args, exit 3 forced wpu with no card, auto
   fallback reason, ANSI-diff present) checked against host reference frames.
   FAILS (never skips) if wozcube.bin is missing and cannot be built.
+- A2-4127 Lo-Res backend: wozcube_lores_host_test (CPU == WPU pixels,
+  0/64 screen holes, 4 HUD rows), host CLI --backend lores stats, and
+  shipped-binary cmdsim lores local-console run + non-console fail-closed
+  exit 3 (temp-only cmdsim SYS_FDSTAT fd1=0x85 variant; os/ unchanged).
 No MAME, no card. Usage: test-a2-A2-4106-wozgl.py [WOZCUBE_BIN=path]
 """
 import os
@@ -81,6 +85,15 @@ def main():
         p0, p1 = td / "wozcube0", td / "wozcube1"
         cc(p0, [str(ROOT / "apps/maux/wozcube.c")])
         cc(p1, [str(ROOT / "apps/maux/wozcube.c"), *RT_SRC], ["-DWOZCUBE_HOST_WPU=1"])
+        # A2-4127: full wozcube -> wozgl -> wozcube_lores -> woz_lores host suite.
+        wl = td / "wozcube_lores_host_test"
+        cc(wl, [str(ROOT / "apps/maux/wozcube_lores_host_test.c"), *RT_SRC],
+           ["-DWOZCUBE_HOST_WPU=1"])
+        rl = run([str(wl)])
+        print(rl.stdout.strip()[-300:])
+        if rl.returncode != 0 or "WOZCUBE_LORES_HOST PASS" not in rl.stdout:
+            print(rl.stderr[-3000:])
+            fails.append("wozcube_lores_host_test")
         r = run([str(p0), "--frames", "1", "--engine", "wpu"])
         if r.returncode != 3 or "WPU_ABSENT" not in r.stderr or "WOZCUBE_DONE" in r.stdout:
             fails.append("forced wpu without WPU must exit 3 with reason (rc=%d)" % r.returncode)
@@ -107,6 +120,31 @@ def main():
             if "bytes_in=%d bytes_out=%d" % (24 * 12, 24 * 4 * n) not in rw.stdout:
                 fails.append("%s byte accounting" % m)
         print("wozcube engines/meshes checked")
+        # A2-4127: host CLI --backend lores (CPU/WPU) determinism/stats, no ASCII output.
+        nvs = {"cube": 8, "icosa": 12, "torus32": 32, "mesh64": 64}
+        for m in MESHES:
+            rr = run([str(p0), "--frames", "2", "--backend", "lores",
+                      "--mesh", m, "--engine", "cpu"])
+            want_cpu = ("WOZCUBE_STATS mesh=%s geom=cpu raster=lores "
+                        "present=direct-page1 wpu=WPU_ABSENT bytes_in=0 bytes_out=0" % m)
+            if rr.returncode != 0 or "WOZCUBE_DONE frames=2" not in rr.stdout \
+                    or want_cpu not in rr.stdout or "WOZCUBE frame=" in rr.stdout \
+                    or "@" in rr.stdout or "\x1b[" in rr.stdout:
+                fails.append("host lores CPU %s frames/stats" % m)
+            rw = run([str(p1), "--frames", "2", "--backend", "lores",
+                      "--mesh", m, "--engine", "wpu"])
+            want_wpu = ("WOZCUBE_STATS mesh=%s geom=wpu-vm raster=lores "
+                        "present=direct-page1 wpu=OK bytes_in=24 bytes_out=%d"
+                        % (m, 2 * 4 * nvs[m]))
+            if rw.returncode != 0 or "WOZCUBE_DONE frames=2" not in rw.stdout \
+                    or want_wpu not in rw.stdout or "WOZCUBE frame=" in rw.stdout:
+                fails.append("host lores WPU %s frames/stats" % m)
+        rr = run([str(p0), "--frames", "1", "--backend", "lores",
+                  "--mesh", "torus32", "--engine", "auto"])
+        if rr.returncode != 0 or "geom=cpu raster=lores present=direct-page1 " \
+                "wpu=WPU_ABSENT" not in rr.stdout:
+            fails.append("host lores auto fallback stats")
+        print("wozcube lores host CLI checked")
         # --- Shipped 65C02 binary under cmdsim (A2-4122 EVID-01) ---
         # Host builds cannot see __mos__ linkage / 16-bit-int geometry bugs,
         # so this stage executes the real wozcube.bin. Missing binary is a
@@ -133,11 +171,11 @@ def main():
                 print(cr.stderr[-3000:])
                 fails.append("cmdsim build")
             else:
-                def guest(args):
+                def guest(args, use_sim=None):
                     with tempfile.TemporaryDirectory(prefix="wozgl-guest-") as gd:
                         g = Path(gd)
                         (g / "i").write_bytes(b"")
-                        cmd = [str(sim), str(binp), str(g / "i"), str(g / "o"),
+                        cmd = [str(use_sim or sim), str(binp), str(g / "i"), str(g / "o"),
                                str(g / "e"), "400000000"]
                         for x in ["wozcube"] + list(args):
                             cmd += ["--arg", x]
@@ -148,6 +186,27 @@ def main():
                         clean = lambda b: bytes(
                             c if c == 0x1B else c & 0x7F for c in b).decode("latin-1").replace("\r", "\n")
                         return rr.returncode, clean(out), clean(err)
+                # A2-4127: temp-only cmdsim variant where SYS_FDSTAT fd 1
+                # reports a PTY (0x85) instead of local console (0x80), so
+                # the shipped binary's fail-closed Lo-Res guard is exercised.
+                sim_bad = None
+                csrc = (ROOT / "os/maux/direct/test/cmdsim.c").read_text()
+                old_fd = 'ret_a = (fd == 0 && getenv("CMDSIM_STDIN_PIPE")) ? 1 : (fd < 3) ? 0x80 : 3;'
+                new_fd = 'ret_a = (fd == 1) ? 0x85 : (fd == 0 && getenv("CMDSIM_STDIN_PIPE")) ? 1 : (fd < 3) ? 0x80 : 3;'
+                if old_fd not in csrc:
+                    fails.append("cmdsim non-console shim anchor missing")
+                else:
+                    badsrc = td / "cmdsim_nonconsole.c"
+                    badsrc.write_text(csrc.replace(old_fd, new_fd, 1))
+                    sim_bad = td / "cmdsim_nonconsole"
+                    cr2 = run(["gcc", "-std=gnu99", "-O2", "-DVR_EMU_6502_STATIC",
+                               "-Wno-error=maybe-uninitialized", "-I", str(vr),
+                               "-o", str(sim_bad), str(badsrc),
+                               str(vr / "vrEmu6502.c")])
+                    if cr2.returncode != 0:
+                        print(cr2.stderr[-3000:])
+                        fails.append("cmdsim non-console variant build")
+                        sim_bad = None
                 def norm_lines(txt):
                     body = [l.rstrip() for l in txt.splitlines()
                             if not l.startswith("WOZCUBE")]
@@ -179,7 +238,29 @@ def main():
                 rc, gout, gerr = guest(["--frames", "2", "--mesh", "cube"])
                 if rc != 0 or "WOZCUBE_DONE frames=2" not in gout or "\x1b[" not in gout:
                     fails.append("guest ANSI-diff present mode")
-                print("wozcube shipped-binary cmdsim guest stage checked")
+                # A2-4127: shipped 65C02 wozcube.bin Lo-Res hardware guard.
+                rc, gout, gerr = guest(["--frames", "2", "--backend", "lores",
+                                        "--mesh", "cube", "--engine", "cpu"])
+                if rc != 0 or "WOZCUBE_DONE frames=2" not in gout \
+                        or "WOZCUBE_STATS mesh=cube geom=cpu raster=lores present=direct-page1 wpu=WPU_ABSENT bytes_in=0 bytes_out=0" not in gout \
+                        or "WOZCUBE frame=" in gout or "\x1b[" in gout:
+                    fails.append("guest lores local-console frames/stats")
+                rc, gout, gerr = guest(["--frames", "1", "--backend", "lores",
+                                        "--engine", "wpu"])
+                if rc != 3 or "WPU_ABSENT" not in gerr or "WOZCUBE_DONE" in gout:
+                    fails.append("guest lores forced wpu cleanup exit 3")
+                if sim_bad is not None:
+                    rc, gout, gerr = guest(["--frames", "1", "--backend", "lores",
+                                            "--engine", "cpu"], use_sim=sim_bad)
+                    if rc != 3 or "local console" not in gerr or "fd 1" not in gerr \
+                            or "WOZCUBE_DONE" in gout or "WOZCUBE_STATS" in gout \
+                            or "\x1b[" in gout:
+                        fails.append("guest lores non-console fail-closed exit 3 (rc=%d)" % rc)
+                    rc, gout, gerr = guest(["--backend", "lores", "--frames", "1",
+                                            "--engine", "wpu"], use_sim=sim_bad)
+                    if rc != 3 or "local console" not in gerr or "WPU_ABSENT" in gerr:
+                        fails.append("guest lores non-console guard before WPU exit 3")
+                print("wozcube shipped-binary cmdsim guest stage checked (incl. lores guard)")
     src = (ROOT / "apps/maux/wozcube.c").read_text()
     if "fopen(" in src:
         fails.append("guest fopen forbidden")
