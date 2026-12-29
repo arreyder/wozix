@@ -319,6 +319,10 @@ static int cg_lock_acquire(const char *rpath, int self)
     return -2;
 }
 
+/* The lease this process holds. A file recording our own pid is stale (a
+ * recycled pid) only while this is clear; otherwise it is our open session. */
+static const char *cg_held;
+
 /* Returns 1 acquired fresh, 2 acquired by reclaiming stale/empty/self,
  * 0 live contention, -1 error. */
 static int cg_lease_acquire(const char *path)
@@ -331,6 +335,8 @@ static int cg_lease_acquire(const char *path)
 #endif
     const char *rpath = cg_reclaim_path(path, rbuf, sizeof rbuf);
     int lfd, fd, reclaimed = 0;
+    if (cg_held && strcmp(cg_held, path) == 0)
+        return 0;
     if (!rpath) {
         errno = ENAMETOOLONG;
         return -1;
@@ -369,12 +375,15 @@ static int cg_lease_acquire(const char *path)
         return -1;
     }
     close(fd);
+    cg_held = path;
     return reclaimed ? 2 : 1;
 }
 
 static void cg_lease_release(const char *path)
 {
     int self = (int)getpid();
+    if (cg_held && strcmp(cg_held, path) == 0)
+        cg_held = 0;
     if (maux_lease_read_pid_at(path) == self)
         (void)cg_unlink(path);
 }
@@ -414,6 +423,7 @@ static void port_release(void *ctx)
 
 int cogs_port_break_lease(struct cogs_port *p)
 {
+    cg_held = 0;
     return cg_unlink(p->lease ? p->lease : COGS_PORT_LEASE);
 }
 

@@ -345,9 +345,11 @@ static void test_lease_rules(void)
     check(text_is_pid(lease_path, self), "lease: reclaimed file records our pid");
     check(!file_exists(rlk_path), "lease: reclaim lock removed after reclaim");
 
-    /* A same-process second acquire sees our live pid as self and reclaims
-     * in the raw pattern; the service only opens one lease at a time, so the
-     * external liveness check is pinned with a live foreign pid above. */
+    /* A second acquire in the process that holds the lease is EBUSY (cogs.h:
+     * one session owns the FIFOs), even though the file records our pid. */
+    r = x->acquire(&p);
+    check(r == -1 && errno == EBUSY, "lease: same-process second open -> EBUSY");
+    check(text_is_pid(lease_path, self), "lease: EBUSY leaves our lease intact");
     x->release(&p);
 
     /* Foreign owner must not be unlinked by release. */
