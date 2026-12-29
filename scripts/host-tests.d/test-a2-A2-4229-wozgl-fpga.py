@@ -88,8 +88,9 @@ def main():
         binp = Path(os.environ.get(
             "WOZCUBE_BIN", str(ROOT / "build/bin/maux-llvm/wozcube.bin")))
         if not binp.exists():
-            env = dict(os.environ, A2_MAKE_JOBS="4")
-            br = subprocess.run(["make", "-j4", str(binp)], cwd=str(ROOT),
+            jobs = os.environ.get("A2_MAKE_JOBS", "4")
+            env = dict(os.environ, A2_MAKE_JOBS=jobs)
+            br = subprocess.run(["make", f"-j{jobs}", str(binp)], cwd=str(ROOT),
                                 env=env, capture_output=True, text=True,
                                 timeout=1200)
             if br.returncode != 0:

@@ -6,9 +6,8 @@
  * to that framebuffer before X0/Y0/X1/Y1 + CTRL (9-bit X in CTRL[5:4]) are
  * written. CLEAR starts each frame, DRAW_LINE is used for edges and
  * single-pixel vertices, and SWAP_ON_VBLANK ends the frame. Bank 2 is held
- * only during a frame; shutdown clears OVERLAY_ENABLE before restoring
- * Bank 0 ($C0CF <- 0x00), as do end_frame/probe. No literal 128/280
- * geometry exists in this file.
+ * only during a frame; end_frame/shutdown/probe always restore Bank 0
+ * ($C0CF <- 0x00). No literal 128/280 geometry exists in this file.
  *
  * Guest builds use volatile Slot-4 MMIO at $C0C0-$C0CF. Host builds call
  * wozcube_fpga_mmio_read/write weak stubs, overridden by the host mock
@@ -19,6 +18,7 @@
 
 #include <stdint.h>
 #include "wozgl.h"
+#include "wozcube_lores.h"
 #include "woz_fpga.h"
 
 #if defined(__mos__) || defined(__MOS__) || defined(__llvm_mos__)
@@ -102,6 +102,10 @@ static WOZ_FPGA_UNUSED WOZ_FPGA_LC void wc_fpga_draw(int16_t x0, int16_t y0, int
     {
         int mx = (int)wc_fpga_dev.caps.fb_w - 1;
         int my = (int)wc_fpga_dev.caps.fb_h - 1;
+        /* FPGA-03: trivial off-screen reject before clamping. */
+        if ((ix0 < 0 && ix1 < 0) || (ix0 > mx && ix1 > mx) ||
+            (iy0 < 0 && iy1 < 0) || (iy0 > my && iy1 > my))
+            return;
         ix0 = wc_fpga_clamp16(ix0, mx); ix1 = wc_fpga_clamp16(ix1, mx);
         iy0 = wc_fpga_clamp16(iy0, my); iy1 = wc_fpga_clamp16(iy1, my);
     }
@@ -111,6 +115,9 @@ static WOZ_FPGA_UNUSED WOZ_FPGA_LC void wc_fpga_draw(int16_t x0, int16_t y0, int
 static WOZ_FPGA_UNUSED WOZ_FPGA_LC int wozcube_fpga_init(void)
 {
     if (!wc_fpga_prepared) return -1;
+    woz_lores_stop_flag = 0;
+    if (wozcube_lores_install_signals() != 0)
+        return -1;
     wzSetDisplayCaps(wc_fpga_dev.caps.fb_w, wc_fpga_dev.caps.fb_h,
                      wc_fpga_dev.caps.fb_bpp, wc_fpga_dev.caps.fb_flags,
                      wc_fpga_dev.caps.fpga_abi,
@@ -144,12 +151,13 @@ static WOZ_FPGA_UNUSED WOZ_FPGA_LC int wozcube_fpga_end(void)
 }
 static WOZ_FPGA_UNUSED WOZ_FPGA_LC void wozcube_fpga_shutdown(void)
 {
-    if (wc_fpga_dev.attached) woz_fpga_shutdown(&wc_fpga_dev);
+    woz_fpga_shutdown(&wc_fpga_dev);
     wc_fpga_dev.attached = 0;
     wc_fpga_dev.bank = 0;
     wc_fpga_dev.error = 0;
     wc_fpga_dev.color = 0xFFu;
     wc_fpga_prepared = 0;
+    wozcube_lores_restore_signals();
 }
 
 static woz_backend_t wozcube_fpga_backend = {

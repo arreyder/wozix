@@ -188,11 +188,10 @@ static WOZ_FPGA_UNUSED WOZ_FPGA_LC void woz_fpga_trace_report(int code)
     const char *r;
     if (!woz_fpga_trace_enabled()) return;
     r = wzfpga_reason_name(code);
-    if (code == WZFPGA_OK) {
+    if (code == WZFPGA_OK)
         (void)!write(2, "woz_fpga: backend=slot4-2 reason=", 33);
-    } else {
+    else
         (void)!write(2, "woz_fpga: backend=sw reason=", 28);
-    }
     (void)!write(2, r, strlen(r));
     (void)!write(2, "\n", 1);
 }
@@ -208,18 +207,10 @@ static WOZ_FPGA_UNUSED void wzfpga_wr(const woz_fpga_bus_t *b, uint8_t off,
     b->write((uint16_t)(WZFPGA_BASE + off), val, b->ctx);
 }
 
-/* Out-of-line writer for cold probe/teardown paths: avoids duplicating the
- * indirect-call setup in .lc.text while keeping the hot draw path inline. */
-static WOZ_FPGA_UNUSED WOZ_FPGA_LC void wzfpga_wr_cold(const woz_fpga_bus_t *b,
-                                                      uint8_t off, uint8_t val)
-{
-    b->write((uint16_t)(WZFPGA_BASE + off), val, b->ctx);
-}
-
 static WOZ_FPGA_UNUSED WOZ_FPGA_LC uint8_t wzfpga_cap_read(const woz_fpga_bus_t *b,
                                                uint8_t idx)
 {
-    wzfpga_wr_cold(b, WZFPGA_REG_CAP_SEL, idx);
+    wzfpga_wr(b, WZFPGA_REG_CAP_SEL, idx);
     return wzfpga_rd(b, WZFPGA_REG_CAP_DATA);
 }
 
@@ -233,9 +224,6 @@ static WOZ_FPGA_UNUSED WOZ_FPGA_LC int woz_fpga_probe(const woz_fpga_bus_t *bus,
     uint8_t i, touched = 0;
     int reason = WZFPGA_OK;
 
-    memset(&c, 0, sizeof c);
-    if (caps != NULL) memset(caps, 0, sizeof *caps);
-
     if (bus == NULL || bus->read == NULL || bus->write == NULL) {
         reason = WZFPGA_ERR_ARG;
         goto out;
@@ -244,7 +232,7 @@ static WOZ_FPGA_UNUSED WOZ_FPGA_LC int woz_fpga_probe(const woz_fpga_bus_t *bus,
         reason = WZFPGA_ERR_NO_OFFLOAD;
         goto out;
     }
-    wzfpga_wr_cold(bus, 0x0Fu, WZFPGA_BANK_RASTER);
+    wzfpga_wr(bus, 0x0Fu, WZFPGA_BANK_RASTER);
     touched = 1;
     if (wzfpga_rd(bus, WZFPGA_REG_ID) != WZFPGA_ID) {
         reason = WZFPGA_ERR_ABSENT;
@@ -294,17 +282,26 @@ static WOZ_FPGA_UNUSED WOZ_FPGA_LC int woz_fpga_probe(const woz_fpga_bus_t *bus,
     if (caps != NULL) *caps = c;
 
 out:
-    if (touched) wzfpga_wr_cold(bus, 0x0Fu, WZFPGA_BANK_PASSIVE);
+    if (touched) wzfpga_wr(bus, 0x0Fu, WZFPGA_BANK_PASSIVE);
     if (reason != WZFPGA_OK && caps != NULL) memset(caps, 0, sizeof *caps);
     woz_fpga_trace_report(reason);
     return reason;
 }
 
+static WOZ_FPGA_UNUSED WOZ_FPGA_LC void wzfpga_bank_wr(woz_fpga_t *d, uint8_t bank)
+{
+    wzfpga_wr(d->bus, 0x0Fu, bank);
+    d->bank = bank;
+}
+
 static WOZ_FPGA_UNUSED WOZ_FPGA_LC void woz_fpga_restore_bank0(woz_fpga_t *d)
 {
-    /* Callers pass an attached device with a valid bus. */
-    wzfpga_wr_cold(d->bus, 0x0Fu, WZFPGA_BANK_PASSIVE);
-    d->bank = 0;
+    if (d == NULL)
+        return;
+    if (d->bus != NULL && d->bus->write != NULL)
+        wzfpga_bank_wr(d, WZFPGA_BANK_PASSIVE);
+    else
+        d->bank = 0;
 }
 
 static WOZ_FPGA_UNUSED WOZ_FPGA_LC int wzfpga_wait_idle(woz_fpga_t *d,
@@ -325,15 +322,30 @@ static WOZ_FPGA_UNUSED WOZ_FPGA_LC int wzfpga_wait_idle(woz_fpga_t *d,
     return WZFPGA_ERR_TIMEOUT;
 }
 
+static WOZ_FPGA_UNUSED WOZ_FPGA_LC void wzfpga_select_raster(woz_fpga_t *d)
+{
+    if (d->bank != WZFPGA_BANK_RASTER)
+        wzfpga_bank_wr(d, WZFPGA_BANK_RASTER);
+}
+
 static WOZ_FPGA_UNUSED WOZ_FPGA_LC int wzfpga_enter(woz_fpga_t *d,
                                                   uint8_t no_swap)
 {
-    if (d->bank != WZFPGA_BANK_RASTER) {
-        wzfpga_wr_cold(d->bus, 0x0Fu, WZFPGA_BANK_RASTER);
-        d->bank = WZFPGA_BANK_RASTER;
-    }
-    if (d->error) return WZFPGA_ERR_STATE;
+    wzfpga_select_raster(d);
     return wzfpga_wait_idle(d, no_swap);
+}
+
+/* FPGA-02: clear OVERLAY_ENABLE in Bank 2, then restore Bank 0.  The
+ * idle wait is best-effort and skipped once an error has latched. */
+static WOZ_FPGA_UNUSED WOZ_FPGA_LC void woz_fpga_shutdown(woz_fpga_t *d)
+{
+    if (d == NULL || !d->attached)
+        return;
+    wzfpga_select_raster(d);
+    if (!d->error)
+        (void)wzfpga_wait_idle(d, 0);
+    wzfpga_wr(d->bus, WZFPGA_REG_CTRL, 0x00u);
+    woz_fpga_restore_bank0(d);
 }
 
 static WOZ_FPGA_UNUSED WOZ_FPGA_LC int woz_fpga_begin_frame(woz_fpga_t *d)
@@ -363,6 +375,9 @@ static WOZ_FPGA_UNUSED WOZ_FPGA_LC int woz_fpga_draw_line(woz_fpga_t *d, int x0,
         (unsigned)y0 >= (unsigned)d->caps.fb_h ||
         (unsigned)y1 >= (unsigned)d->caps.fb_h)
         return WZFPGA_ERR_BOUNDS;
+    /* FPGA-01: select Bank 2 and wait for idle BEFORE touching any
+     * Bank-2 parameter register (never write X0/Y0/X1/Y1/COLOR while
+     * bank != 2 or the rasterizer is still BUSY). */
     r = wzfpga_enter(d, 0);
     if (r != WZFPGA_OK) {
         woz_fpga_restore_bank0(d);
@@ -400,18 +415,6 @@ static WOZ_FPGA_UNUSED WOZ_FPGA_LC int woz_fpga_end_frame(woz_fpga_t *d)
               (uint8_t)(WZFPGA_CTRL_OVERLAY | WZFPGA_CTRL_SWAP));
     woz_fpga_restore_bank0(d);
     return WZFPGA_OK;
-}
-
-/* Best-effort teardown: select Bank 2, wait for idle when the device is
- * not already in error, explicitly clear OVERLAY_ENABLE (CTRL <- 0x00),
- * then always restore Bank 0. */
-static WOZ_FPGA_UNUSED WOZ_FPGA_LC void woz_fpga_shutdown(woz_fpga_t *d)
-{
-    /* Caller passes an attached device with a valid bus.  wzfpga_enter
-     * selects Bank 2, then polls idle only when !d->error. */
-    (void)wzfpga_enter(d, 0);
-    wzfpga_wr_cold(d->bus, WZFPGA_REG_CTRL, 0x00u);
-    woz_fpga_restore_bank0(d);
 }
 
 #endif /* MAUX_WOZ_FPGA_H */

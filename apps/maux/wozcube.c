@@ -250,6 +250,7 @@ static wz_mesh_t g_handle[WPU_GEOM_MESH_COUNT];
 static unsigned g_fps[WPU_GEOM_MESH_COUNT][2]; /* sampled fps x10 per engine */
 static int g_ascii;
 static uint8_t g_fpga;
+static uint8_t g_gfx;
 
 static WOZCUBE_LC void present_cb(void)
 {
@@ -432,6 +433,7 @@ int main(int argc, char **argv)
             return 2;
         }
     }
+    g_gfx = (g_lores || g_fpga) ? 1u : 0u;
 #if defined(__mos__)
     if (g_lores && !woz_lores_stdout_is_local_console()) {
         const char *bad = "wozcube: --backend lores/dlores requires a local console on stdout (fd 1 SYS_FDSTAT 0x80..0x83)\n";
@@ -474,7 +476,7 @@ int main(int argc, char **argv)
         for (i = 0; i < frames; i++) {
             uint32_t el;
             unsigned fx;
-            if (g_lores) {
+            if (g_gfx) {
                 wozcube_lores_service_signals();
                 if (wozcube_lores_stop_requested()) break;
             }
@@ -496,7 +498,7 @@ int main(int argc, char **argv)
         }
         done = i;
         t1 = now_ticks();
-        if (g_lores || g_fpga) wzShutdown(); /* leave display before DONE/STATS */
+        if (g_gfx) wzShutdown(); /* leave display before DONE/STATS */
         {
             uint32_t el = (uint32_t)(t1 - t0);
             unsigned fx = el ? (unsigned)((done * 600UL) / el) : 0;
@@ -520,7 +522,7 @@ int main(int argc, char **argv)
             (void)put_str(line);
         }
         wzw_detach();
-        if (!g_lores && !g_fpga) wzShutdown();
+        if (!g_gfx) wzShutdown();
         return 0;
     }
 
@@ -541,7 +543,7 @@ int main(int argc, char **argv)
             unsigned long now;
             uint32_t el;
             unsigned fx, delay;
-            if (g_lores) {
+            if (g_gfx) {
                 wozcube_lores_service_signals();
                 if (wozcube_lores_stop_requested()) break;
             }
@@ -559,7 +561,7 @@ int main(int argc, char **argv)
             seg_f++;
             if (!tty) break; /* not a tty: one frame, exit cleanly */
             c = wait_key(delay);
-            if (g_lores && wozcube_lores_stop_requested()) break;
+            if (g_gfx && wozcube_lores_stop_requested()) break;
             if (c == 'q' || c == 'Q' || c == 27) break;
             if (c == ' ') { paused = !paused; if (!paused) woz_advance(&st); }
             else if (c == '+' && st.step < 16) st.step++;

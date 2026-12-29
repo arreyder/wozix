@@ -5,11 +5,12 @@
  * Mock device: $C0C0-$C0CF window, $C0CF bank select (0 passive /
  * 2 raster), indexed CAP_SEL/CAP_DATA table built from a configurable
  * geometry (280x192 Config 2, synthetic 128x120 and 320x200), direct
- * ID/CAP_ABI/TARGET/RING_AW/FB_FORMAT mirrors, plus configurable STATUS
- * BUSY/ERR states and busy/bank-0 write violation counters. Every bus
- * access and CTRL write is logged so bank-restore, CLEAR/DRAW_LINE
- * (9-bit X in CTRL[5:4]), SWAP_ON_VBLANK and overlay-off shutdown
- * sequences are pinned.
+ * ID/CAP_ABI/TARGET/RING_AW/FB_FORMAT mirrors, and countdown BUSY /
+ * SWAP_PENDING / ERR status. Writes to Bank-2 parameter registers while
+ * BUSY/SWAP_PENDING or while bank != 2 are hard protocol violations.
+ * Every bus access and CTRL write is logged so bank-restore, CLEAR/
+ * DRAW_LINE (9-bit X in CTRL[5:4]), SWAP_ON_VBLANK and overlay-off
+ * shutdown sequences are pinned.
  *
  * Modes: (none) full suite -> WOZCUBE_FPGA_HOST PASS; exit 1 on failure.
  * Env: WOZIX_NO_OFFLOAD is exercised internally (zero bus accesses);
@@ -19,6 +20,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <signal.h>
 
 #include "wozcube_fpga.h"
 #include "wozcube_geom.h"
@@ -32,18 +34,20 @@ typedef struct {
     uint8_t fb_bpp, double_buf, fb_flags, feature_lo;
     uint8_t bank, cap_sel;
     uint8_t regs[16];
+    unsigned busy_ticks, swap_ticks;
+    uint8_t busy_forever, swap_forever, err_sticky;
     unsigned bus_accesses, ctrl_n;
     uint8_t ctrl_log[512];
     uint8_t x_log[512][4]; /* X0,Y0,X1,Y1 low bytes latched per DRAW */
     unsigned draw_n;
     uint8_t bank_writes[32];
     unsigned bank_write_n;
-    uint8_t busy_remaining, clear_busy_polls, draw_busy_polls, status_err;
-    unsigned busy_status_reads, busy_param_writes, busy_ctrl_writes;
-    unsigned bank0_param_writes, ctrl_zero_writes, status_reads_total;
 } mock_t;
 
 static mock_t M;
+static unsigned g_mock_violations;
+#define MOCK_BUSY_TICKS 3u
+#define MOCK_SWAP_TICKS 3u
 
 static void mock_reset(void)
 {
@@ -86,6 +90,37 @@ static uint8_t mock_cap_data(uint8_t idx)
     }
 }
 
+static int mock_is_busy(void)
+{
+    return M.busy_forever != 0u || M.busy_ticks != 0u;
+}
+
+static int mock_swap_pending(void)
+{
+    return M.swap_forever != 0u || M.swap_ticks != 0u;
+}
+
+static uint8_t mock_status(void)
+{
+    uint8_t st = 0u;
+    if (M.err_sticky) st |= WZFPGA_ST_ERR;
+    if (M.busy_forever) {
+        st |= WZFPGA_ST_BUSY;
+    } else if (M.busy_ticks) {
+        st |= WZFPGA_ST_BUSY;
+        M.busy_ticks--;
+    }
+    if (M.swap_forever) {
+        st |= WZFPGA_ST_SWAP_PENDING;
+    } else if (M.swap_ticks) {
+        st |= WZFPGA_ST_SWAP_PENDING;
+        M.swap_ticks--;
+    }
+    if (M.regs[WZFPGA_REG_CTRL] & WZFPGA_CTRL_OVERLAY)
+        st |= WZFPGA_ST_OVERLAY;
+    return st;
+}
+
 uint8_t wozcube_fpga_mmio_read(uint16_t addr)
 {
     uint8_t off;
@@ -95,15 +130,7 @@ uint8_t wozcube_fpga_mmio_read(uint16_t addr)
     if (!M.present || !M.enable_raster || M.bank != 2u) return 0u;
     switch (off) {
     case WZFPGA_REG_CTRL: return (uint8_t)(M.regs[off] & 0x08u);
-    case WZFPGA_REG_STATUS:
-        M.status_reads_total++;
-        if (M.status_err) return WZFPGA_ST_ERR;
-        if (M.busy_remaining) {
-            M.busy_remaining--;
-            M.busy_status_reads++;
-            return WZFPGA_ST_BUSY;
-        }
-        return 0u; /* idle, no vblank/swap/err */
+    case WZFPGA_REG_STATUS: return mock_status();
     case WZFPGA_REG_ID: return M.id;
     case WZFPGA_REG_CAPS: return 0x07u;
     case WZFPGA_REG_CAP_DATA: return mock_cap_data(M.cap_sel);
@@ -127,30 +154,40 @@ void wozcube_fpga_mmio_write(uint16_t addr, uint8_t val)
             M.bank_writes[M.bank_write_n++] = val;
         return;
     }
-    if (!M.present || M.bank != 2u) {
-        if (off >= WZFPGA_REG_X0 && off <= WZFPGA_REG_COLOR)
-            M.bank0_param_writes++;
+    if (!M.present || !M.enable_raster) return;
+    if (M.bank != 2u) {
+        g_mock_violations++;
+        fprintf(stderr, "MOCK VIOLATION: reg %02x=%02x while bank=%u\n",
+                off, val, M.bank);
         return;
     }
-    if (M.busy_remaining) {
-        if (off >= WZFPGA_REG_X0 && off <= WZFPGA_REG_COLOR)
-            M.busy_param_writes++;
-        else if (off == WZFPGA_REG_CTRL)
-            M.busy_ctrl_writes++;
+    if (off >= WZFPGA_REG_X0 && off <= WZFPGA_REG_COLOR &&
+        (mock_is_busy() || mock_swap_pending())) {
+        g_mock_violations++;
+        fprintf(stderr, "MOCK VIOLATION: param %02x=%02x while busy/swap\n",
+                off, val);
+        return;
+    }
+    if (off == WZFPGA_REG_CTRL &&
+        (val & (WZFPGA_CTRL_CLEAR | WZFPGA_CTRL_DRAW | WZFPGA_CTRL_SWAP)) &&
+        (mock_is_busy() || mock_swap_pending())) {
+        g_mock_violations++;
+        fprintf(stderr, "MOCK VIOLATION: ctrl %02x while busy/swap\n", val);
+        return;
     }
     M.regs[off] = val;
     if (off == WZFPGA_REG_CAP_SEL) M.cap_sel = val;
     if (off == WZFPGA_REG_CTRL) {
         if (M.ctrl_n < sizeof M.ctrl_log) M.ctrl_log[M.ctrl_n++] = val;
-        if (val == 0u) M.ctrl_zero_writes++;
-        if (val & WZFPGA_CTRL_CLEAR)
-            M.busy_remaining = M.clear_busy_polls;
-        else if (val & WZFPGA_CTRL_DRAW)
-            M.busy_remaining = M.draw_busy_polls;
-        if ((val & WZFPGA_CTRL_DRAW) && M.draw_n < 512u) {
-            memcpy(M.x_log[M.draw_n], &M.regs[WZFPGA_REG_X0], 4);
-            M.draw_n++;
+        if (val & WZFPGA_CTRL_DRAW) {
+            if (M.draw_n < 512u) {
+                memcpy(M.x_log[M.draw_n], &M.regs[WZFPGA_REG_X0], 4);
+                M.draw_n++;
+            }
+            M.busy_ticks = MOCK_BUSY_TICKS;
         }
+        if (val & WZFPGA_CTRL_CLEAR) M.busy_ticks = MOCK_BUSY_TICKS;
+        if (val & WZFPGA_CTRL_SWAP) M.swap_ticks = MOCK_SWAP_TICKS;
     }
 }
 
@@ -164,11 +201,6 @@ static int bank_restored(void)
 {
     return M.bank_write_n > 0 &&
            M.bank_writes[M.bank_write_n - 1] == 0u && M.bank == 0u;
-}
-
-static int overlay_enabled(void)
-{
-    return (M.regs[WZFPGA_REG_CTRL] & WZFPGA_CTRL_OVERLAY) != 0u;
 }
 
 static void probe_cases(void)
@@ -257,17 +289,23 @@ static void backend_cases(void)
           wc.fb_bpp, wc.fb_flags, wc.fpga_abi, wc.fpga_target_class);
     CHECK(wzViewport(280u, 192u, 1u, 1u) == WZ_OK, "viewport");
 
-    /* Frame: CLEAR, 9-bit X draws (256..279), clamp, SWAP, bank0. */
+    /* Frame: CLEAR, busy countdown, 9-bit X draws (256..279), clamp,
+     * trivial off-screen reject, SWAP countdown, overlay-off shutdown. */
     M.ctrl_n = 0; M.draw_n = 0;
     wozcube_fpga_begin();
     CHECK(M.bank == 2u, "begin holds bank2");
+    CHECK(M.busy_ticks != 0u, "CLEAR sets BUSY countdown");
     wozcube_fpga_draw_edge(256, 10, 279, 20, 0);
+    CHECK(M.busy_ticks == MOCK_BUSY_TICKS, "DRAW sets BUSY countdown");
     wozcube_fpga_draw_edge(-20, 5, 300, 5, 0);   /* clamped crossing */
-    wozcube_fpga_draw_edge(-50, -50, -10, -10, 0); /* clamped outside */
+    wozcube_fpga_draw_edge(-50, -50, -10, -10, 0); /* trivial reject left/top */
+    wozcube_fpga_draw_edge(300, -5, 400, 10, 0);   /* trivial reject right */
+    wozcube_fpga_draw_edge(10, 200, 20, 250, 0);   /* trivial reject bottom */
     r = wozcube_fpga_end();
     CHECK(r == WZFPGA_OK, "end r=%d", r);
     CHECK(bank_restored(), "end bank0 restore");
-    CHECK(M.ctrl_n == 5u, "ctrl count %u", M.ctrl_n);
+    CHECK(M.swap_ticks != 0u, "SWAP sets SWAP_PENDING countdown");
+    CHECK(M.ctrl_n == 4u, "ctrl count %u", M.ctrl_n);
     CHECK(M.ctrl_log[0] == (WZFPGA_CTRL_OVERLAY | WZFPGA_CTRL_CLEAR),
           "clear ctrl %02x", M.ctrl_log[0]);
     CHECK(M.ctrl_log[1] == (WZFPGA_CTRL_OVERLAY | WZFPGA_CTRL_DRAW |
@@ -275,22 +313,27 @@ static void backend_cases(void)
           "9bit ctrl %02x", M.ctrl_log[1]);
     CHECK(M.ctrl_log[2] == (WZFPGA_CTRL_OVERLAY | WZFPGA_CTRL_DRAW |
                             WZFPGA_CTRL_X1_HI), "clamp-x1 ctrl %02x", M.ctrl_log[2]);
-    CHECK(M.ctrl_log[4] == (WZFPGA_CTRL_OVERLAY | WZFPGA_CTRL_SWAP),
-          "swap ctrl %02x", M.ctrl_log[4]);
-    CHECK(M.draw_n == 3u, "draw count %u", M.draw_n);
+    CHECK(M.ctrl_log[3] == (WZFPGA_CTRL_OVERLAY | WZFPGA_CTRL_SWAP),
+          "swap ctrl %02x", M.ctrl_log[3]);
+    CHECK(M.draw_n == 2u, "draw count %u", M.draw_n);
     CHECK(M.x_log[0][0] == 0u && M.x_log[0][1] == 10u &&
           M.x_log[0][2] == 23u && M.x_log[0][3] == 20u,
           "9bit low bytes %u %u %u %u", M.x_log[0][0], M.x_log[0][1],
           M.x_log[0][2], M.x_log[0][3]);
     CHECK(M.x_log[1][0] == 0u && M.x_log[1][2] == 23u,
           "clamp crossing %u..%u", M.x_log[1][0], M.x_log[1][2]);
-    CHECK(M.x_log[2][0] == 0u && M.x_log[2][1] == 0u &&
-          M.x_log[2][2] == 0u && M.x_log[2][3] == 0u, "clamp outside to origin");
-    CHECK(overlay_enabled(), "frame leaves overlay on before shutdown");
+    CHECK((M.regs[WZFPGA_REG_CTRL] & WZFPGA_CTRL_OVERLAY) != 0u,
+          "OVERLAY set before shutdown ctrl=%02x", M.regs[WZFPGA_REG_CTRL]);
     wozcube_fpga_shutdown();
     CHECK(!wc_fpga_prepared && bank_restored(), "shutdown");
-    CHECK(!overlay_enabled(), "shutdown clears overlay");
-    CHECK(M.ctrl_zero_writes > 0u, "shutdown wrote CTRL=0");
+    CHECK((M.regs[WZFPGA_REG_CTRL] & WZFPGA_CTRL_OVERLAY) == 0u,
+          "shutdown clears OVERLAY_ENABLE ctrl=%02x", M.regs[WZFPGA_REG_CTRL]);
+    CHECK(M.bank == 0u, "shutdown leaves bank0");
+    CHECK(M.bank_write_n >= 2u &&
+          M.bank_writes[M.bank_write_n - 2u] == WZFPGA_BANK_RASTER &&
+          M.bank_writes[M.bank_write_n - 1u] == WZFPGA_BANK_PASSIVE,
+          "shutdown selects bank2 then restores bank0");
+    CHECK(M.ctrl_log[M.ctrl_n - 1u] == 0u, "shutdown CTRL=0");
 
     /* Synthetic geometry through the backend: width follows discovery. */
     mock_reset(); M.fb_w = 128u; M.fb_h = 120u; M.fb_stride = 16u;
@@ -302,16 +345,18 @@ static void backend_cases(void)
     CHECK(wzViewport(128u, 120u, 1u, 1u) == WZ_OK, "synth viewport");
     M.ctrl_n = 0; M.draw_n = 0;
     wozcube_fpga_begin();
-    wozcube_fpga_draw_edge(200, 200, 300, 300, 0);
+    wozcube_fpga_draw_edge(-20, 50, 200, 50, 0);
+    wozcube_fpga_draw_edge(200, 200, 300, 300, 0); /* trivial reject */
     CHECK(wozcube_fpga_end() == WZFPGA_OK, "synth end");
-    CHECK(M.draw_n == 1u && M.x_log[0][0] == 127u && M.x_log[0][1] == 119u &&
-          M.x_log[0][2] == 127u && M.x_log[0][3] == 119u,
-          "synth clamp %u %u", M.x_log[0][0], M.x_log[0][1]);
+    CHECK(M.draw_n == 1u && M.x_log[0][0] == 0u && M.x_log[0][1] == 50u &&
+          M.x_log[0][2] == 127u && M.x_log[0][3] == 50u,
+          "synth clamp %u %u %u %u", M.x_log[0][0], M.x_log[0][1],
+          M.x_log[0][2], M.x_log[0][3]);
     CHECK((M.ctrl_log[1] & (WZFPGA_CTRL_X0_HI | WZFPGA_CTRL_X1_HI)) == 0u,
           "synth no 9bit %02x", M.ctrl_log[1]);
-    CHECK(overlay_enabled(), "synth overlay on before shutdown");
     wozcube_fpga_shutdown();
-    CHECK(!overlay_enabled() && bank_restored(), "synth shutdown clears overlay");
+    CHECK((M.regs[WZFPGA_REG_CTRL] & WZFPGA_CTRL_OVERLAY) == 0u &&
+          M.bank == 0u, "synth shutdown clears overlay bank0");
 
     /* Forced prepare fails closed with a reason when absent. */
     mock_reset(); M.present = 0;
@@ -322,86 +367,85 @@ static void backend_cases(void)
     CHECK(bank_restored(), "absent prepare bank0");
 }
 
-static void busy_error_cases(void)
+static void protocol_cases(void)
 {
     int r;
 
-    /* FPGA-01: CLEAR leaves the rasterizer BUSY; draw_line must select
-       Bank 2 and poll idle before writing X0/Y0/X1/Y1/COLOR. */
+    /* TEST-01: standalone draw_line from Bank 0 must select Bank 2 and
+     * wait idle before writing X0/Y0/X1/Y1/COLOR. */
     mock_reset();
-    M.clear_busy_polls = 3u;
-    CHECK(wozcube_fpga_prepare() == WZFPGA_OK, "busy prepare");
-    CHECK(wzInit(&wozcube_fpga_backend, NULL, "swap-vblank") == WZ_OK,
-          "busy init");
-    CHECK(wzViewport(280u, 192u, 1u, 1u) == WZ_OK, "busy viewport");
+    CHECK(wozcube_fpga_prepare() == WZFPGA_OK, "protocol prepare");
+    CHECK(M.bank == 0u && wc_fpga_dev.bank == 0u, "protocol starts bank0");
     M.ctrl_n = 0; M.draw_n = 0;
-    wozcube_fpga_begin();
-    CHECK(M.regs[WZFPGA_REG_CTRL] & WZFPGA_CTRL_CLEAR, "busy clear issued");
-    CHECK(M.busy_remaining == 3u, "busy model armed %u", M.busy_remaining);
-    wozcube_fpga_draw_edge(256, 10, 279, 20, 0);
-    CHECK(M.busy_status_reads >= 3u, "busy draw polls %u", M.busy_status_reads);
-    CHECK(M.busy_param_writes == 0u && M.busy_ctrl_writes == 0u,
-          "busy write race %u/%u", M.busy_param_writes, M.busy_ctrl_writes);
-    CHECK(M.bank0_param_writes == 0u, "busy bank0 params %u",
-          M.bank0_param_writes);
-    CHECK(M.draw_n == 1u && M.x_log[0][0] == 0u && M.x_log[0][2] == 23u,
-          "busy draw params n=%u x=%u..%u", M.draw_n, M.x_log[0][0],
-          M.x_log[0][2]);
-    CHECK(wozcube_fpga_end() == WZFPGA_OK, "busy end");
-    CHECK(bank_restored() && overlay_enabled(), "busy end bank0/overlay");
+    r = woz_fpga_draw_line(&wc_fpga_dev, 10, 20, 30, 40, 0x0Fu);
+    CHECK(r == WZFPGA_OK, "standalone draw r=%d", r);
+    CHECK(M.bank == 2u, "standalone draw selected bank2");
+    CHECK(M.draw_n == 1u && M.x_log[0][0] == 10u &&
+          M.x_log[0][1] == 20u && M.x_log[0][2] == 30u &&
+          M.x_log[0][3] == 40u, "standalone draw latched params");
+    CHECK(M.busy_ticks != 0u, "standalone draw sets BUSY countdown");
+    CHECK(M.ctrl_log[0] == (WZFPGA_CTRL_OVERLAY | WZFPGA_CTRL_DRAW),
+          "standalone draw ctrl %02x", M.ctrl_log[0]);
+    r = woz_fpga_end_frame(&wc_fpga_dev);
+    CHECK(r == WZFPGA_OK && bank_restored(), "standalone end r=%d", r);
+    CHECK(M.swap_ticks != 0u, "standalone end sets SWAP_PENDING countdown");
+    r = woz_fpga_begin_frame(&wc_fpga_dev);
+    CHECK(r == WZFPGA_OK, "swap-pending begin r=%d", r);
+    CHECK(M.swap_ticks == 0u, "begin waited out SWAP_PENDING");
+    CHECK(M.ctrl_log[M.ctrl_n - 1u] ==
+              (WZFPGA_CTRL_OVERLAY | WZFPGA_CTRL_CLEAR),
+          "begin clear after swap");
+    r = woz_fpga_end_frame(&wc_fpga_dev);
+    CHECK(r == WZFPGA_OK && bank_restored(), "second end r=%d", r);
     wozcube_fpga_shutdown();
-    CHECK(!overlay_enabled() && bank_restored(),
-          "busy shutdown clears overlay/bank0");
+    CHECK((M.regs[WZFPGA_REG_CTRL] & WZFPGA_CTRL_OVERLAY) == 0u &&
+          M.bank == 0u, "protocol shutdown clears overlay bank0");
 
-    /* FPGA-01 (d->bank != 2): direct draw_line from Bank 0 must select
-       Bank 2 and wait idle before touching parameter registers. */
-    mock_reset();
-    M.clear_busy_polls = 1u;
-    CHECK(wozcube_fpga_prepare() == WZFPGA_OK, "bank0 prepare");
-    wozcube_fpga_begin();
-    woz_fpga_restore_bank0(&wc_fpga_dev);
-    CHECK(M.bank == 0u && bank_restored(), "bank0 forced before draw");
-    M.busy_status_reads = 0; M.busy_param_writes = 0;
-    M.busy_ctrl_writes = 0; M.bank0_param_writes = 0; M.draw_n = 0;
-    r = woz_fpga_draw_line(&wc_fpga_dev, 256, 10, 279, 20, 0x0Fu);
-    CHECK(r == WZFPGA_OK, "bank0 draw r=%d", r);
-    CHECK(M.bank0_param_writes == 0u, "bank0 param writes %u",
-          M.bank0_param_writes);
-    CHECK(M.busy_param_writes == 0u && M.busy_ctrl_writes == 0u,
-          "bank0 busy race %u/%u", M.busy_param_writes,
-          M.busy_ctrl_writes);
-    CHECK(M.busy_status_reads >= 1u, "bank0 busy poll %u",
-          M.busy_status_reads);
-    CHECK(M.draw_n == 1u && M.x_log[0][0] == 0u && M.x_log[0][2] == 23u,
-          "bank0 draw params n=%u x=%u..%u", M.draw_n, M.x_log[0][0],
-          M.x_log[0][2]);
-    CHECK(M.bank == 2u, "bank0 draw left bank2");
-    wozcube_fpga_shutdown();
-    CHECK(!overlay_enabled() && bank_restored(), "bank0 shutdown");
-
-    /* FPGA-01/02 error: STATUS.ERR aborts draw before parameter writes
-       and restores Bank 0; shutdown skips the idle poll when d->error is
-       set but still clears OVERLAY_ENABLE and restores Bank 0. */
+    /* ST_ERR path: STATUS.ERR sets d->error and restores Bank 0; shutdown
+     * skips the idle wait but still selects Bank 2 and clears overlay. */
     mock_reset();
     CHECK(wozcube_fpga_prepare() == WZFPGA_OK, "err prepare");
-    wozcube_fpga_begin();
-    CHECK(overlay_enabled(), "err overlay on");
-    M.status_err = 1u;
-    M.bank0_param_writes = 0; M.busy_param_writes = 0; M.busy_ctrl_writes = 0;
-    r = woz_fpga_draw_line(&wc_fpga_dev, 10, 10, 20, 20, 0x0Fu);
-    CHECK(r == WZFPGA_ERR_STATE, "err draw r=%d", r);
-    CHECK(wc_fpga_dev.error == 1u, "err flag not set");
-    CHECK(M.bank0_param_writes == 0u && M.busy_param_writes == 0u,
-          "err param writes %u/%u", M.bank0_param_writes,
-          M.busy_param_writes);
-    CHECK(bank_restored(), "err draw bank0 restore");
-    M.status_reads_total = 0;
+    M.regs[WZFPGA_REG_CTRL] = WZFPGA_CTRL_OVERLAY;
+    M.err_sticky = 1u;
+    r = woz_fpga_begin_frame(&wc_fpga_dev);
+    CHECK(r == WZFPGA_ERR_STATE && wc_fpga_dev.error == 1u,
+          "ST_ERR begin r=%d err=%u", r, wc_fpga_dev.error);
+    CHECK(bank_restored(), "ST_ERR restores bank0");
+    CHECK(M.ctrl_n == 0u, "ST_ERR writes no CTRL");
     wozcube_fpga_shutdown();
-    CHECK(!overlay_enabled() && M.regs[WZFPGA_REG_CTRL] == 0u,
-          "err shutdown overlay off ctrl=%02x", M.regs[WZFPGA_REG_CTRL]);
-    CHECK(M.status_reads_total == 0u, "err shutdown polled status %u",
-          M.status_reads_total);
-    CHECK(bank_restored(), "err shutdown bank0 restore");
+    CHECK((M.regs[WZFPGA_REG_CTRL] & WZFPGA_CTRL_OVERLAY) == 0u &&
+          M.bank == 0u, "ST_ERR shutdown clears overlay bank0");
+
+    /* Timeout path: BUSY never clears -> WZFPGA_ERR_TIMEOUT. */
+    mock_reset();
+    CHECK(wozcube_fpga_prepare() == WZFPGA_OK, "timeout prepare");
+    M.regs[WZFPGA_REG_CTRL] = WZFPGA_CTRL_OVERLAY;
+    M.busy_forever = 1u;
+    r = woz_fpga_begin_frame(&wc_fpga_dev);
+    CHECK(r == WZFPGA_ERR_TIMEOUT && wc_fpga_dev.error == 1u,
+          "timeout begin r=%d err=%u", r, wc_fpga_dev.error);
+    CHECK(bank_restored(), "timeout restores bank0");
+    CHECK(M.ctrl_n == 0u, "timeout writes no CTRL");
+    M.busy_forever = 0u;
+    wozcube_fpga_shutdown();
+    CHECK((M.regs[WZFPGA_REG_CTRL] & WZFPGA_CTRL_OVERLAY) == 0u &&
+          M.bank == 0u, "timeout shutdown clears overlay bank0");
+
+    /* FPGA-04: init installs SIGINT/SIGTERM stop-flag handlers. */
+    mock_reset();
+    CHECK(wozcube_fpga_prepare() == WZFPGA_OK, "signal prepare");
+    CHECK(wzInit(&wozcube_fpga_backend, NULL, "swap-vblank") == WZ_OK,
+          "signal init");
+    woz_lores_stop_flag = 0;
+    CHECK(!wozcube_lores_stop_requested(), "fpga stop flag clear after init");
+    CHECK(raise(SIGINT) == 0, "raise SIGINT fpga");
+    CHECK(wozcube_lores_stop_requested(), "fpga SIGINT sets stop flag");
+    woz_lores_stop_flag = 0;
+    CHECK(raise(SIGTERM) == 0, "raise SIGTERM fpga");
+    CHECK(wozcube_lores_stop_requested(), "fpga SIGTERM sets stop flag");
+    woz_lores_stop_flag = 0;
+    wozcube_fpga_shutdown();
+    CHECK(!wc_fpga_prepared, "signal shutdown");
 }
 
 /* Mesh command-stream parity: CPU geometry through the real facade into
@@ -484,7 +528,6 @@ static void mesh_one(int mi)
         (void)wzFreeMesh(h);
         wozcube_fpga_shutdown();
         CHECK(bank_restored(), "mesh%d bank0 restore", mi);
-        CHECK(!overlay_enabled(), "mesh%d shutdown overlay off", mi);
     }
 }
 
@@ -492,10 +535,12 @@ int main(void)
 {
     probe_cases();
     backend_cases();
-    busy_error_cases();
+    protocol_cases();
     mesh_one(0); /* cube */
     mesh_one(2); /* torus32 */
     mesh_one(3); /* mesh64 */
+    CHECK(g_mock_violations == 0u, "mock protocol violations %u",
+          g_mock_violations);
     printf("WOZCUBE_FPGA_HOST checks=%lu failures=%d\n", g_checks, g_fail);
     if (g_fail) { printf("WOZCUBE_FPGA_HOST FAIL\n"); return 1; }
     printf("WOZCUBE_FPGA_HOST PASS\n");
