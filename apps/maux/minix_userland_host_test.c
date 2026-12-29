@@ -289,7 +289,7 @@ static void test_lsx(void)
     struct lsx_opts o;
     int first;
     char perm[11];
-    char date[17];
+    char date[13];
     char name[32];
     char *l1[] = { "lsx", "-la", 0 };
     char *l2[] = { "lsx", "-lRni1d", "/x", 0 };
@@ -323,16 +323,16 @@ static void test_lsx(void)
     lsx_perm_string(0060660, perm);
     check(strcmp(perm, "brw-rw----") == 0, "lsx perm block device-ish bits");
 
-    lsx_format_date(0UL, date);
-    check(strcmp(date, "----------------") == 0, "lsx date zero renders dashes");
-    lsx_format_date(1796828640UL, date);
-    check(strcmp(date, "2026-12-09 15:04") == 0, "lsx date 2026-12-09 15:04");
-    lsx_format_date(951868740UL, date);
-    check(strcmp(date, "2000-02-29 23:59") == 0, "lsx date leap day 2000");
-    lsx_format_date(1709210040UL, date);
-    check(strcmp(date, "2024-02-29 12:34") == 0, "lsx date leap day 2024");
-    lsx_format_date(60UL, date);
-    check(strcmp(date, "1970-01-01 00:01") == 0, "lsx date epoch+60s");
+    lsx_format_date(0UL, 1796828700UL, date);
+    check(strcmp(date, "------------") == 0, "lsx date zero renders dashes");
+    lsx_format_date(1796828640UL, 1796828700UL, date);
+    check(strcmp(date, "Dec  9 15:04") == 0, "lsx date recent 12-char");
+    lsx_format_date(951868740UL, 0, date);
+    check(strcmp(date, "Feb 29  2000") == 0, "lsx date leap day 2000");
+    lsx_format_date(1709210040UL, 1709210100UL, date);
+    check(strcmp(date, "Feb 29 12:34") == 0, "lsx date leap day 2024");
+    lsx_format_date(60UL, 0, date);
+    check(strcmp(date, "Jan  1  1970") == 0, "lsx date epoch+60s");
 
     lsx_sort_names(sorted, 4);
     check(strcmp(sorted[0], "10") == 0 && strcmp(sorted[1], "Apple") == 0 &&

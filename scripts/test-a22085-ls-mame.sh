@@ -98,6 +98,23 @@ def check(ok, what):
     print('  %s %s' % ('ok  ' if ok else 'FAIL', what))
     fails += 0 if ok else 1
 check('A22085-DONE' in log, 'guest script reached A22085-DONE')
+
+def normalize_ls(text):
+    rows = []
+    pat = re.compile(
+        r'^(?:(\d+|\?)\s+)?([-dlbcps][rwxsStT-]{9})\s+(\d+)\s+(\S+)\s+(\S+)\s+(\d+)\s+'
+        r'((?:[A-Z][a-z]{2} [ 0-9]\d (?:[0-9]{2}:[0-9]{2}| \d{4}))|'
+        r'(?:\d{4}-\d{2}-\d{2} \d{2}:\d{2})|-{16}|-{12})\s+(.*)$')
+    for line in text.splitlines():
+        m = pat.match(line)
+        if m:
+            ino, mode, nlink, user, group, size, date, name = m.groups()
+            kind = '<NO_DATE>' if set(date.replace(' ', '')) == {'-'} else '<DATE>'
+            rows.append((ino or '', mode, nlink, user, group, size, kind, name))
+        else:
+            rows.append(line)
+    return rows
+
 rows = {}
 for m in re.finditer(r'ROW (\S+)\n(.*?)(?=ROW |A22085-DONE)', log, re.S):
     t = dict(re.findall(r'(?m)^(real|user|sys) +([0-9.]+)', m.group(2)))
@@ -108,6 +125,7 @@ pairs = [('root', 'ls /'), ('al-root', 'ls -al /'), ('an-root', 'ls -an /'),
          ('ops', 'ls -l /etc/passwd /nope /etc /tmp')]
 files = {'root': 'root', 'al-root': 'al', 'an-root': 'an', 'bin': 'bin',
          '1-bin': '1bin', 'ld': 'ld', 'ops': 'ops'}
+long_keys = {'al-root', 'an-root', 'ld', 'ops'}
 print('%-36s %20s %20s' % ('command', 'base real/user/sys', 'head real/user/sys'))
 for key, label in pairs:
     b = rows.get('base-ls-' + key, {}); h = rows.get('head-ls-' + key, {})
@@ -115,8 +133,12 @@ for key, label in pairs:
     print('%-36s %20s %20s' % (label, fmt(b), fmt(h)))
     check(all(k in b and k in h for k in ('real', 'user', 'sys')), 'timed both: ' + label)
     ob, oh = txt('o-base-' + files[key]), txt('o-head-' + files[key])
-    check(ob == oh and (ob != '' or key in ('ld', 'ops')),
-          'stdout byte-identical base vs head: %s (%d B)' % (label, len(oh)))
+    if key in long_keys:
+        check(normalize_ls(ob) == normalize_ls(oh) and (ob != '' or key in ('ld', 'ops')),
+              'stdout same long fields base vs head (A2-4194 format): %s (%d B)' % (label, len(oh)))
+    else:
+        check(ob == oh and (ob != '' or key in ('ld', 'ops')),
+              'stdout byte-identical base vs head: %s (%d B)' % (label, len(oh)))
 check(log.count("cannot access '/nope'") == 4,
       "missing operand diagnosed by both binaries in both rows")
 print('test-a22085-ls: %s' % ('PASS' if not fails else 'FAIL (%d)' % fails))

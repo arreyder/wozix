@@ -18,7 +18,9 @@
  *   sibling directory (the A2-1841 cells[].name aliasing regression).
  *   -l  long format: type+perms (incl. s/S/t/T), nlink, owner/group
  *       (names via /etc/passwd+/etc/group, numeric with -n or on lookup
- *       miss), size, fixed "YYYY-MM-DD HH:MM" mtime, name, and
+ *       miss), right-aligned nlink/size (fixed min widths 2/6),
+ *       padded user/group (min 4), 12-char "Mon DD HH:MM" or
+ *       "Mon DD  YYYY" mtime, name, and
  *       "-> target" for symlinks (omitted when readlink is ENOSYS).
  *   -a  include dot entries (and . / ..)   -i  inode number ('?' when
  *       stat carries none — the SDK zeroes st_ino today)
@@ -42,6 +44,7 @@
 #include <grp.h>
 #include <pwd.h>
 #include <stdlib.h>
+#include <time.h>
 #include "tinyfmt.h"
 
 #include "lsx_core.h"
@@ -195,6 +198,8 @@ static int lsx_tz_loaded;       /* A2-2085: loaded on the first dated -l line */
 static int color_on;   /* A2-1470: resolved --color gate */
 static int lx_multi;   /* A2-1841: resolved layout mode */
 static int lx_width;   /* A2-1841: resolved $COLUMNS width */
+static long lx_now;    /* A2-4194: SYS_CLOCK/time() read once per run */
+static int lx_now_loaded;
 static int rc;
 static int operand_count;
 
@@ -243,7 +248,18 @@ __attribute__((noinline)) static void lx_diag(const char *what, const char *path
     rc = 1;
 }
 
-static void print_owner(unsigned long id, int is_group)
+/* A2-1841: decimal digit count for the -i cell width. */
+static __attribute__((always_inline)) inline unsigned lx_digits(unsigned long v)
+{
+    unsigned n = 1;
+    while (v >= 10UL) {
+        v /= 10UL;
+        n++;
+    }
+    return n;
+}
+
+__attribute__((noinline)) static void print_owner(unsigned long id, int is_group)
 {
     if (!opts.numeric) {
         struct lsx_idtab *t = is_group ? &gr_tab : &pw_tab;
@@ -267,15 +283,52 @@ static void print_owner(unsigned long id, int is_group)
     lx_u(id);
 }
 
-/* A2-1841: decimal digit count for the -i cell width. */
-static unsigned lx_digits(unsigned long v)
+/* A2-4194: read the current UTC epoch once per run.  On the target use
+ * SYS_CLOCK 7 + the already-linked maux_prodos_time() so adding the clock
+ * pulls no extra low-RAM libc code; host builds use libc time(). */
+LSX_LC static long lx_now_secs(void)
 {
-    unsigned n = 1;
-    while (v >= 10UL) {
-        v /= 10UL;
+#ifdef __mos__
+    unsigned char c[4];
+    void *parm[1];
+    extern unsigned long maux_prodos_time(unsigned date, unsigned time);
+    parm[0] = c;
+    if (maux_syscall(7, parm) != 0)
+        return 0;
+    return (long)maux_prodos_time((unsigned)(c[0] | (c[1] << 8)),
+                                  (unsigned)(c[2] | (c[3] << 8)));
+#else
+    return (long)time((time_t *)0);
+#endif
+}
+
+/* A2-4194: right-align a number to a fixed minimum width. */
+LSX_LC static void print_right(unsigned long v, unsigned minw)
+{
+    unsigned n = lx_digits(v);
+    while (n < minw) {
+        lx_ch(' ');
         n++;
     }
-    return n;
+    lx_u(v);
+}
+
+/* A2-4194: print owner/group then pad left-aligned to min width 4. */
+LSX_LC static void print_owner_pad(unsigned long id, int is_group)
+{
+    unsigned n;
+    print_owner(id, is_group);
+    if (opts.numeric) {
+        n = lx_digits(id);
+    } else {
+        const struct lsx_idtab *t = is_group ? &gr_tab : &pw_tab;
+        const char *nm = lsx_idtab_get(t, id);
+        n = nm ? (unsigned)strlen(nm) : lx_digits(id);
+    }
+    while (n < 4) {
+        lx_ch(' ');
+        n++;
+    }
 }
 
 /* Color/recurse class from a stat mode (the A2-704 rules). */
@@ -398,24 +451,24 @@ LSX_LC static void print_entry(const char *display, const struct stat *st,
     }
     if (opts.long_fmt) {
         char perm[11];
-        char date[17];
+        char date[13];
         lsx_perm_string((unsigned)st->st_mode, perm);
         lx_str(perm);
         lx_ch(' ');
-        lx_u((unsigned long)st->st_nlink);
+        print_right((unsigned long)st->st_nlink, 2);
         lx_ch(' ');
-        print_owner((unsigned long)st->st_uid, 0);
+        print_owner_pad((unsigned long)st->st_uid, 0);
         lx_ch(' ');
-        print_owner((unsigned long)st->st_gid, 1);
+        print_owner_pad((unsigned long)st->st_gid, 1);
         lx_ch(' ');
-        lx_u((unsigned long)st->st_size);
+        print_right((unsigned long)st->st_size, 6);
         lx_ch(' ');
         /* A2-1775: cache the formatted minute — listing entries cluster
          * within the same minute, and the civil-date conversion is the
          * per-entry hot spot once output is batched. */
         {
             static unsigned long last_min = (unsigned long)-1;
-            static char last_date[17];
+            static char last_date[12];
             unsigned long minute = (unsigned long)st->st_mtime / 60UL;
             if (minute != last_min) {
                 long off = 0;
@@ -429,13 +482,18 @@ LSX_LC static void print_entry(const char *display, const struct stat *st,
                         maux_tz_load(&lsx_tz, 0, 0);
                         lsx_tz_loaded = 1;
                     }
+                    if (!lx_now_loaded) {
+                        lx_now = lx_now_secs();
+                        lx_now_loaded = 1;
+                    }
                     off = maux_tz_offset(&lsx_tz, (long)st->st_mtime);
                 }
-                lsx_format_date_off((long)st->st_mtime, off, date); /* A2-1637 */
-                memcpy(last_date, date, sizeof last_date);
+                lsx_format_date_off((long)st->st_mtime, off, lx_now, date);
+                memcpy(last_date, date, 12);
                 last_min = minute;
             } else {
-                memcpy(date, last_date, sizeof date);
+                memcpy(date, last_date, 12);
+                date[12] = '\0';
             }
         }
         lx_str(date);

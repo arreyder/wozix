@@ -156,7 +156,8 @@ def main():
         note("the clock starts unset (refused at capture %d) and settime set it (capture %d)"
              % (i_noclk, i_set))
         ok("the clock: refused with no clock, then 2026-12-11 19:30 after settime")
-    if first(r"/root/a2913-clock") is not None and first(r"2026-12-11 19:3\d") is not None:
+    if first(r"/root/a2913-clock") is not None and first(
+            r"(?:2026-12-11 19:3\d|Dec 11 19:3\d)") is not None:
         ok("ls -l stamped the new file with the set clock")
     else:
         bad("ls -l did not stamp /root/a2913-clock with the set clock")

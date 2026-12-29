@@ -157,9 +157,10 @@ print("plain_eq_one=" + ("1" if plain == one else "0"),
 lrows = [ln for ln in longf.splitlines() if ln.strip()]
 # The image carries no file dates (a2minix staging sets no mtime and the
 # emulated //e has no clock driver), so the date column is the documented
-# 16-dash "no date" form; accept a real stamp too if one ever appears.
+# 12-dash "no date" form; accept old or new real stamps too if one appears.
 pat = re.compile(r'^[-dl][rwxsStT-]{9}\s+\d+\s+\S+\s+\S+\s+\d+\s+'
-                 r'(?:-{16}|\d{4}-\d{2}-\d{2} \d{2}:\d{2}) ')
+                 r'(?:-{12}|-{16}|\d{4}-\d{2}-\d{2} \d{2}:\d{2}|'
+                 r'[A-Z][a-z]{2} [ 0-9]\d (?:[0-9]{2}:[0-9]{2}| \d{4})) ')
 print("long_lines=%d long_pat=" % len(lrows) +
       ("1" if all(pat.match(r) for r in lrows) else "0"))
 ok = (len(ftok) == len(want) and multi and width_ok and

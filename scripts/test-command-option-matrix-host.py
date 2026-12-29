@@ -227,18 +227,20 @@ def build_sbase(s, tmp):
 
 
 def ls_rows(text, long_numeric=False):
+    # A2-4194: the date field is 12 chars ("Mon DD HH:MM" or
+    # "Mon DD  YYYY") or 12 dashes.  Comparing against GNU ls with a
+    # matching --time-style keeps both sides at nine split fields:
+    # mode nlink uid gid size month day time/year name.
     rows = []
     for line in text.splitlines():
         if line.startswith("total "):
             continue
-        parts = line.split(None, 7)
-        if long_numeric and len(parts) >= 8:
-            mode, nlink, uid, gid, size, date, tm, name = parts[:8]
-            rows.append((mode, nlink, uid, gid, size, date, tm, name))
-        elif len(parts) >= 7:
-            mode, nlink, uid, gid, size, date, tm = parts[:7]
-            name = line.split(None, 7)[7] if len(parts) >= 8 else ""
-            rows.append((mode, nlink, uid, gid, size, date, tm, name))
+        parts = line.split(None, 8)
+        if len(parts) >= 9:
+            mode, nlink, uid, gid, size, mon, day, tm, name = parts[:9]
+            rows.append((mode, nlink, uid, gid, size, mon, day, tm, name))
+        else:
+            rows.append(tuple(parts))
     return rows
 
 
@@ -267,8 +269,9 @@ def check_ls(m, tmp, tools):
              (r.returncode, out_text(r)), "dot entries match GNU ls -a")
 
     # -l: compare parsed long fields against GNU ls -ln (maux omits the
-    # `total` line, a documented formatting difference; dates fixed ISO).
-    g, r = both(["-l", "d"], ["-ln", "--time-style=+%Y-%m-%d %H:%M",
+    # `total` line, a documented formatting difference; dates use the
+    # A2-4194 12-char recent format, so ask GNU for the same fields).
+    g, r = both(["-l", "d"], ["-ln", "--time-style=+%b %e %H:%M",
                              "--quoting-style=literal", "d"])
     def strip_ids(rows):
         return [row[:2] + row[4:] for row in rows]
@@ -283,7 +286,7 @@ def check_ls(m, tmp, tools):
              "long fields match GNU ls -ln (total line omitted)")
 
     g, r = both(["-al", "d"],
-                ["-aln", "--time-style=+%Y-%m-%d %H:%M",
+                ["-aln", "--time-style=+%b %e %H:%M",
                  "--quoting-style=literal", "d"])
     m.expect("ls", "-al", g.returncode == 0 and
              strip_ids(ls_rows(g.stdout.decode(), True)) ==
@@ -292,13 +295,13 @@ def check_ls(m, tmp, tools):
 
     # -ln works; -an is a known gap because lsx -n does not imply -l.
     g, r = both(["-ln", "d"],
-                ["-ln", "--time-style=+%Y-%m-%d %H:%M",
+                ["-ln", "--time-style=+%b %e %H:%M",
                  "--quoting-style=literal", "d"])
     m.expect("ls", "-ln", g.returncode == 0 and
              ls_rows(g.stdout.decode(), True) ==
              ls_rows(r.stdout.decode(), True), "numeric long fields match")
     g, r = both(["-an", "d"],
-                ["-an", "--time-style=+%Y-%m-%d %H:%M",
+                ["-an", "--time-style=+%b %e %H:%M",
                  "--quoting-style=literal", "d"])
     gr = ls_rows(g.stdout.decode(), True)
     m.expect("ls", "-an", g.returncode == 0 and bool(gr) and

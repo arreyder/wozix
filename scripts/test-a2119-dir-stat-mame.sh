@@ -180,7 +180,10 @@ def ld_map(name):
     for ln in txt(name).splitlines():
         f = ln.split()
         if len(f) >= 7:
-            r[f[-1]] = f[:-1]          # fields before the name
+            # A2-4194 changes the date field to 12 chars and pads owner/
+            # group, so compare mode/nlink/user/group/size (first 5 fields)
+            # and ignore the date tokens; name is the last field.
+            r[f[-1]] = f[:5]
     return r
 bl, hl = ld_map('o-base-ld'), ld_map('o-head-ld')
 check(set(bl) == set(hl), 'ls -ld: same operands')
@@ -200,7 +203,7 @@ def al_rows(name):
     for ln in txt(name).splitlines():
         f = ln.split()
         if len(f) >= 7:
-            r[f[-1]] = f[:-1]
+            r[f[-1]] = f[:5]
     return r
 ba, ha = al_rows('o-base-al'), al_rows('o-head-al')
 check(set(ba) == set(ha), 'ls -al /: same entry set (%d)' % len(ha))
@@ -215,7 +218,17 @@ check(ba['mnt'][4] == '512', 'ls -al /: base mnt size == 512 (legacy listing)')
 check(all(ba[p] == ha[p] for p in ha if p not in ('bin', 'mnt')),
       'ls -al /: every other line identical')
 check(txt('o-base-ls') == txt('o-head-ls'), 'ls / byte-identical (%d B)' % len(txt('o-head-ls')))
-check(txt('o-base-lbin') == txt('o-head-lbin'), 'ls -l /bin byte-identical (%d B)' % len(txt('o-head-lbin')))
+def long_fields(name):
+    out = []
+    for ln in txt(name).splitlines():
+        f = ln.split()
+        if len(f) >= 7:
+            out.append((f[0], f[1], f[2], f[3], f[4], f[-1]))
+        else:
+            out.append(tuple(f))
+    return out
+check(long_fields('o-base-lbin') == long_fields('o-head-lbin'),
+      'ls -l /bin same fields (A2-4194 date format/alignment changed)')
 check(txt('o-base-du') == txt('o-head-du'), 'du /bin byte-identical',
       txt('o-head-du').strip().replace('\n', '; '))
 

@@ -166,11 +166,11 @@ check() {
     grep -q '^A21637-DATEFMT2-RC=0' "$log" || bad "final date rc"
     # The two ls -l stamps are the same file in CST and in +02:00: 7 h apart.
     local l1 l2 t1 t2
-    l1=$(grep -E '^[-rwx].* [0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2} /root/tzfile$' "$log" | sed -n 1p)
-    l2=$(grep -E '^[-rwx].* [0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2} /root/tzfile$' "$log" | sed -n 2p)
+    l1=$(grep -E '^[-rwx].* Jun 15 [0-9]{2}:[0-9]{2} /root/tzfile$' "$log" | sed -n 1p)
+    l2=$(grep -E '^[-rwx].* Jun 15 [0-9]{2}:[0-9]{2} /root/tzfile$' "$log" | sed -n 2p)
     if [ -n "$l1" ] && [ -n "$l2" ]; then
-        t1=$(date -d "$(printf '%s\n' "$l1" | grep -oE '[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}')" +%s)
-        t2=$(date -d "$(printf '%s\n' "$l2" | grep -oE '[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}')" +%s)
+        t1=$(date -d "2026 $(printf '%s\n' "$l1" | grep -oE 'Jun 15 [0-9]{2}:[0-9]{2}')" +%s)
+        t2=$(date -d "2026 $(printf '%s\n' "$l2" | grep -oE 'Jun 15 [0-9]{2}:[0-9]{2}')" +%s)
         if [ $((t2 - t1)) -eq 25200 ]; then
             mklog "ls -l stamp shifts by 7 h between CST and +02:00 ($l1 / $l2)"
         else

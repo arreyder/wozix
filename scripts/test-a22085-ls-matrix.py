@@ -8,7 +8,9 @@ and base, then:
   * runs every option combination below against every operand set below
     (with a fixed pipe stdout, TERM unset, NO_COLOR unset, COLUMNS=80, and
     four TZ settings) and requires head == base byte-for-byte on stdout,
-    stderr and the exit code; when -n is present without -l (-n, -an), the
+    stderr and the exit code for all non-long modes; -l/-al/-n/-an long
+    output is compared field-for-field (A2-4194 deliberately changes its
+    date/alignment format); when -n is present without -l (-n, -an), the
     old base is invoked with -l added because POSIX ls -n implies -l;
   * checks a handful of absolute expectations (no regressions hidden by a
     shared bug): -1 order is bytewise, missing operands exit 1 with the
@@ -150,6 +152,38 @@ def operand_sets(d):
     ]
 
 
+LONG_LINE_RE = re.compile(
+    r'^(?:(\d+|\?)\s+)?([-dlbcps][rwxsStT-]{9})\s+(\d+)\s+(\S+)\s+(\S+)\s+(\d+)\s+'
+    r'((?:[A-Z][a-z]{2} [ 0-9]\d (?:[0-9]{2}:[0-9]{2}| \d{4}))|'
+    r'(?:\d{4}-\d{2}-\d{2} \d{2}:\d{2})|-{16}|-{12})\s+(.*)$')
+
+
+def has_long(opt):
+    for tok in opt.split():
+        if tok == '--':
+            break
+        if tok.startswith('-') and not tok.startswith('--') and (
+                'l' in tok[1:] or 'n' in tok[1:]):
+            return True
+    return False
+
+
+def normalize_long(text):
+    """Compare long-listing semantics across the old 16-char and new
+    12-char A2-4194 formats: ignore field padding and date rendering, but
+    keep mode/nlink/owner/group/size/name and dated-vs-unset distinction."""
+    rows = []
+    for line in text.splitlines():
+        m = LONG_LINE_RE.match(line)
+        if m:
+            ino, mode, nlink, user, group, size, date, name = m.groups()
+            kind = '<NO_DATE>' if set(date.replace(' ', '')) == {'-'} else '<DATE>'
+            rows.append((ino or '', mode, nlink, user, group, size, kind, name))
+        else:
+            rows.append(line)
+    return rows
+
+
 def base_opt_for(opt):
     """Old base predates POSIX -n implying -l; add -l when -n lacks it."""
     tokens = opt.split()
@@ -198,7 +232,12 @@ def main():
             what = f"TZ={tz} ls {' '.join(argv)}"
             check(rb.returncode == rh.returncode, what + ": rc",
                   f"{rb.returncode} vs {rh.returncode}")
-            check(rb.stdout == rh.stdout, what + ": stdout",
+            if has_long(opt):
+                same_out = (normalize_long(rb.stdout.decode("latin-1")) ==
+                            normalize_long(rh.stdout.decode("latin-1")))
+            else:
+                same_out = rb.stdout == rh.stdout
+            check(same_out, what + ": stdout",
                   f"\nbase={rb.stdout[:300]!r}\nhead={rh.stdout[:300]!r}")
             check(rb.stderr == rh.stderr, what + ": stderr",
                   f"\nbase={rb.stderr[:300]!r}\nhead={rh.stderr[:300]!r}")

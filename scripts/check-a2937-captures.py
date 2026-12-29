@@ -209,7 +209,7 @@ def main():
     i_noclk = first(r"^date: no valid clock reading$")
     i_set = first(r"^2026-12-12 20:00$")
     i_s14 = idx.get("s14")
-    i_stamp = first(r"^.*2026-12-12 20:0\d.*a2937-clock$")
+    i_stamp = first(r"^.*(?:2026-12-12 20:0\d|Dec 12 20:0\d).*a2937-clock$")
     if i_noclk is None or i_set is None or i_s14 is None:
         sc.check(False, "the clock: refused unset, then set",
                  "noclk=%s set=%s s14=%s" % (i_noclk, i_set, i_s14))

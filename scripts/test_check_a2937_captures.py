@@ -98,7 +98,7 @@ def build(dirname):
     tr.append("S14\n")
     tr.append("2026-12-12 20:00\n")
     tr.append("S15\n")
-    tr.append("-rw-r--r-- 1 root root 11 2026-12-12 20:00 /root/a2937-clock\n")
+    tr.append("-rw-r--r--  1 root root     11 Dec 12 20:00 /root/a2937-clock\n")
     tr.append("S16\n")
     tr.append("TMPLEFT=0\n")
     tr.append("A2937-PART1-DONE\n")

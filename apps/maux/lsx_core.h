@@ -141,25 +141,34 @@ static void lsx_put2(char *p, unsigned v)
     p[1] = (char)('0' + (int)(v % 10u));
 }
 
-/* Fixed 16-char date "YYYY-MM-DD HH:MM" from epoch seconds and a zone
- * offset in seconds east of UTC (A2-1637).  The SDK's st_mtime is UTC
- * epoch (the kernel RTC is UTC; ProDOS keeps no zone), so `-l` shifts by
- * maux_tz_offset before decomposing.  t==0 (no date carried through
- * stat/GFI) renders as 16 dashes.  Civil-from-days algorithm (Hinnant),
- * floor-divided for pre-1970. */
-void lsx_format_date_off(long t, long off, char out[17])
+/* A2-4194: succinct 12-char POSIX date for -l.  A valid mtime within
+ * ~180 days past of `now` (and not in the future) renders "Mon DD HH:MM";
+ * older/future mtime (or clock unavailable, now <= 0) renders
+ * "Mon DD  YYYY"; t == 0 (no date carried through stat/GFI) renders 12
+ * dashes.  `off` is seconds east of UTC; `t` and `now` are UTC epoch
+ * seconds.  Civil-from-days algorithm (Hinnant), floor-divided pre-1970. */
+void lsx_format_date_off(long t, long off, long now, char out[13])
 {
+#ifdef LSX_USE_LC
+#define LSX_LC_RO __attribute__((section(".lc.rodata")))
+#else
+#define LSX_LC_RO
+#endif
+    static const char mons[] LSX_LC_RO =
+        "JanFebMarAprMayJunJulAugSepOctNovDec";
     long lt, days, secs, z, era, doe, yoe, y, doy, mp, d, m;
     unsigned hh, mm;
     char *p = out;
-    int i;
+    int i, recent = 0;
 
     if (t == 0) {
-        for (i = 0; i < 16; i++)
+        for (i = 0; i < 12; i++)
             out[i] = '-';
-        out[16] = '\0';
+        out[12] = '\0';
         return;
     }
+    if (now > 0 && t > 0 && t <= now && t >= now - 15552000L)
+        recent = 1;
     lt = t + off;
     days = lt / 86400L;
     secs = lt % 86400L;
@@ -179,26 +188,35 @@ void lsx_format_date_off(long t, long off, char out[17])
     d = doy - (153 * mp + 2) / 5 + 1;
     m = mp < 10 ? mp + 3 : mp - 9;
     y += (m <= 2);
-    /* year, zero-padded to 4 (years outside 0..9999 lose high digits) */
-    p[0] = (char)('0' + (int)((y / 1000) % 10));
-    p[1] = (char)('0' + (int)((y / 100) % 10));
-    p[2] = (char)('0' + (int)((y / 10) % 10));
-    p[3] = (char)('0' + (int)(y % 10));
-    p[4] = '-';
-    lsx_put2(p + 5, (unsigned)m);
-    p[7] = '-';
-    lsx_put2(p + 8, (unsigned)d);
-    p[10] = ' ';
-    lsx_put2(p + 11, hh);
-    p[13] = ':';
-    lsx_put2(p + 14, mm);
-    out[16] = '\0';
+    i = (int)(m - 1) * 3;
+    p[0] = mons[i];
+    p[1] = mons[i + 1];
+    p[2] = mons[i + 2];
+    p[3] = ' ';
+    if (d < 10) {
+        p[4] = ' ';
+        p[5] = (char)('0' + (int)d);
+    } else {
+        lsx_put2(p + 4, (unsigned)d);
+    }
+    if (recent) {
+        p[6] = ' ';
+        lsx_put2(p + 7, hh);
+        p[9] = ':';
+        lsx_put2(p + 10, mm);
+    } else {
+        p[6] = ' ';
+        p[7] = ' ';
+        lsx_put2(p + 8, (unsigned)((y / 100) % 100));
+        lsx_put2(p + 10, (unsigned)(y % 100));
+    }
+    out[12] = '\0';
 }
 
-/* The pre-A2-1637 call: UTC decomposition (off 0). */
-void lsx_format_date(unsigned long t, char out[17])
+/* UTC decomposition (off 0) with an explicit current time. */
+void lsx_format_date(long t, long now, char out[13])
 {
-    lsx_format_date_off((long)t, 0, out);
+    lsx_format_date_off(t, 0, now, out);
 }
 
 /* Bounded insertion sort by bytewise name order (names are short; the
@@ -453,7 +471,7 @@ void lsx_idtab_load(struct lsx_idtab *t, const char *text, int len)
 }
 
 /* The cached name for id, or NULL when the table has none. */
-const char *lsx_idtab_get(const struct lsx_idtab *t, unsigned long id)
+static __attribute__((unused, always_inline)) inline const char *lsx_idtab_get(const struct lsx_idtab *t, unsigned long id)
 {
     int i;
     if (!t || !t->loaded)

@@ -139,11 +139,11 @@ check(has(r'^now:           2026-06-15 07:\d\d:00 CDT \(UTC-05:00\)$'),
       'tzset now line is local (CDT)', lines)
 check(has(r'^2026-06-15 07:\d\d CDT$'), 'date prints local time + abbreviation', lines)
 check(has(r'^2026-06-15_07:\d\d_CDT_-0500$'), 'date +FORMAT %Z %z', lines)
-check(has(r'^[-rwx].* 2026-06-15 07:\d\d /root/tzfile$'),
+check(has(r'^[-rwx].* Jun 15 07:\d\d /root/tzfile$'),
       'ls -l stamp is local (CST6CDT)', lines)
 check(has(r'^12:\d\d_UTC$'), 'tzset UTC brings the default back', lines)
 check(has(r'^14:\d\d_UTC$'), 'TZ=+02:00 env override (bare offset is east)', lines)
-check(has(r'^[-rwx].* 2026-06-15 14:\d\d /root/tzfile$'),
+check(has(r'^[-rwx].* Jun 15 14:\d\d /root/tzfile$'),
       'ls -l stamp follows the env override', lines)
 check(has(r'^12:\d\d_UTC$'), 'empty TZ falls back to /etc/timezone', lines)
 check('A21637-TZSET-BAD-RC=2' in log, 'tzset rejects an invalid spec (exit 2)', lines)
@@ -152,11 +152,11 @@ check('A21637-DATE-H-RC=0' in log, 'date -h exits 0', lines)
 check(has(r'^2026-06-15_12:\d\d_UTC_\+0000$'),
       'the invalid spec did not change the zone', lines)
 
-stamps = re.findall(r'^[-rwx].* (\d{4}-\d{2}-\d{2} \d{2}:\d{2}) /root/tzfile$', log, re.M)
+stamps = re.findall(r'^[-rwx].* (Jun 15 \d{2}:\d{2}) /root/tzfile$', log, re.M)
 if len(stamps) == 2:
     import datetime
-    a = datetime.datetime.strptime(stamps[0], '%Y-%m-%d %H:%M')
-    b = datetime.datetime.strptime(stamps[1], '%Y-%m-%d %H:%M')
+    a = datetime.datetime.strptime('2026 ' + stamps[0], '%Y %b %d %H:%M')
+    b = datetime.datetime.strptime('2026 ' + stamps[1], '%Y %b %d %H:%M')
     check((b - a).total_seconds() == 25200,
           'ls -l stamp shifts by 7 h between CST and +02:00 (%s / %s)'
           % (stamps[0], stamps[1]), lines)

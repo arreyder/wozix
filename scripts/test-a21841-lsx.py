@@ -4,8 +4,10 @@
 Builds the head tool (plain, ASan/UBSan, and an lstat-counting variant) and
 the base tool from 681d2b58, then checks:
 
-  * base/head byte parity for every one-per-line mode (-1/-l/-i/-a/-R and
-    the plain pipe default): the feature must not change them;
+  * base/head byte parity for the one-per-line modes A2-4194 did not
+    change (plain/-1/-i/-a/-R/-d); -l/-al deliberately changes to the
+    12-char POSIX date and fixed-min-width alignment, covered by focused
+    A2-4194 exact-output assertions below;
   * A2-1857: head-only exact expected output for nested -R fixtures (a
     nested subdir with many entries followed by a sibling dir, plus
     multi-level nesting), which the A2-1841 cells[] aliasing regression
@@ -322,8 +324,7 @@ def main():
     # ---- 1) base/head byte parity for one-per-line modes ----------------
     print("== base/head parity (pipe) ==")
     parity_cases = [
-        [], ["-1"], ["-l"], ["-i"], ["-a"], ["-R"], ["-a", "-R"],
-        ["-l", "-a"], ["-d"],
+        [], ["-1"], ["-i"], ["-a"], ["-R"], ["-a", "-R"], ["-d"],
     ]
     for args in parity_cases:
         r1 = run([base] + args + [many], env=clean_env())
@@ -331,7 +332,7 @@ def main():
         same = (r1.stdout == r2.stdout and r1.returncode == r2.returncode)
         check(same, f"base/head identical: lsx {' '.join(args) or '(plain)'}")
     for args in ([many + "/a"], [many + "/d2", many + "/a"],
-                 ["-l", many + "/lnk"], ["-i", many + "/a"]):
+                 ["-i", many + "/a"]):
         r1 = run([base] + args, env=clean_env())
         r2 = run([head] + args, env=clean_env())
         check(r1.stdout == r2.stdout and r1.returncode == r2.returncode,
@@ -346,6 +347,120 @@ def main():
           == r_1.stdout, "lsx -C -1 == lsx -1 (last wins)")
     check(run([head, "-1", "-C", many], env=clean_env(COLUMNS="40")).stdout
           == r_c.stdout, "lsx -1 -C == lsx -C (last wins)")
+
+    # ---- 1a) A2-4194 lean 12-char date + fixed-min-width alignment ------
+    print("== A2-4194 long format + 12-char date ==")
+    fmt_dir = os.path.join(FIX, "lsfmt")
+    shutil.rmtree(fmt_dir, ignore_errors=True)
+    os.makedirs(fmt_dir)
+    now = int(time.time())
+    stamps = {
+        "zero": 0,
+        "recent": now - 3600,
+        "old": now - 200 * 86400,
+        "future": now + 86400,
+    }
+    # name, size, date-kind, hardlink-count
+    specs = [
+        ("zero", 0, "zero", 1),
+        ("one", 1, "recent", 1),
+        ("small", 5, "recent", 1),
+        ("dated_recent", 42, "recent", 1),
+        ("dated_old", 43, "old", 1),
+        ("dated_future", 44, "future", 1),
+        ("mid", 7168, "recent", 12),
+        ("big", 123456, "old", 1),
+        ("huge", 1234567, "future", 1),
+    ]
+    for nm, size, kind, nlinks in specs:
+        path = os.path.join(fmt_dir, nm)
+        with open(path, "wb") as f:
+            f.write(b"x" * size)
+        os.chmod(path, 0o644)
+        t = stamps[kind]
+        os.utime(path, (t, t))
+    # Give `mid` nlink=12 via hardlinks outside the listing directory.
+    links_dir = os.path.join(FIX, "lsfmt-links")
+    shutil.rmtree(links_dir, ignore_errors=True)
+    os.makedirs(links_dir)
+    for k in range(11):
+        os.link(os.path.join(fmt_dir, "mid"),
+                os.path.join(links_dir, "hl%02d" % k))
+    # Keep the directory itself a recent fixed timestamp.
+    os.utime(fmt_dir, (now - 7200, now - 7200))
+
+    def expected_date(t, cur):
+        if t == 0:
+            return "------------"
+        tm = time.gmtime(t)
+        mon = time.strftime("%b", tm)
+        if cur > 0 and t > 0 and t <= cur and t >= cur - 15552000:
+            return "%s %2d %02d:%02d" % (mon, tm.tm_mday,
+                                         tm.tm_hour, tm.tm_min)
+        return "%s %2d  %04d" % (mon, tm.tm_mday, tm.tm_year)
+
+    def expected_long_line(st, name, cur):
+        return "%s %2d %-4d %-4d %6d %s %s" % (
+            statmod.filemode(st.st_mode), st.st_nlink, st.st_uid,
+            st.st_gid, st.st_size, expected_date(int(st.st_mtime), cur),
+            name)
+
+    env_utc = clean_env(TZ="UTC")
+    for nm, size, kind, nlinks in specs:
+        path = os.path.join(fmt_dir, nm)
+        st = os.lstat(path)
+        exp = expected_long_line(st, nm, now)
+        r = run([head, "-ln", nm], env=env_utc, cwd=fmt_dir)
+        got = r.stdout.decode("latin1")
+        check(r.returncode == 0 and got == exp + "\n",
+              "A2-4194 single-file -ln exact aligned line: %s" % nm,
+              "exp=%r got=%r rc=%d" % (exp, got, r.returncode))
+        date_field = expected_date(int(st.st_mtime), now)
+        check(len(date_field) == 12 and date_field in got,
+              "A2-4194 12-char date field: %s (%r)" % (nm, date_field),
+              "got=%r" % got)
+    # Mixed nlink and size widths in one directory listing (-al).
+    names = sorted([".", ".."] + os.listdir(fmt_dir))
+    exp_lines = []
+    dates = {}
+    for nm in names:
+        path = os.path.join(fmt_dir, "." if nm == "." else
+                            (".." if nm == ".." else nm))
+        st = os.lstat(path)
+        exp_lines.append(expected_long_line(st, nm, now))
+        dates[nm] = expected_date(int(st.st_mtime), now)
+    expected_out = "\n".join(exp_lines) + "\n"
+    r = run([head, "-lan", fmt_dir], env=env_utc)
+    got = r.stdout.decode("latin1")
+    check(r.returncode == 0 and got == expected_out,
+          "A2-4194 directory -lan exact mixed nlink/size/date lines",
+          "exp=%r got=%r" % (expected_out[:500], got[:500]))
+    got_rows = [ln.split() for ln in got.splitlines() if ln]
+    by_name = {r[-1]: r for r in got_rows}
+    check(by_name.get("mid", ["", "", "", "", "", ""])[1] == "12" and
+          by_name.get("one", ["", "", "", "", "", ""])[1] == "1" and
+          by_name.get("zero", ["", "", "", "", "", ""])[4] == "0" and
+          by_name.get("mid", ["", "", "", "", "", ""])[4] == "7168" and
+          by_name.get("big", ["", "", "", "", "", ""])[4] == "123456" and
+          by_name.get("huge", ["", "", "", "", "", ""])[4] == "1234567",
+          "A2-4194 mixed-width nlink=1/12 and size 0..1234567 present",
+          repr(got[:500]))
+    # Non-numeric directory -la still carries the same exact date fields
+    # and minimum nlink alignment.
+    r = run([head, "-la", fmt_dir], env=env_utc)
+    got_la = r.stdout.decode("latin1")
+    la_lines = [ln for ln in got_la.splitlines() if ln]
+    la_names = [ln.rsplit(" ", 1)[-1] for ln in la_lines]
+    date_ok = all((" %s " % dates.get(nm, "")) in ln
+                  for nm, ln in zip(la_names, la_lines)
+                  if nm in dates)
+    widths_ok = all(len(ln) >= 14 and ln[10] == " " and
+                    ln[11:13] == "%2d" % int(ln.split()[1])
+                    for ln in la_lines)
+    check(r.returncode == 0 and la_names == names and date_ok and widths_ok,
+          "A2-4194 directory -la exact dates and min nlink width",
+          "names=%r date_ok=%s widths_ok=%s out=%r" %
+          (la_names, date_ok, widths_ok, got_la[:500]))
 
     # ---- 1b) head-only nested -R expectations (A2-1857) ----------------
     print("== nested -R regression (A2-1857) ==")

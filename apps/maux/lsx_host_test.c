@@ -26,7 +26,7 @@ int main(void)
 {
     struct lsx_opts o;
     struct lsx_idtab t;
-    char nm[LSX_NAME_CAP], perm[11], date[17];
+    char nm[LSX_NAME_CAP], perm[11], date[13];
     int count = 0, trunc = 0, first, i;
 
     printf("lsx core tests (A2-894)\n");
@@ -107,21 +107,45 @@ int main(void)
     check(strcmp(perm, "-rwsr-xr-x") == 0, "perm: setuid s");
     lsx_perm_string(0041777u, perm);
     check(strcmp(perm, "drwxrwxrwt") == 0, "perm: sticky t");
-    lsx_format_date(0, date);
-    check(strcmp(date, "----------------") == 0, "no date -> dashes");
-    lsx_format_date(1700000000UL, date);
-    check(strcmp(date, "2023-11-14 22:13") == 0, "epoch -> YYYY-MM-DD HH:MM");
+    /* A2-4194: 12-char POSIX date/time: Mon DD HH:MM when recent,
+     * Mon DD  YYYY when old/future (or clock unset), 12 dashes when zero. */
+    lsx_format_date(0, 1700000000L, date);
+    check(strcmp(date, "------------") == 0 && strlen(date) == 12,
+          "no date -> 12 dashes");
+    lsx_format_date(1700000000UL, 1700100000UL, date);
+    check(strcmp(date, "Nov 14 22:13") == 0 && strlen(date) == 12,
+          "recent epoch -> Mon DD HH:MM (12 chars)");
+    lsx_format_date(1700000000UL, 1800000000UL, date);
+    check(strcmp(date, "Nov 14  2023") == 0 && strlen(date) == 12,
+          "old epoch -> Mon DD  YYYY (12 chars)");
+    lsx_format_date(1710057600UL, 1700000000UL, date);
+    check(strcmp(date, "Mar 10  2024") == 0 && strlen(date) == 12,
+          "future epoch -> Mon DD  YYYY (12 chars)");
+    lsx_format_date(1700000000UL, 1700000000L + 15552000L, date);
+    check(strcmp(date, "Nov 14 22:13") == 0,
+          "180-day boundary stays recent");
+    lsx_format_date(1700000000UL, 1700000000L + 15552001L, date);
+    check(strcmp(date, "Nov 14  2023") == 0,
+          "one second past 180 days is old");
+    lsx_format_date(1700000000UL, 0, date);
+    check(strcmp(date, "Nov 14  2023") == 0,
+          "clock unset (now == 0) falls back to year");
     /* A2-1637: the same stamp in a zone, DST aware.  2024-03-10 08:00 UTC
      * is 03:00 CDT (-05:00) and 09:00 CET (+01:00); midnight UTC on
      * 2024-01-01 shifts back a day at UTC-06:00. */
-    lsx_format_date_off(1710057600L, -5 * 3600L, date);
-    check(strcmp(date, "2024-03-10 03:00") == 0, "CDT stamp");
-    lsx_format_date_off(1710057600L, 3600L, date);
-    check(strcmp(date, "2024-03-10 09:00") == 0, "CET stamp");
-    lsx_format_date_off(1704067200L, -6 * 3600L, date);
-    check(strcmp(date, "2023-12-31 18:00") == 0, "negative shift crosses a day");
-    lsx_format_date_off(0, 0, date);
-    check(strcmp(date, "----------------") == 0, "no date stays dashes");
+    lsx_format_date_off(1710057600L, -5 * 3600L, 1710060000L, date);
+    check(strcmp(date, "Mar 10 03:00") == 0 && strlen(date) == 12,
+          "CDT stamp recent");
+    lsx_format_date_off(1710057600L, 3600L, 1710060000L, date);
+    check(strcmp(date, "Mar 10 09:00") == 0, "CET stamp recent");
+    lsx_format_date_off(1704067200L, -6 * 3600L, 1704070000L, date);
+    check(strcmp(date, "Dec 31 18:00") == 0,
+          "negative shift crosses a day");
+    lsx_format_date_off(1710057600L, -5 * 3600L, 0, date);
+    check(strcmp(date, "Mar 10  2024") == 0,
+          "zone stamp with unset clock uses year");
+    lsx_format_date_off(0, 0, 1700000000L, date);
+    check(strcmp(date, "------------") == 0, "no date stays 12 dashes");
 
     /* ---- option parsing ---- */
     {

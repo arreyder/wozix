@@ -826,7 +826,8 @@ check(td and T <= td[0] == td[1] == td[2] <= T + 120, 'a directory the same: %s'
 d1, l1 = guest_text(saved, '/var/log/d1'), guest_text(saved, '/var/log/l1')
 check(any(l.startswith('2026-12-11 19:3') or l.startswith('2026-12-11 19:4') for l in d1),
       'date shows the clock', d1)
-check(any('2026-12-11 19:3' in l and l.endswith('after') for l in l1),
+check(any(('2026-12-11 19:3' in l or 'Dec 11 19:3' in l) and
+          l.endswith('after') for l in l1),
       'ls -l shows the file times', l1)
 s1, s2, e2 = (guest_text(saved, name) for name in
               ('/var/log/s1', '/home/apple/s2', '/home/apple/e2'))
