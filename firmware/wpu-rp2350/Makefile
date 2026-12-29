@@ -30,6 +30,7 @@ SRCS = $(SRCDIR)/wpu_crc.c \
        $(SRCDIR)/wpu_a2pico2_slot1_fast.c \
        $(SRCDIR)/wpu_rt_fast.c \
        $(SRCDIR)/wpu_sd_cache.c \
+       $(SRCDIR)/wpu_res_store.c \
        $(SRCDIR)/wpu_a2pico2_slot1_rom.c \
        $(SRCDIR)/wpu_board_cogs.c \
        $(SRCDIR)/wpu_board_cogs_open.c \
@@ -38,7 +39,8 @@ SRCS = $(SRCDIR)/wpu_crc.c \
 HDRS = $(INCDIR)/wpu_abi.h $(INCDIR)/wpu_bsp.h $(INCDIR)/wpu_usb_cdc.h \
        $(INCDIR)/wpu_gpio_safe.h $(INCDIR)/w5500_spi_iface.h \
        $(INCDIR)/wpu_a2pico2_slot1_rom.h \
-       $(INCDIR)/wpu_a2pico2_slot1_fast.h $(INCDIR)/wpu_sd_cache.h
+       $(INCDIR)/wpu_a2pico2_slot1_fast.h $(INCDIR)/wpu_sd_cache.h \
+       $(INCDIR)/wpu_res_store.h
 OBJS = $(BUILD)/wpu_crc.o \
        $(BUILD)/wpu_ring.o \
        $(BUILD)/wpu_proto.o \
@@ -93,6 +95,7 @@ SLOT1_STREAM_LBL = $(BUILD)/wpu_slot1_stream.lbl
 SLOT1_STREAM_TEST = tests/test_wpu_slot1_stream65.py
 NET_TEST_SRC  = tests/test_w5500_spi.c
 IND_TEST_SRC  = tests/test_w5500_independence.c
+RES_TEST_SRC  = tests/test_wpu_res_store.c
 IND_CFLAGS = -I$(INCDIR) -I$(RT_DIR)/include -I../../apps/maux
 TEST_SRC = test/test_wpu.c
 LIB      = $(BUILD)/libwpu.a
@@ -251,7 +254,7 @@ $(BUILD)/host_trace_device: $(HARNESS_SRC) $(SRCS) $(TRACE_LIB_SRC) \
 
 test-plain: $(SRCS) $(TEST_SRC) $(HDRS) $(PROF_SRC) $(PROF_HDRS) \
     $(WORKLOAD_IMGS) $(VENDOR_TRACE_OBJ) $(BUILD)/host_trace_device $(SLOT1_VENDOR_PLAIN_OBJ) \
-    $(CDC_HDRS) $(NET_SRCS) $(GPIO_SAFE_SRC) $(SPARE_SRC) $(SLOT1_SRC) $(SLOT1_FW_SRC) $(SLOT1_FW_ARMED_SRC) $(SLOT1_FW_DEPS) $(NET_TEST_SRC) $(IND_TEST_SRC) $(SLOT1_FAST_SRC) $(SLOT1_ROM_SRC) \
+    $(CDC_HDRS) $(NET_SRCS) $(GPIO_SAFE_SRC) $(SPARE_SRC) $(SLOT1_SRC) $(SLOT1_FW_SRC) $(SLOT1_FW_ARMED_SRC) $(SLOT1_FW_DEPS) $(NET_TEST_SRC) $(IND_TEST_SRC) $(RES_TEST_SRC) $(SLOT1_FAST_SRC) $(SLOT1_ROM_SRC) \
     $(SLOT1_BENCH_BIN) $(SLOT1_SIM_BIN) $(SLOT1_BENCH_TEST) \
     $(SLOT1_STREAM_BIN) $(SLOT1_STREAM_TEST) | $(BUILD)
 	@echo "== wpu host tests (plain) =="
@@ -321,6 +324,10 @@ test-plain: $(SRCS) $(TEST_SRC) $(HDRS) $(PROF_SRC) $(PROF_HDRS) \
 	python3 $(SLOT1_STREAM_TEST) --bin $(SLOT1_STREAM_BIN) --lbl $(SLOT1_STREAM_LBL) \
 	    --sim $(SLOT1_SIM_BIN) --work $(BUILD)/slot1-stream-test \
 	    --json $(BUILD)/slot1-stream-report.json
+	@echo "== WPU resource handle store tests (plain) =="
+	$(CC) $(CFLAGS) -I$(INCDIR) $(RES_TEST_SRC) $(SRCDIR)/wpu_res_store.c \
+	    -o $(BUILD)/test_wpu_res_store_plain
+	$(BUILD)/test_wpu_res_store_plain
 
 # A2-1912: `test-asan` is the conventional alias for the sanitizer suite.
 test-asan: test-sanitize
@@ -328,7 +335,7 @@ test-asan: test-sanitize
 test-sanitize: $(SRCS) $(TEST_SRC) $(HDRS) $(PROF_SRC) $(PROF_HDRS) \
     $(WORKLOAD_IMGS) $(VENDOR_TRACE_ASAN_OBJ) $(SLOT1_VENDOR_SAN_OBJ) $(CDC_HDRS) $(NET_SRCS) \
     $(GPIO_SAFE_SRC) $(SPARE_SRC) $(SLOT1_SRC) $(SLOT1_FW_SRC) $(SLOT1_FW_ARMED_SRC) $(SLOT1_FW_DEPS) \
-    $(NET_TEST_SRC) $(IND_TEST_SRC) $(SLOT1_FAST_SRC) $(SLOT1_ROM_SRC) $(SLOT1_BENCH_BIN) $(SLOT1_BENCH_TEST) $(SLOT1_STREAM_BIN) $(SLOT1_STREAM_TEST) | $(BUILD)
+    $(NET_TEST_SRC) $(IND_TEST_SRC) $(RES_TEST_SRC) $(SLOT1_FAST_SRC) $(SLOT1_ROM_SRC) $(SLOT1_BENCH_BIN) $(SLOT1_BENCH_TEST) $(SLOT1_STREAM_BIN) $(SLOT1_STREAM_TEST) | $(BUILD)
 	@echo "== wpu host tests (asan+ubsan; skipped if unsupported) =="
 	@if printf 'int main(void){return 0;}\n' > $(BUILD)/san_probe.c && \
 	    $(CC) -fsanitize=address,undefined $(BUILD)/san_probe.c \
@@ -405,6 +412,11 @@ test-sanitize: $(SRCS) $(TEST_SRC) $(HDRS) $(PROF_SRC) $(PROF_HDRS) \
 	        -o $(BUILD)/test_w5500_independence_san && \
 	    ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 \
 	        $(BUILD)/test_w5500_independence_san && \
+	    $(CC) $(CFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all \
+	        -I$(INCDIR) $(RES_TEST_SRC) $(SRCDIR)/wpu_res_store.c \
+	        -o $(BUILD)/test_wpu_res_store_san && \
+	    ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 \
+	        $(BUILD)/test_wpu_res_store_san && \
 	    $(CC) $(CFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all -g \
 	        -I$(INCDIR) -I$(VENDOR_DIR) $(SLOT1_SIM_SRC) \
 	        $(SRCDIR)/wpu_a2pico2_slot1_fast.c $(VENDOR_TRACE_ASAN_OBJ) \
