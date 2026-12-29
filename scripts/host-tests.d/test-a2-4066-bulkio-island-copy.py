@@ -90,13 +90,16 @@ def case(work, drv, var, kind, n, aoff, moff, eb):
     main = (0x6000 + moff) if kind < 2 else 0xB800
     src = bytes((i * 89 + 0x5A) & 0xFF for i in range(n))
     to_main = kind in (0, 2)
-    fill = bytes([0xC3]) * G
-
-    def win(full):
-        return fill + (src if full else bytes([0xC3]) * n) + fill
+    # Source and destination guards differ, so an overrun that copies guard
+    # to guard is visible (A2-4178).
+    def win(is_src, body):
+        g = bytes([0x3C if is_src else 0xC3]) * G
+        return g + body + g
+    blank = bytes([0xC3]) * n
     tag = work / ('%s-%d-%d-%d-%d-%d' % (var.name, kind, n, aoff, moff, eb))
-    Path(str(tag) + 'a').write_bytes(win(to_main))
-    Path(str(tag) + 'm').write_bytes(win(not to_main))
+    Path(str(tag) + 'a').write_bytes(win(to_main, src if to_main else blank))
+    Path(str(tag) + 'm').write_bytes(
+        win(not to_main, blank if to_main else src))
     Path(str(tag) + 'p').write_bytes(bytes([
         n & 0xFF, n >> 8, kind, eb, 0, 0, aux & 0xFF, aux >> 8,
         main & 0xFF, main >> 8]))
@@ -116,9 +119,10 @@ def case(work, drv, var, kind, n, aoff, moff, eb):
     out = run(cmd)
     t = tag.name
     assert 'HALT=HALT_PC' in out, (t, out[-300:])
-    exp = win(True)
-    assert dump(out, 'aux59', aux - G) == exp, (t, 'aux buffer/guards')
-    assert dump(out, 'main', main - G) == exp, (t, 'main buffer/guards')
+    assert dump(out, 'aux59', aux - G) == win(to_main, src), (
+        t, 'aux buffer/guards')
+    assert dump(out, 'main', main - G) == win(not to_main, src), (
+        t, 'main buffer/guards')
     st = dump(out, 'main', 0x10)
     assert st[4] == 0xA5, (t, 'no return')
     assert st[0xB] == 0 and st[0xC] == 0 and st[0xE] == 0, (t, 'softswitch')
@@ -178,6 +182,71 @@ def page0_case(work, drv, var, kind, n, addr):
     assert st[4] == 0xA5 and st[0xB] == 0 and st[0xC] == 0, (t, 'state')
 
 
+# A2-4178: a tick-like IRQ taken inside the mapped window. The vector enters
+# the real bulkio.s BULK_IRQ path; this stand-in for MAIN_IRQ_SHIM does what
+# a tick using the ordinary kernel copy primitives may do (overwrites
+# $F7-$FC), counts itself at $20 and leaves through BULK_IRQ_EXIT.
+SHIM = 0x2C09  # K_MAIN_IRQ_SHIM in the kbind fixture
+SHIM_CODE = bytes([0x48, 0xDA, 0x5A,                    # pha phx phy
+                   0xA9, 0x80, 0xA2, 0x05,              # lda #$80 ldx #5
+                   0x95, 0xF7, 0xCA, 0x10, 0xFB,        # sta $F7,x dex bpl
+                   0xE6, 0x20,                          # inc $20
+                   0x4C, 0x09, 0xE1])                   # jmp BULK_IRQ_EXIT
+
+
+def irq_sweep(work, drv, var, kind, n):
+    """Inject one IRQ at each cycle of a copy; every result must be exact.
+
+    a2emu65 drops an injected IRQ while I is set, so only the cycles inside
+    the engine's IRQ window reach the shim; each of those must be harmless.
+    """
+    aux, main = 0x4000, 0x6000 if kind < 2 else 0xB800
+    src = bytes((i * 89 + 0x5A) & 0xFF for i in range(n))
+    sg, dg = bytes([0x3C]) * G, bytes([0xC3]) * G
+    srcw, dstw = sg + src + sg, dg + bytes([0xC3]) * n + dg
+    to_main = kind in (0, 2)
+    want_aux = srcw if to_main else dg + src + dg
+    want_main = dg + src + dg if to_main else srcw
+    tag = work / ('irq-%s-%d-%d' % (var.name, kind, n))
+    Path(str(tag) + 'a').write_bytes(srcw if to_main else dstw)
+    Path(str(tag) + 'm').write_bytes(dstw if to_main else srcw)
+    Path(str(tag) + 'p').write_bytes(bytes([
+        n & 0xFF, n >> 8, kind, 0, 0, 0, aux & 0xFF, aux >> 8,
+        main & 0xFF, main >> 8]))
+    Path(str(tag) + 's').write_bytes(SHIM_CODE)
+    Path(str(tag) + 'v').write_bytes(bytes([0x00, 0xE1]))  # BULK_IRQ
+    base = [A2EMU, '--load', 'main:0x300:%s' % drv,
+            '--load', 'main:0x10:%sp' % tag,
+            '--load', 'aux59:%#x:%sa' % (aux - G, tag),
+            '--load', 'main:%#x:%sm' % (main - G, tag),
+            '--load', 'main:%#x:%ss' % (SHIM, tag),
+            '--load', 'lchi:0xE100:%s' % (var / 'bulkio.lc'),
+            '--load', 'lchi:0xFFFE:%sv' % tag,
+            '--load', 'lcb1:0xD000:%s' % (var / 'bank1.bin'),
+            '--pc', '0x300', '--halt-pc', '0x500', '--max-cycles', '100000',
+            '--dump', 'main:0x10:17',
+            '--dump', 'aux59:%#x:%d' % (aux - G, n + 2 * G),
+            '--dump', 'main:%#x:%d' % (main - G, n + 2 * G)]
+    run(base + ['--profile', '%s.json' % tag])
+    prof = json.loads(Path('%s.json' % tag).read_text())
+    total = sum(s['cycles'] for s in prof['samples'])
+
+    def at(cyc):
+        out = run(base + ['--irq-at', str(cyc)])
+        t = '%s irq@%d' % (tag.name, cyc)
+        assert 'HALT=HALT_PC' in out, (t, out[-300:])
+        assert dump(out, 'aux59', aux - G) == want_aux, (t, 'aux buf/guards')
+        assert dump(out, 'main', main - G) == want_main, (t, 'main buf/guards')
+        st = dump(out, 'main', 0x10)
+        assert st[4] == 0xA5 and st[0xB] == 0 and st[0xC] == 0, (t, 'state')
+        return st[0x10]
+
+    with ThreadPoolExecutor(4) as ex:
+        taken = sum(ex.map(at, range(total)))
+    assert taken, (tag.name, 'no IRQ reached the window')
+    return taken
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--cycles', action='store_true')
@@ -222,6 +291,11 @@ def main():
               if n + ad <= PAGE0 + len(P0PAT)]
         with ThreadPoolExecutor(4) as ex:
             list(ex.map(lambda j: page0_case(work, drv, *j), p0))
+        # A2-4178: short path (1, 5, 145) and the x4 loop (146).
+        taken = sum(irq_sweep(work, drv, v, k, n)
+                    for v in vars_ for k in range(4)
+                    for n in (1, 5, 145, 146) if k in (0, 1) or n == 5)
+        print('PASS: %d IRQ-window injections' % taken)
         print('PASS: %d bulk copy cases (plain + tmpfs), %d page-0 source'
               % (len(jobs), len(p0)))
         if a.cycles or a.base_rev:

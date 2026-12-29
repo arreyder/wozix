@@ -171,7 +171,12 @@ copy:   .assert * = BULK_COPY, lderror, "bulk copy address"
 @write: lda #BULK_WRITE_AUX
         sta BULK_MODE
         sta $C005
-@start: cli                     ; shared by both arms; C unchanged
+; Use private operands to survive a tick which uses the ordinary kernel
+; copy primitives ($F7-$FC). IRQs are allowed only after the mapping is
+; live, and nothing may read those cells after CLI: the loop bases are
+; patched into the code and the short path's start index is in X (A2-4178).
+@start: ldx BULK_KCPY_LEN       ; short start index; the x4 loop reloads X
+        cli                     ; shared by both arms; C unchanged
         bcs bulk_sloop
         jsr B1_BULK_LOOP
 bulk_tail:  sei
@@ -187,7 +192,6 @@ bulk_out:
 :
 @ret:   rts
 bulk_sloop:
-        ldx BULK_KCPY_LEN
 bulk_sld:   lda $FFFF,x
 bulk_sst:   sta $FFFF,x
         inx
