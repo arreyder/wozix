@@ -26,6 +26,13 @@ BIN="$ROOT/build/inetd_bridge_host_test"
 MARKER="$ROOT/build/inetd-bridge-marker"
 CHILD_PID="$ROOT/build/inetd-bridge-child-pid"
 REPRO=0
+BURST_COUNTS=""
+cleanup_burst_counts() {
+    if [ -n "${BURST_COUNTS:-}" ]; then
+        rm -f "$BURST_COUNTS"
+    fi
+}
+trap cleanup_burst_counts EXIT
 for arg in "$@"; do
     case "$arg" in
         --repro) REPRO=1 ;;
@@ -56,9 +63,14 @@ echo "== fixed tree: --expect relisten (bounded chip retry) =="
 A2_BRIDGE_CHILD_PID="$CHILD_PID" "$BIN" --expect relisten --conf "$ROOT/etc/inetd.conf"
 
 echo "== A2-2965: TX batching ratchet (counting net_write, 250-line burst) =="
-rm -f "$ROOT/build/inetd-burst.counts"
-A2_BRIDGE_BURST=1 A2_BRIDGE_COUNTS="$ROOT/build/inetd-burst.counts" \
+# A2-4215: per-run mktemp avoids parallel job collisions; the C harness
+# waits/reaps the bridge PID and atomically renames the verdict before
+# returning, so this foreground command reads a complete file.
+BURST_COUNTS=$(mktemp "$ROOT/build/inetd-burst.XXXXXX")
+A2_BRIDGE_BURST=1 A2_BRIDGE_COUNTS="$BURST_COUNTS" \
     "$BIN" --expect burst --conf "$ROOT/etc/inetd.conf"
+rm -f "$BURST_COUNTS"
+BURST_COUNTS=""
 
 echo "== A2-3260: full-duplex fairness under continuous child output =="
 for mode in fairness fairness-raw; do

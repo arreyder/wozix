@@ -791,6 +791,49 @@ static int ev_bridge_run(const struct inetd_service *svc, unsigned max_sessions,
 }
 #endif
 
+/* A2-4215: write the burst verdict atomically so the parent never reads
+ * a truncated file, even if a previous run left one or a signal arrives. */
+static int write_burst_verdict(const char *path, const char *text, size_t len)
+{
+    char tmp[1024];
+    size_t plen = strlen(path);
+    int fd;
+    size_t off = 0;
+
+    if (plen + 40 > sizeof tmp)
+        return -1;
+    memcpy(tmp, path, plen);
+    snprintf(tmp + plen, sizeof tmp - plen, ".tmp.%ld", (long)getpid());
+    fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0)
+        return -1;
+    while (off < len) {
+        ssize_t w = write(fd, text + off, len - off);
+        if (w < 0 && errno == EINTR)
+            continue;
+        if (w <= 0) {
+            close(fd);
+            unlink(tmp);
+            return -1;
+        }
+        off += (size_t)w;
+    }
+    if (fsync(fd) < 0 && errno != EINVAL && errno != EROFS) {
+        close(fd);
+        unlink(tmp);
+        return -1;
+    }
+    if (close(fd) < 0) {
+        unlink(tmp);
+        return -1;
+    }
+    if (rename(tmp, path) < 0) {
+        unlink(tmp);
+        return -1;
+    }
+    return 0;
+}
+
 static int bridge_fork(int *client_fd, const struct inetd_service *svc, pid_t *out)
 {
     int sv[2];
@@ -814,6 +857,10 @@ static int bridge_fork(int *client_fd, const struct inetd_service *svc, pid_t *o
         for (i = 5; i < 64; ++i)
             close(i);
         shim_sock = 4;
+        /* A2-4215: maux returns EPIPE; a host SIGPIPE must not terminate
+         * the bridge before it writes the burst verdict when the client
+         * closes right after line249 while the next prompt is pending. */
+        signal(SIGPIPE, SIG_IGN);
 #ifdef A2_1531_PRE_FIX
         serve(0x104, svc);
 #else
@@ -826,12 +873,13 @@ static int bridge_fork(int *client_fd, const struct inetd_service *svc, pid_t *o
             int ok = nw_armed && nw_bytes >= 2000 && nw_calls <= bound &&
                      nw_tiny <= 1;
             if (cp) {
-                FILE *f = fopen(cp, "w");
-                if (f) {
-                    fprintf(f, "calls=%u bytes=%u tiny=%u bound=%u ok=%d\n",
-                            nw_calls, nw_bytes, nw_tiny, bound, ok);
-                    fclose(f);
-                }
+                char verdict[128];
+                int vl = snprintf(verdict, sizeof verdict,
+                                  "calls=%u bytes=%u tiny=%u bound=%u ok=%d\n",
+                                  nw_calls, nw_bytes, nw_tiny, bound, ok);
+                if (vl < 0 || vl >= (int)sizeof verdict ||
+                    write_burst_verdict(cp, verdict, (size_t)vl) != 0)
+                    fprintf(stderr, "failed to write burst verdict %s\n", cp);
             }
             _exit(ok ? 0 : 3);
         }
@@ -1041,7 +1089,7 @@ static int run_burst(const struct inetd_service *svc)
 {
     static unsigned char rx[65536];
     const char *cp = getenv("A2_BRIDGE_COUNTS");
-    int fd, n = 0, found = 0, exited, lines = 0, i, st = 0;
+    int fd, n = 0, found = 0, exited, lines = 0, i;
     pid_t pid = -1;
     FILE *f;
     char verdict[128] = "";
@@ -1050,6 +1098,7 @@ static int run_burst(const struct inetd_service *svc)
         fprintf(stderr, "A2_BRIDGE_COUNTS not set\n");
         return 2;
     }
+    signal(SIGPIPE, SIG_IGN);
     unlink(cp);
     if (bridge_fork(&fd, svc, &pid) < 0) {
         perror("fork");
@@ -1081,20 +1130,13 @@ static int run_burst(const struct inetd_service *svc)
         if (rx[i] == '\n')
             ++lines;
     close(fd);
-    /* A2-3952 (pr-qualify #1367): the bridge writes its counts verdict
-     * only after ev_run() returns (~1 s of FIN-drain/reap ticks at
-     * idle).  Under parallel CI load that exit can exceed 5 s, so the
-     * parent SIGKILLed it first and the verdict came back empty
-     * (COUNTS= with no counts line), failing the ratchet check even
-     * though TX batching was correct.  Allow the same 20 s the burst
-     * read above allows; the exited && " ok=1" criteria are unchanged. */
+    /* A2-4215: wait_exit() reaps the bridge (the verdict writer) before
+     * the parent reads the atomically renamed verdict.  The bridge now
+     * ignores SIGPIPE so closing after line249 cannot kill it before it
+     * records the counts; the 20 s budget remains a bounded timeout. */
     exited = wait_exit(pid, 20000);
-    if (!exited) {
+    if (!exited)
         kill_hard(pid);
-        waitpid(pid, &st, 0);
-    } else {
-        waitpid(pid, &st, 0);
-    }
     f = fopen(cp, "r");
     if (f) {
         if (!fgets(verdict, sizeof verdict, f))
