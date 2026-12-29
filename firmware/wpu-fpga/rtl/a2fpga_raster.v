@@ -32,7 +32,10 @@
  * (or with any coordinate x >= 128 / y >= 120) they are rejected: ERR=1,
  * BUSY stays 0, no pixel is written in either buffer.  Software waits for
  * SWAP_PENDING=0 before drawing the next frame, which makes every draw a
- * back-buffer draw: scanout never sees a partially drawn frame.
+ * back-buffer draw: scanout never sees a partially drawn frame.  A
+ * DRAW_LINE accept latches the endpoints and COLOR b0 (draw_on); offset
+ * 0x8 stays writable while BUSY (preparing the next line) and must not
+ * change the line in flight (RTL-04).
  *
  * FRAMEBUFFER.  2 x 128x120 1 bpp, byte packed: addr = {buf, y[6:0],
  * x[6:3]}, bit = x[2:0] (shift-only addressing, 0 multipliers, 0 DSP).
@@ -85,7 +88,7 @@ module a2fpga_raster (
     reg  [7:0] fb [0:4095];
 
     reg  [2:0] state;
-    reg        overlay_en, swap_pending, err, vblank_q, color_on;
+    reg        overlay_en, swap_pending, err, vblank_q, color_on, draw_on;
     reg  [3:0] palette;
     reg  [7:0] x0, y0, x1, y1;    /* full byte kept: bit 7 >= 128 is OOB */
     reg        tgt;                 /* buffer being drawn/cleared */
@@ -141,7 +144,7 @@ module a2fpga_raster (
     wire        pa_we = !soft_reset &&
                         ((state == S_CLEAR) || (state == S_LWR));
     wire [7:0]  pa_din = (state == S_CLEAR) ? 8'h00 :
-                         (color_on ? (eq | pmask) : (eq & ~pmask));
+                         (draw_on ? (eq | pmask) : (eq & ~pmask));
     wire [11:0] pb_addr = eng_rd ? raddr : scan_addr;
     reg  [7:0]  qb;
     reg         qb_scan;          /* qb holds a scanout byte */
@@ -214,6 +217,7 @@ module a2fpga_raster (
             front_buf <= 1'b0;
             vblank_q <= 1'b0;
             color_on <= 1'b1;
+            draw_on <= 1'b1;
             palette <= 4'd15;
             x0 <= 8'd0; y0 <= 8'd0; x1 <= 8'd0; y1 <= 8'd0;
             tgt <= 1'b1;
@@ -235,6 +239,7 @@ module a2fpga_raster (
                             err <= 1'b0;
                             front_buf <= 1'b0;
                             color_on <= 1'b1;
+                            draw_on <= 1'b1;
                             palette <= 4'd15;
                             x0 <= 8'd0; y0 <= 8'd0; x1 <= 8'd0; y1 <= 8'd0;
                         end else begin
@@ -255,6 +260,12 @@ module a2fpga_raster (
                                     err <= 1'b1;
                                 end else begin
                                     tgt <= ~front_buf;
+                                    /* Latch COLOR b0 with the endpoints
+                                     * (RTL-04): offset 0x8 stays writable
+                                     * while BUSY, so pa_din must use the
+                                     * color in force at command accept,
+                                     * not the live register. */
+                                    draw_on <= color_on;
                                     cx <= x0[6:0]; cy <= y0[6:0]; ex <= x1[6:0]; ey <= y1[6:0];
                                     dx <= adx;
                                     dy <= -ady;

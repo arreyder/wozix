@@ -114,7 +114,7 @@ module tb_a2fpga_raster;
     integer pc, i, x, y, fd, mark_start [0:3], lit, n_act;
     reg [8*256-1:0] progf, dumpf;
     reg ovl;
-    integer bx, by, bp, pat_i;
+    integer bx, by, bp, pat_i, ci;
     reg stolen_q, cur_out, cur_act, last_out, last_act, out_m1, out_m2,
         act_m1, act_m2;
 
@@ -293,6 +293,46 @@ module tb_a2fpga_raster;
             if (bx == 128) begin bx = 0; by = by + 1; if (by == 120) by = 0; end
         end
         wait_idle;
+
+        /* ---- COLOR latched at DRAW_LINE accept (RTL-04) ----
+         * Offset 0x8 is writable while BUSY (preparing the next line).
+         * A 128-pixel line takes 256 clk; flipping COLOR b0 a few cycles
+         * in must not change the remaining pixels: every pixel keeps the
+         * color in force at command accept.  Both directions are checked:
+         * lit line with b0 flipped to erase mid-line, then a pre-lit line
+         * erased with b0 flipped back to lit mid-line. */
+        wr(4'h0, 8'h80); wr(4'h0, 8'h08);
+        wr(4'h0, 8'h09); wait_idle;              /* clear back */
+        wr(4'h4, 8'd0); wr(4'h5, 8'd60);
+        wr(4'h6, 8'd127); wr(4'h7, 8'd60);
+        wr(4'h8, 8'h01); wr(4'h0, 8'h0A);         /* lit line, back buf */
+        check(busy, "color-latch lit line is drawing");
+        repeat (4) @(negedge clk);
+        wr(4'h8, 8'h00);                         /* invert COLOR during BUSY */
+        check(busy, "color flip to erase lands during BUSY");
+        wait_idle;
+        wr(4'h0, 8'h0C); vblank_pulse;           /* line now front */
+        for (ci = 0; ci < 128; ci = ci + 1) begin
+            scan(ci[6:0], 7'd60, act, pix);
+            check(act && pix, "COLOR latched at accept: lit line kept");
+        end
+        /* reverse: pre-lit back line erased, b0 flipped back mid-line */
+        wr(4'h0, 8'h80); wr(4'h0, 8'h08);
+        wr(4'h0, 8'h09); wait_idle;              /* clear back */
+        line(8'd0, 8'd60, 8'd127, 8'd60, 8'h01); /* pre-lit back line */
+        wr(4'h4, 8'd0); wr(4'h5, 8'd60);
+        wr(4'h6, 8'd127); wr(4'h7, 8'd60);
+        wr(4'h8, 8'h00); wr(4'h0, 8'h0A);         /* erase line, back buf */
+        check(busy, "color-latch erase line is drawing");
+        repeat (4) @(negedge clk);
+        wr(4'h8, 8'h01);                         /* invert COLOR during BUSY */
+        check(busy, "color flip to lit lands during BUSY");
+        wait_idle;
+        wr(4'h0, 8'h0C); vblank_pulse;
+        for (ci = 0; ci < 128; ci = ci + 1) begin
+            scan(ci[6:0], 7'd60, act, pix);
+            check(act && !pix, "COLOR latched at accept: erase line kept");
+        end
 
         /* ---- program from the C reference ---- */
         wr(4'h0, 8'h80);
