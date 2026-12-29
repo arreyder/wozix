@@ -19,15 +19,19 @@ build; `--rebuild` (or `rm -rf build`) forces every stage.
 **Needs:** 65C02, a SmartPort card, **at least 7 RamWorks banks (448 KiB)** —
 8 banks (512 KiB) with the tmpfs — and **a mouse card or Mockingboard**:
 without a timer the keyboard is never read (the boot messages say which was
-found). The VFS and the tmpfs place themselves from a2boot's bank probe
-(A2-1108): the VFS is the top bank (N-1), the main segments park in
-banks-2 and the tmpfs is banks-3; the tmpfs is left out entirely below
-8 banks, so the
+found). The VFS, tmpfs and optional dedicated KEXT bank place themselves
+from a2boot's bank probe (A2-1108/A2-4230): the VFS is the top bank (N-1,
+ZP `$54`), the main segments park in banks-2, the tmpfs is banks-3 (ZP
+`$53`) and a2boot v4 adds the dedicated KEXT bank at banks-4 (ZP `$55`) on
+cards with at least 9 banks (`A2K_KEXT_MIN_BANKS`); the tmpfs is left out
+entirely below 8 banks and the KEXT bank below 9, so the
 same volume loads on 256 KiB, 512 KiB, 1 MB and 4 MB cards. 4 banks
 (256 KiB) boot but cannot schedule a shell — the idle process, the shell
 and a foreground program each need a pool bank — so 256 KiB is routed to
-Wozix-128's process swapping (A2-1122). Every other bank 1..N-2 is a
-process bank. The `a2-1114` line was MAME-qualified by A2-1125 (2 boots,
+Wozix-128's process swapping (A2-1122). Every other bank 1..N-2 (except
+the KEXT placement on 9+ bank cards) is a process bank; `PRC_BANKPROBE`
+skips `$53`, `$54` and `$55` (patch 0063). The `a2-1114` line was
+MAME-qualified by A2-1125 (2 boots,
 62 + 77 checks, 64-bank split card, `ws.hdv` `bc0d5cf7…`); this merged
 P5.2 line is pending re-qualification.
 
@@ -60,8 +64,9 @@ by `__init`'s driver loader (see "Micro-drivers" below).
 | `pdos.c`, `pdos.h` | the calls, on `minix_ro`/`minix_rw` (host-testable) |
 | `b59_direct.c` | the bank-59 entry |
 | `direct.s` | `$BF00` glue, reboot, interrupt gap; run-once `__init`, the micro-driver loader and boot messages |
+| `kext.s`, `kext.cfg` | A2-4230 PR1 dedicated KEXT bank image: 6-byte leaf call gate at `$0200` (`jmp $0203` / `lda #$4B` / `rts`), staged by a2boot v4 in aux bank `banks-4` at 9+ banks; empty of cold modules in PR1 |
 | `drv/` | boot-time micro-drivers (`drv.inc`, `drv.cfg`, `nsc.s`: the No-Slot Clock) loaded from `/lib/drv` into the card's free RAM at boot (A2-929) |
-| `kernel/` | maux patches, applied to a private copy of the patched tree: `0001` boot without ProDOS, `0002` `SYS_POLL` on the console keyboard, `0003` a killed process closes its pipes, `0004` `^C` stops a program that is still loading, `0005` `COPYOUT_ENTRY` copies four bytes a round, `0006` a uid and gid for every process, `SYS_CRED`, and `kill` between users only for root, `0007` a session id for every process, and the x bit asked of a warm spawn, `0008` banks and file slots kept for root, and a console wake at the front of the run queue, `0009` preserves block I/O status across LC bank selection, `0010` `COPYIN_ENTRY` runs in the Language Card, `0011` and `0012` pace the serial line and add the idle receive mode, `0013` a read or write with bit 15 of its count set fails `EAGAIN` instead of waiting (`O_NONBLOCK`), `SYS_POLL` reports a pipe's room and hang-ups, and a drained pipe wakes pollers `0014` LSEG2, where the cold code of `0012`, `0013` and `SER_DETECT` live (`NB_CALLPARM`/`NB_BLCK` stay in LSEG, main RAM, so the bank 1 island can jump to them; the boot image now has the loader's maximum of 8 segments), `0015` socket descriptors on a driver's hook, `0056` a forced `SYS_KILL` closes all the victim's fds before the parent reaps, `0057` `SCH_TICK` makes at most one switch per tick (A2-775), `0058` loader 1 KiB chunks (A2-2932), `0059` type-checked unlink/rmdir in the flat kernel (A2-3678), `0060` quota-aware direct socket listeners (`ksockctl.s`, A2-3525), `0061` native `PD_STAT` (`0xDE`) broker in the LC Bank-1 island (A2-3860) |
+| `kernel/` | maux patches, applied to a private copy of the patched tree: `0001` boot without ProDOS, `0002` `SYS_POLL` on the console keyboard, `0003` a killed process closes its pipes, `0004` `^C` stops a program that is still loading, `0005` `COPYOUT_ENTRY` copies four bytes a round, `0006` a uid and gid for every process, `SYS_CRED`, and `kill` between users only for root, `0007` a session id for every process, and the x bit asked of a warm spawn, `0008` banks and file slots kept for root, and a console wake at the front of the run queue, `0009` preserves block I/O status across LC bank selection, `0010` `COPYIN_ENTRY` runs in the Language Card, `0011` and `0012` pace the serial line and add the idle receive mode, `0013` a read or write with bit 15 of its count set fails `EAGAIN` instead of waiting (`O_NONBLOCK`), `SYS_POLL` reports a pipe's room and hang-ups, and a drained pipe wakes pollers `0014` LSEG2, where the cold code of `0012`, `0013` and `SER_DETECT` live (`NB_CALLPARM`/`NB_BLCK` stay in LSEG, main RAM, so the bank 1 island can jump to them; the boot image now has the loader's maximum of 8 segments), `0015` socket descriptors on a driver's hook, `0056` a forced `SYS_KILL` closes all the victim's fds before the parent reaps, `0057` `SCH_TICK` makes at most one switch per tick (A2-775), `0058` loader 1 KiB chunks (A2-2932), `0059` type-checked unlink/rmdir in the flat kernel (A2-3678), `0060` quota-aware direct socket listeners (`ksockctl.s`, A2-3525), `0061` native `PD_STAT` (`0xDE`) broker in the LC Bank-1 island (A2-3860), `0063` excludes the ZP `$55` dedicated KEXT bank from `PRC_BANKPROBE` (A2-4230), `0064` reclaims 4 B flat headroom with 65C02 `bra` tail branches (A2-4266) |
 | `vfs/` | direct-only fixes and speedups to the pinned Minix VFS: `0003` free counts a byte at a time, `0004` 128-byte bank copies, `0005` `mx_copy` in assembly, `0006` `mx_read` once a zone, `0007` directories walked in the cached zone, `0008` a write counter for `pdos.c`'s remembered path, `0009` the free count, directory scan and name copy in assembly, `0010` `mx_perm`: rwx, search, sticky and the owner of what is created, `0011` a clock for the inodes and a volume that stays dirty once mounted |
 
 Both builds use the [shared series](../vfs/b59-patches/README.md) for
@@ -116,7 +121,7 @@ overruns); `--ppp` remains open.
 |---|---|
 | main `$1000-$12FC` | resident glue (768 B reserved, 3 B spare) |
 | main `$1300-$1AFF` | LSEG: 156 B free (the ABI floor is 67 B) |
-| main `$2000-$A3E5` | flat kernel (33,765 B, the direct kernel build); **1027 B free** below `$A7E8` (floor **512**) |
+| main `$2000-$A3E5` | flat kernel (33,765 B, the direct kernel build; A2-4266 patch 0064 reclaims 4 B with `bra` after patch 0063's KEXT-bank skip); **1027 B free** below `$A7E8` (floor **512**; 1 KiB PR headroom policy) |
 | main `$0A00-$0ABF` | `COPYIN_LC` as the image stages it (a segment of its own, A2-933): copied to the card first thing, free after |
 | main `$A800-$B3FF` | `__init` (code and strings to `$B3E2`: **29 bytes free**, 3 B ABI floor); the io_buffer pool afterwards |
 | main `$B400-$B7FF` | KSEG staging until `kseg` has copied it; then `__init`'s BSS (`bi`, the boot log buffer, the driver log: to `$B7C8`) until `bootmsg` has written `/var/log/dmesg` |
@@ -129,9 +134,10 @@ overruns); `--ppp` remains open.
 | LC `$E100-$E1FF` | Main IRQ entry (`$FFFE` → `BULK_IRQ`) and the shared VFS/file bulk copy (A2-1003). The copies run with IRQs enabled in bounded windows and service the SSC/timer ISR inside them; task switches wait for the syscall boundary, W5100 indirect-pointer access is serialized, and SmartPort firmware still runs IRQs masked with SSC flow held |
 | LC `$E200-$FEFF` | the **driver arena** (7,424 B): `/lib/drv/*.drv` images, below; nothing stays there unless a driver says it is resident. `$FF00-$FFFF` is the vectors and the `RTS` at `$FF58` |
 | LC bank 1 `$D000-$DFFF` | the **LC bank 1 island** (A2-1085 + A2-1090 + A2-3860): 2,710 B at `$D000-$DA96` (procmli2, procpool, procsig2 + the IRQ-clean procsig subset, PSTAT, `b1_stat` broker; 1,111 instructions), staged by a2boot's `lcb1:` record (A2K1 v2/v3); the rest free (**1,386 B** to `$E000`). Reached by `B1_CALL`, the `jmp (cell)` stubs and the SYS_PSTAT/SYS_SIGNAL/SYS_SIGPEND/SYS_DUP2/SYS_FDSTAT table slots, not `KSEG_CALL` |
-| main ZP `$52`-`$54` | A2-1108 placement plane, written by a2boot's `jump_kernel`: `$52` the live bulk bank (swapped to the tmpfs for a Bank-58 call), `$53` the tmpfs bank (`$FF` = none), `$54` the VFS bank. The kernel probe, the page-1 windows and `pdos.c` read them |
+| main ZP `$52`-`$55` | A2-1108/A2-4230 placement plane, written by a2boot's `jump_kernel`: `$52` the live bulk bank (swapped to the tmpfs for a Bank-58 call), `$53` the tmpfs bank (`$FF` = none, below 8 banks), `$54` the VFS bank, `$55` the dedicated KEXT bank (`$FF` = none, below 9 banks; bank `banks-4`). The kernel probe, the page-1 windows and `pdos.c` read them |
 | aux bank N-1 (the VFS) | Minix library and `pdos.c` (own link script, `b59.ld`); the merged `-DA2_TMPFS=1` build ends at `$BBBC` (`.bss` + `.noinit`), 244 B below the fixed page at `$BCB0` (the plain build ends at `$B8FA`, 950 B below; A2-3860/A2-3886's native `PD_STAT` (`0xDE`) broker adds +1,220 B `--tmpfs` / +622 B plain, b59.bin 44,486 B `--tmpfs` / 43,816 B plain, bulkio.lc 253 B / 240 B, moving `pd`'s low byte to `$12` `--tmpfs` / `$50` plain; A2-3816's direct 512 B read fastpath adds +138 B loaded image and A2-3826's 16-bit vfs_copy window adds 29 B on both variants, b59.bin 43,266 B `--tmpfs` / 43,194 B plain, bulkio.lc 253 B / 240 B, moving `pd`'s low byte to `$4E` `--tmpfs` / `$E2` plain; both variants include the 64 B / 70 B `SYS_XUNLINK` type check, which moves `pd`'s low byte to `$21` `--tmpfs` / `$3B` plain; A2-3624/A2-3637/A2-3638/A2-3648/A2-3649/A2-3660/A2-3676/A2-3699/A2-3727 headroom reclaim, with `b59.ld` ASSERTs and the build's `llvm-nm` check guarding the `pdos` pool aliases; A2-3676 moved the fixed ABI page from `$BBD0-$BBFF` to `$BCB0-$BCDF` below the gate floor, changing only fixed-page address operands, no instruction-size/BSS-layout change; A2-3699 reclaimed 520 B on both variants by compiling out the host-only cache counters and specializing the 2-slot LRU (patch 0023), looping `mnt_attach`'s superblock copy and sharing/looping `mx_zone_slot_dbl` helpers in `b59asm.s`, and pinning the pdos aliases relative to `pd`, with the `.bss` pad trimmed 19 B so `pd.fs.cache` keeps its pre-reclaim page offset; A2-3727 reclaimed 771 B more on both variants by scanning `mx_lookup` components in place, narrowing the writer split/write-span types (patch 0024), and sharing `mx_zero`/`mx_copy` for dirent/zero-extend buffers, trimming the `.bss` pad 11 B so `pd.fs.cache` keeps its low-byte page offsets); the gated soft stack is `$BCE0-$BFFF` (top `$C000`), 800 B by `scripts/check-b59-stack.py` |
 | aux bank N-3 (the tmpfs) | the workstation `tmpfs` backend (A2-1042): a flat 64 KiB bank holding the 32-file table and 256-byte pages for `/tmp` and `/var/run`, reached from the VFS bank through the page-one gateway; the plain direct build omits it |
+| aux bank N-4 (the KEXT bank) | dedicated kernel extension RamWorks bank (A2-4230, A2K v4): on cards with at least 9 banks a2boot stages the 6-byte leaf call gate (`kext.s`/`kext.cfg`: `jmp $0203` / `lda #$4B` / `rts`) at `$0200` using ZP `$55` (`$FF` below 9 banks); PR1 is empty of cold modules and has no callers; `PRC_BANKPROBE` excludes the placement from the process free list/pool (patch 0063); the bank is a plain aux 64 KiB bank with the gate at `$0200` |
 
 The consolidated gate-measured ledger is
 [`docs/architecture/rc1-memory-map.md`](../../../docs/architecture/rc1-memory-map.md)
@@ -1037,8 +1043,9 @@ the Minix volume succeeds -- keep `/tmp` and `/var/run` names flat.
 this contract (A2-1251).
 
 The VFS bank keeps its Minix cache and sends named requests to the tmpfs
-bank using the direct VFS page-one gateway; `$53` is zero on a card with
-fewer than 8 banks and the tmpfs is left out. The backend returns an unclaimed path
+bank using the direct VFS page-one gateway; `$53` is `$FF` on a card with
+fewer than 8 banks (never 0, which is an aux-bank/vector index) and the
+tmpfs is left out. The backend returns an unclaimed path
 to Minix. Bank 58 uses its own reference range and temporarily selects
 its bank for nested bulk transfers. ROM-mapped calls use Minix because
 the page-one firmware vector table only has the four original entries.

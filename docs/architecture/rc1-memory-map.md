@@ -70,7 +70,7 @@ A2-3729 added the SYS_XUNLINK change (PR #66); A2-3743 remeasured it on
 below `$BCB0`) and `$AEC7` `--tmpfs` (+64 B over `$AE87`, 3561 B below). The
 same growth moves `pd`'s low byte from main's `$F5`/`$E1` to `$3B` plain /
 `$21` `--tmpfs`. The
-direct flat kernel ended at `$A3E5` (1027 B free on both at 85ae8ab0); A2-3765's SYS_GETDENTS net +39 B moves it to `$A40C` (988 B free on both); A2-3837 reclaims 67 B by factoring the duplicated `lda #ERR_INVAL / jmp PRC_FAIL_A` tails into `PRC_FAILINVAL` (maux patch 0052), restoring `$A3C9` (1055 B free on both, above the 1,024 B floor). A2-3860's native PD_STAT broker spends 28 B, moving the flat end to `$A3E5` (1027 B free, still above the 1,024 B floor).
+direct flat kernel ended at `$A3E5` (1027 B free on both at 85ae8ab0); A2-3765's SYS_GETDENTS net +39 B moves it to `$A40C` (988 B free on both); A2-3837 reclaims 67 B by factoring the duplicated `lda #ERR_INVAL / jmp PRC_FAIL_A` tails into `PRC_FAILINVAL` (maux patch 0052), restoring `$A3C9` (1055 B free on both, above the 1,024 B floor). A2-3860's native PD_STAT broker spends 28 B, moving the flat end to `$A3E5` (1027 B free, still above the 1,024 B floor). A2-4230's patch 0063 spends 4 B on the `PRC_BANKPROBE` KEXT-bank skip (flat end `$A3E9`, 1023 B free); A2-4266's patch 0064 reclaims 4 B with four 3-cycle `bra` tail branches, returning the flat end to `$A3E5` (1027 B free on both plain and `--tmpfs`, above the 1,024 B floor). Bank-59 is unchanged (`$B8FA` plain, 950 B below `$BCB0`; `$BBBC` `--tmpfs`, 244 B below).
 
 The A2-3525 build adds kernel patch 0060 (`ksockctl.s` in KSEG for the
 quota-aware socket control ops). A2-3695 measured it rebased onto trunk
@@ -142,7 +142,7 @@ Bank-1 island is 2,710 B (`$D000-$DA95`, 1,111 instructions, 1,386 B free to
 | Resident glue | `$1000-$12FC` | 768 B reserved, 3 B spare |
 | LSEG | `$1300-$1A64` | **156 B free** to `$1B00` (floor 67); ordinary main RAM, callable with JSR/RTS |
 | LSEG2 staging | `$1B00` | copied to LC Bank 2 by `__init`, then reused |
-| Flat kernel | `$2000-$A3E5` | 33,765 B (`KSEG_LOW`; the direct kernel build); **1027 B free** to `PT_HOLD` `$A7E8` |
+| Flat kernel | `$2000-$A3E5` | 33,765 B (`KSEG_LOW`; the direct kernel build, A2-4266 patch 0064 reclaims 4 B after patch 0063's KEXT-bank skip); **1027 B free** to `PT_HOLD` `$A7E8` |
 | Flat reserve | `$A3E5-$A7E7` | the **≥512 B** flat reserve gate's protected headroom (1027 B now) |
 | `__init` | `$A800-$B3E2` | **29 B free** to `$B400` (floor 3) |
 | Kernel staging + global page | `$B400-$BFFF` | `$B400-$B7FF` KSEG staging then `__init` BSS (`$B7C8`); `$B800-$BBFF` staging then driver-loader buffers (`$BB4B`); `$BC00-$BFFF` staging, `$BF00-$BFFF` the global page |
@@ -169,12 +169,15 @@ select an LC bank of its own; `KSEG_CALL` from it composes.
 
 ## RamWorks banks
 
-a2boot places the two card banks from its boot probe (A2-1108): the VFS
-is the top bank (`banks-1`, main ZP `$54`), main segments park in
-`banks-2`, and the tmpfs is `banks-3` (`$53`; `$FF` = none, below 8
-banks). The A2K1 image is **version 3**: the aux-bank bytes are
-top-relative (1 = VFS, 2 = tmpfs), and version-1/2 images keep their
-literal banks. The operational floor is **7 banks (448 KiB)** — the VFS,
+a2boot places the card banks from its boot probe (A2-1108/A2-4230): the
+VFS is the top bank (`banks-1`, main ZP `$54`), main segments park in
+`banks-2`, the tmpfs is `banks-3` (`$53`; `$FF` = none, below 8 banks),
+and the dedicated KEXT bank is `banks-4` (`$55`; `$FF` = none, below 9
+banks / `A2K_KEXT_MIN_BANKS`). The A2K1 image is **version 4**: the
+aux-bank bytes are top-relative (1 = VFS, 2 = tmpfs, 3 = KEXT), and
+version-1/2 images keep their literal banks; an older stage 2 refuses
+version 4, so `/boot/maux.old` rollback stays clean. The operational
+floor is **7 banks (448 KiB)** — the VFS,
 the idle process, a shell and a foreground program; 8 banks add the
 tmpfs. **4 banks (256 KiB)** is the structural floor: it loads and boots
 but cannot schedule a shell, and the boot ends with the Minix volume
@@ -186,6 +189,7 @@ but cannot schedule a shell, and the boot ends with the Minix volume
 | N-1 | VFS / `pdos.c` Minix library | linked image (`.bss` + `.noinit`, merged `--tmpfs`) ends `$BBBC`, **244 B** below the fixed page `$BCB0` (A2-3860/A2-3886 PD_STAT `0xDE` adds +1,220 B `--tmpfs` / +622 B plain over the A2-3826 `$B6F8`/`$B68C` endpoint: `b59.bin` 44,486 B `--tmpfs` / 43,816 B plain, `bulkio.lc` 253 B / 240 B, `pd` low byte `$12` `--tmpfs` / `$50` plain; A2-3886 packed the wire reply and restored legacy error codes for the other native opcodes; A2-3697 PD_GETDENTS, +1927 B; A2-1568 negative-entry cache; A2-1820 tmpfs `cd`; A2-1920 wide 56-byte entries; A2-1977 restored dircur resume, +100 B; A2-2031 cached inode-zone field batching; A2-2800 12-parameter GET_FILE_INFO mode reply, settled with unconditional scratch staging; A2-3539/A2-3552 lookup cache + per-pid cursor reset; A2-3624 headroom reclaim: noinline cold `mx_rename`/`mx_link`, shared rename scratch, out-of-line double-indirect zone slot, compact `pd_div60`/`pd_div86400` replacing `__udivsi3`, `rc_off` table replacing `__mulhi3`, gpage reuses `arg`; A2-3637: `mx_zone_slot_dbl` in 65C02 assembly (+795 B), scratch moved out of main ZP so Bank-59 `.zp.bss` stays `$A0-$CF` below kernel high ZP; A2-3638: 27 B `.bss` alignment pad restores the pre-reclaim cached-zone page offsets so kernel bulk-copy `LDA abs,X` loops keep their cycle count, net +768 B over A2-3624; A2-3646 caps the `b59.ld` ZP region at `$A0-$CF` with a link ASSERT ending at or below `$D0`; A2-3648/A2-3649: Minix writer path scratch aliases the pdos `scratch`/`resolved` pools on `__mos__` (+192 B), the 64 B `ref_inode` copy is replaced by a 12 B child metadata cache reusing `node` (+52 B plain/+53 B tmpfs), and the text shrink grows the `.bss` alignment pad so `pd`/`resolved`/`scratch` keep their page offsets; A2-3660 adds unconditional `drop_paths()`/`commit_path()` invalidation on every path mutator (including error returns), patch-0022 `_Static_assert` bounds, and shrinks the per-variant pad to 32/68 B to offset its +39 B/+3 B text, preserving the same addresses and headroom; A2-3676 moves the fixed ABI page from `$BBD0-$BBFF` to `$BCB0-$BCDF` inside the 224 B below the 800 B gate floor (+224 B), changing only fixed-page address operands (no instruction-size/BSS-layout change), leaving `pd`/`resolved`/`scratch` and cached-zone page offsets unchanged; A2-3699 compiles the host-only cache counters out and specializes the 2-slot LRU (patch 0023), loops the `mnt_attach` superblock copy and shares/loops `mx_zone_slot_dbl` helpers in `b59asm.s`, and pins the pdos aliases relative to `pd` (+520 B on both variants), trimming the `.bss` pad 19 B so `pd.fs.cache` keeps its pre-reclaim page offset (`pd` low byte `$F5` plain / `$E1` tmpfs); A2-3727 shrinks text 757 B by scanning `mx_lookup` components in place, narrowing the writer split/write-span types (patch 0024), and sharing `mx_zero`/`mx_copy` for dirent/zero-extend buffers, then trims the `.bss` pad 11 B to keep the same `pd` low bytes (+771 B on both variants); `b59.ld` ASSERTs and the build's `llvm-nm` check guard the aliases); the plain build ends `$B8FA` (950 B below), A2-3697 +1790 B; both variants include the 64 B / 70 B `SYS_XUNLINK` type check, which moves `pd`'s low byte to `$21` `--tmpfs` / `$3B` plain; A2-3816 extends the `pd_zone_src` direct path from the loader's 1 KB zone read to ordinary full 512 B block reads (new `tb_want`/`tb_mode` storage, +138 B loaded image), moving the ends to `$B6DB` `--tmpfs` / `$B66F` plain and `pd`'s low byte to `$31` `--tmpfs` / `$C5` plain, with guest sim cycles saving 18,885 cyc per 512 B block (A2-3816 measurement); A2-3826 adds the 16-bit `vfs_copy` batching window (+29 B on both variants; `b59.bin` 43,266 B `--tmpfs` / 43,194 B plain, `bulkio.lc` 253 B `--tmpfs` / 240 B plain), moving the ends to `$B6F8` `--tmpfs` / `$B68C` plain and `pd`'s low byte to `$4E` `--tmpfs` / `$E2` plain before A2-3860; ZP save `$BCB0`, mailbox `$BCD0`; soft stack `$BCE0-$BFFF` (top `$C000`) gated at 800 B by `scripts/check-b59-stack.py` |
 | N-2 | main-segment parking | a2boot's `$0200-$BFFF` staging for the segments it moves before the jump |
 | N-3 | `tmpfs` backend (`--tmpfs` only) | 17,656 B image (`b58.bin`, `.entry` `$0200` → `.noinit` `$46F0`, end `$46F8`, `__file_pages` `$4700`; A2-3697 adds the `0xDC` path, A2-3826 adds 29 B via `b59stub.s`, A2-3860 adds the `PD_STAT` `0xDE` path); flat 64 KiB bank with the 32-file table and 256-byte pages for `/tmp` and `/var/run`; the plain direct build omits it |
+| N-4 | dedicated KEXT bank (A2-4230, A2K v4) | a2boot's aux record 3 stages the 6-byte leaf call gate (`kext.s`/`kext.cfg`: `jmp $0203` / `lda #$4B` / `rts`) at `$0200` on cards with at least 9 banks (`$55`; `$FF` below, bank not reserved); PR1 is empty of cold modules and has no callers; `PRC_BANKPROBE` skips the placement (patch 0063), keeping the bank out of the free list/pool; the flat kernel remains `$A3E5` (1,027 B free) after patch 0064's 4 B `bra` reclaim |
 
 ## Qualification and known limits
 

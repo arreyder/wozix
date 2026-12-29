@@ -1,10 +1,11 @@
 # Direct kernel banked-call ABI
 
 Applies to the direct build with kernel patches 0014 (LSEG2) through
-0061 (A2-3860 native `PD_STAT` broker in the Bank-1 island; 0060 A2-3525
+0064 (A2-4266 flat-headroom `bra` reclaim; 0063 A2-4230 KEXT-bank skip;
+0061 A2-3860 native `PD_STAT` broker in the Bank-1 island; 0060 A2-3525
 quota-aware socket control; 0026 retired).
 Use the generated MAUXPLAY.SYSTEM_Output.txt, direct.map and loaded bytes
-together. Every budget below is the current measurement on the A2-3860
+together. Every budget below is the current measurement on the A2-4266
 direct build (`scripts/check-banked-kernel-abi.py`, `check-rc1-doc-drift.py`);
 the consolidated ledger is [rc1-memory-map.md](rc1-memory-map.md).
 
@@ -99,8 +100,10 @@ inside the island).
 ## Placement and minimum spare bytes
 
 The default A2-995 direct build uses the A2-982 socket layout. Ends are
-exclusive. The Free column is the current headroom at A2-3525 (after
-patch 0060 adds `src/kernel/ksockctl.s` to KSEG);
+exclusive. The Free column is the current headroom at A2-4266 (patch 0063
+spends 4 B on the A2-4230 KEXT-bank skip and patch 0064 reclaims 4 B with
+same-cycle `bra` branches, leaving the flat endpoint and Bank-59 figures
+unchanged from A2-3860);
 `scripts/check-banked-kernel-abi.py` enforces the floors (flat 512, LSEG
 67, LSEG2 249, KSEG 1, `__init` 3, ZP 3). A deliberate spend needs review
 of both the limit and the caller's stack and IRQ paths.
@@ -129,6 +132,17 @@ not a guarantee of firmware safety. The gate checks bound symbols and
 two-byte ZP operands in the Merlin listing. Audit indexed, indirect,
 absolute aliases, firmware and separate linked code before allocating.
 $FF belongs to K_LCBANK under the selected process's ALTZP mapping.
+
+A2-4230's A2K version 4 adds a top-relative dedicated kernel extension
+RamWorks bank: `banks-4` at 9+ banks (`A2K_KEXT_MIN_BANKS`), published in
+main ZP `$55` (`$FF` = none below 9 banks). `PRC_BANKPROBE` skips `$55`
+alongside tmpfs `$53` and VFS `$54`, keeping the bank out of the process
+free list and pool; `os/maux/direct/kext.s` provides the 6-byte leaf call
+gate at `$0200` (`jmp $0203` / `lda #$4B` / `rts`) and is empty of cold
+modules in PR1. The `PRC_BANKPROBE` skip adds 4 B (patch 0063); patch
+0064's four `jmp`→`bra` substitutions reclaim 4 B at the same 3-cycle
+cost, so both plain and `--tmpfs` builds keep the flat endpoint `$A3E5`
+with 1,027 B free (above the 1 KiB policy floor).
 
 ## KSEG_CALL
 

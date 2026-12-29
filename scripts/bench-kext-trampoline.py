@@ -47,10 +47,19 @@ def assemble_kext(out):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--kext', default=DEFAULT_KEXT)
+    ap.add_argument('--emu', default=None,
+                    help='a2emu65 path (default: $A2EMU65, PATH, tools/a2emu65)')
     args = ap.parse_args()
-    emu = shutil.which('a2emu65') or '~/wozix/tools/a2emu65'
-    if not os.path.exists(emu):
-        raise SystemExit('bench-kext-trampoline: a2emu65 not found')
+    if args.emu:
+        emu = args.emu
+    elif os.environ.get('A2EMU65'):
+        emu = os.environ['A2EMU65']
+    else:
+        emu = (shutil.which('a2emu65')
+               or os.path.join(ROOT, 'tools', 'a2emu65'))
+    if not os.path.isfile(emu):
+        raise SystemExit('bench-kext-trampoline: a2emu65 not found at %s '
+                         '(set A2EMU65, pass --emu, or add it to PATH)' % emu)
 
     with tempfile.TemporaryDirectory() as tmp:
         kext = args.kext
