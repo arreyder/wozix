@@ -21,6 +21,12 @@
  * --allow removes it; --status reports inhibited (manual or live PID) or
  * active (A2-4135).
  *
+ * A2-4188: while bouncing, crtblank self-yields (exit 0) when $C01A
+ * RDTEXT shows graphics mode or when /tmp/crtblank.inhibit is active.
+ * Both are sampled at entry, before every frame and on every ~0.2 s
+ * poll slice.  A graphics-mode yield writes nothing at all: the active
+ * graphics program owns $0400-$07FF and restores text mode itself.
+ *
  * The maux console documents ESC[2J, ESC[H and ESC[r;cH only: there is no
  * cursor hide/show and no save/restore, so "restore" is clear+home.  The
  * MouseText pair needs fd 1 in binary mode (text mode sets bit 7).
@@ -135,12 +141,30 @@ static int cb_inhibit_active(void)
     return r == CI_INHIBIT_MANUAL || r == CI_INHIBIT_LIVE;
 }
 
+/* A2-4188: the bounce loop must give the console back without touching
+ * the screen when a graphics program takes over ($C01A RDTEXT bit 7
+ * clear) or when a live inhibit file appears.  These wake codes are
+ * positive (like key/modifier wakes) so main can skip its text restore. */
+#define CB_RC_KEY            1
+#define CB_RC_MODIFIER       2
+#define CB_RC_YIELD_GRAPHICS 3
+#define CB_RC_YIELD_INHIBIT  4
+
+static int cb_yield_code(void)
+{
+    if (ci_is_graphics_mode(*(volatile unsigned char *)0xC01Au))
+        return CB_RC_YIELD_GRAPHICS;
+    if (cb_inhibit_active())
+        return CB_RC_YIELD_INHIBIT;
+    return 0;
+}
+
 /* Enhanced //e modifier-key inputs (PB0/PB1/PB2, read-only; reading
  * them has no strobe-clearing side effect -- $C010 is the strobe clear). */
 #define CB_PB_OPEN   (*(volatile unsigned char *)0xC061)
 #define CB_PB_CLOSED (*(volatile unsigned char *)0xC062)
 #define CB_PB_SHIFT  (*(volatile unsigned char *)0xC063)
-#define CB_MOD_SLICE_TICKS 30UL   /* 0.5 s between modifier samples */
+#define CB_MOD_SLICE_TICKS 12UL   /* 0.2 s modifier / self-yield slice */
 
 static unsigned char cb_mod_sample(void)
 {
@@ -200,24 +224,35 @@ static int cb_wait_once(unsigned long deadline)
  * watch == NULL this is exactly the original single poll. */
 static int cb_wait(unsigned long deadline, struct cb_modwatch *watch)
 {
-    if (!watch || !cb_now())
+    int r, y;
+
+    if (!watch || !cb_now()) {
+        y = cb_yield_code();
+        if (y)
+            return y;
         return cb_wait_once(deadline);
+    }
     if (!watch->seeded)
         cb_modwatch_seed(watch, cb_mod_sample());
     for (;;) {
         unsigned long slice = deadline, now;
-        int r;
 
         if (cb_stop)
             return -1;
+        y = cb_yield_code();
+        if (y)
+            return y;
         now = cb_now();
         if (!deadline || deadline - now > CB_MOD_SLICE_TICKS)
             slice = now + CB_MOD_SLICE_TICKS;
         r = cb_wait_once(slice);
+        y = cb_yield_code();     /* recheck right after every sleep */
+        if (y)
+            return y;
         if (r != 0)
             return r;
         if (cb_modwatch_update(watch, cb_mod_sample()))
-            return 2;               /* modifier wake: no key consumed */
+            return CB_RC_MODIFIER;  /* modifier wake: no key consumed */
         if (deadline && cb_now() >= deadline)
             return 0;
     }
@@ -277,6 +312,10 @@ static int cb_run_saver(const struct cb_cfg *cfg, unsigned char cols,
 
     watch.seeded = 0;
     watch.armed = watch.cand = watch.count = 0;
+    /* A2-4188: never clear/draw over an active graphics mode or inhibit. */
+    r = cb_yield_code();
+    if (r)
+        return r;
     if (cfg->flags == 0) {
         n = cb_s_clear(seq, sizeof seq);
         if (n < 0 || cb_out(seq, n) < 0)
@@ -291,12 +330,18 @@ static int cb_run_saver(const struct cb_cfg *cfg, unsigned char cols,
     cb_mover_init(&m, width, cols);
 
     for (;;) {
+        r = cb_yield_code();
+        if (r)
+            return r;
         if (cb_draw(cfg, &m) < 0)
             return -1;
         next = cb_now();
         next = next ? next + CB_FRAME_TICKS : 0UL;
         r = cb_wait(next, &watch);
         if (r != 0)
+            return r;
+        r = cb_yield_code();     /* after waking, before the next frame */
+        if (r)
             return r;
         cb_mover_step(&m, cols, rows);
     }
@@ -370,7 +415,10 @@ int main(int argc, char **argv)
     drew = 1;
 
 restore:
-    if (drew) {
+    /* A2-4188: yielding to graphics or an inhibit file is not a wake:
+     * write no clear/restore escapes at all (the graphics program owns
+     * $0400-$07FF and restores text mode itself). */
+    if (drew && rc != CB_RC_YIELD_GRAPHICS && rc != CB_RC_YIELD_INHIBIT) {
         n = cb_s_clear(seq, sizeof seq);
         if (n > 0)
             (void)cb_out(seq, n);

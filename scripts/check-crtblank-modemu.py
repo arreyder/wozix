@@ -121,11 +121,142 @@ def ensure_bins():
 
 
 def build_sim(tmp):
+    """Build cmdsim_a2_4144 plus A2-4188 mid-run probe actions.
+
+    The checked-in fixture (os/maux/, 0 kernel bytes) stays untouched; the
+    temp copy adds --poll-poke N:ADDR:VALUE and --poll-file N:NAME:PATH so
+    the guest's $C01A and /tmp/crtblank.inhibit can change while crtblank
+    is already inside its bounce loop, and logs guest writes to
+    $0400-$07FF / $C051.
+    """
+    src = open(SIM_C, encoding="utf-8").read()
+    patches = [
+        ("static Child children[MAXCHILD];\n",
+         "static Child children[MAXCHILD];\n"
+         "typedef struct { int poll; uint16_t addr; uint8_t val; } PollPoke;\n"
+         "typedef struct { int poll; char name[64]; char path[512]; } PollFile;\n"
+         "static PollPoke poll_pokes[16];\n"
+         "static int npoll_pokes;\n"
+         "static PollFile poll_files[16];\n"
+         "static int npoll_files;\n"
+         "static unsigned long screen_writes, c051_writes;\n"),
+        ("        if (!strcmp(a, \"--log-io\")) {\n",
+         "        if (!strcmp(a, \"--poll-poke\") && v) {\n"
+         "            unsigned long p, ad, vl;\n"
+         "            if (sscanf(v, \"%lu:%lu:%lu\", &p, &ad, &vl) != 3 ||\n"
+         "                p < 1 || p > POLL_MAX_N || ad > 0xFFFF || vl > 0xFF ||\n"
+         "                npoll_pokes >= 16) {\n"
+         "                fprintf(stderr, \"cmdsim_a2_4144: bad --poll-poke %s\\n\", v);\n"
+         "                return 125;\n"
+         "            }\n"
+         "            poll_pokes[npoll_pokes].poll = (int)p;\n"
+         "            poll_pokes[npoll_pokes].addr = (uint16_t)ad;\n"
+         "            poll_pokes[npoll_pokes].val = (uint8_t)vl;\n"
+         "            npoll_pokes++;\n"
+         "            ++i;\n"
+         "        } else if (!strcmp(a, \"--poll-file\") && v) {\n"
+         "            const char *c1 = strchr(v, ':');\n"
+         "            const char *c2 = c1 ? strchr(c1 + 1, ':') : NULL;\n"
+         "            char *endp;\n"
+         "            unsigned long p;\n"
+         "            size_t nl;\n"
+         "            char nb[64];\n"
+         "            if (!c1 || !c2 || c1 == v || c2 == c1 + 1 || !c2[1] ||\n"
+         "                npoll_files >= 16 ||\n"
+         "                strlen(c2 + 1) >= sizeof poll_files[0].path) {\n"
+         "                fprintf(stderr, \"cmdsim_a2_4144: bad --poll-file %s\\n\", v);\n"
+         "                return 125;\n"
+         "            }\n"
+         "            errno = 0;\n"
+         "            p = strtoul(v, &endp, 10);\n"
+         "            nl = (size_t)(c2 - (c1 + 1));\n"
+         "            if (errno || endp != c1 || p < 1 || p > POLL_MAX_N ||\n"
+         "                nl >= sizeof nb) {\n"
+         "                fprintf(stderr, \"cmdsim_a2_4144: bad --poll-file %s\\n\", v);\n"
+         "                return 125;\n"
+         "            }\n"
+         "            memcpy(nb, c1 + 1, nl);\n"
+         "            nb[nl] = 0;\n"
+         "            upper_name(nb);\n"
+         "            poll_files[npoll_files].poll = (int)p;\n"
+         "            snprintf(poll_files[npoll_files].name,\n"
+         "                     sizeof poll_files[0].name, \"%s\", nb);\n"
+         "            snprintf(poll_files[npoll_files].path,\n"
+         "                     sizeof poll_files[0].path, \"%s\", c2 + 1);\n"
+         "            npoll_files++;\n"
+         "            ++i;\n"
+         "        } else if (!strcmp(a, \"--log-io\")) {\n"),
+        ("        poll_count++;\n"
+         "        for (i = 0; i < npoll_ev; ++i)\n",
+         "        poll_count++;\n"
+         "        for (i = 0; i < npoll_pokes; ++i)\n"
+         "            if (poll_pokes[i].poll == poll_count) {\n"
+         "                ram[poll_pokes[i].addr] = poll_pokes[i].val;\n"
+         "                logline(\"poll-poke n=%d addr=0x%04X value=0x%02X\",\n"
+         "                        poll_count, poll_pokes[i].addr,\n"
+         "                        poll_pokes[i].val);\n"
+         "            }\n"
+         "        for (i = 0; i < npoll_files; ++i)\n"
+         "            if (poll_files[i].poll == poll_count) {\n"
+         "                int fi = find_any_file(poll_files[i].name);\n"
+         "                if (fi < 0) {\n"
+         "                    if (nfiles >= MAXFILES) {\n"
+         "                        sys_err(ERR_NOMEM);\n"
+         "                        return;\n"
+         "                    }\n"
+         "                    fi = nfiles++;\n"
+         "                    memset(&files[fi], 0, sizeof files[fi]);\n"
+         "                    snprintf(files[fi].name,\n"
+         "                             sizeof files[fi].name, \"%s\",\n"
+         "                             poll_files[i].name);\n"
+         "                }\n"
+         "                if (files[fi].data)\n"
+         "                    free(files[fi].data);\n"
+         "                files[fi].data =\n"
+         "                    readfile(poll_files[i].path, &files[fi].len);\n"
+         "                files[fi].cap = files[fi].len;\n"
+         "                files[fi].present = 1;\n"
+         "                files[fi].is_dir = 0;\n"
+         "                files[fi].writable = 1;\n"
+         "                files[fi].have_host = 0;\n"
+         "                logline(\"poll-file n=%d name=%s len=%zu present=1\",\n"
+         "                        poll_count, files[fi].name, files[fi].len);\n"
+         "            }\n"
+         "        for (i = 0; i < npoll_ev; ++i)\n"),
+        ("static void shim_write(uint16_t a, uint8_t v)\n"
+         "{\n"
+         "    ram[a] = v;\n"
+         "}\n",
+         "static void shim_write(uint16_t a, uint8_t v)\n"
+         "{\n"
+         "    if (a >= 0x0400u && a <= 0x07FFu)\n"
+         "        screen_writes++;\n"
+         "    if (a == 0xC051u) {\n"
+         "        c051_writes++;\n"
+         "        logline(\"write C051 value=0x%02X\", v);\n"
+         "    }\n"
+         "    ram[a] = v;\n"
+         "}\n"),
+        ("    logline(\"exit status=%d cycles=%ld syscalls=%ld tick=%u\",\n"
+         "            guest_status, cycles, syscall_count, tick_value);\n",
+         "    logline(\"exit status=%d cycles=%ld syscalls=%ld tick=%u \"\n"
+         "            \"screen_writes=%lu c051_writes=%lu\",\n"
+         "            guest_status, cycles, syscall_count, tick_value,\n"
+         "            screen_writes, c051_writes);\n"),
+    ]
+    for old, new in patches:
+        if src.count(old) != 1:
+            raise TestFail("cmdsim_a2_4144 patch anchor count %d: %r" %
+                           (src.count(old), old[:60]))
+        src = src.replace(old, new, 1)
+    dyn_c = os.path.join(tmp, "cmdsim_a2_4188_dyn.c")
+    with open(dyn_c, "w", encoding="utf-8") as f:
+        f.write(src)
     sim = os.path.join(tmp, "cmdsim_a2_4144")
     r = subprocess.run(
         [os.environ.get("CC", "cc"), "-std=gnu99", "-O2", "-Wall", "-Wextra",
          "-Werror", "-I", os.path.join(ROOT, "tools/vendor/vrEmu6502/src"),
-         SIM_C, VREMU_C, "-o", sim],
+         dyn_c, VREMU_C, "-o", sim],
         capture_output=True, text=True, timeout=120)
     if r.returncode:
         raise TestFail("cmdsim_a2_4144 build failed:\n" + r.stderr[-3000:])
@@ -176,11 +307,12 @@ def run_guest(tmp, sim, tag, binpath, args, rf=None, wf=None, wnew=None,
 
 
 def run_crtblank(tmp, sim, tag, flags, files=None, kill_rules=(),
-                 extra=()):
+                 extra=(), wnew=None):
     ex = list(extra)
     for kr in kill_rules:
         ex += ["--kill-rule", kr]
-    wnew = ["CRTBLANK.INHIBIT"] if "--inhibit" in flags else []
+    if wnew is None:
+        wnew = ["CRTBLANK.INHIBIT"] if "--inhibit" in flags else []
     return run_guest(tmp, sim, tag, CRT_BIN, ["crtblank"] + list(flags),
                      rf=files, wnew=wnew, extra=ex, max_cycles=5000000)
 
@@ -360,6 +492,100 @@ def run_compiled_guest_tests(tmp):
        "status_read_error must not probe kill:\n" + r.log)
     ck(log_has(r, "read fd=3 name=CRTBLANK.INHIBIT req=33 result=err=0x45"),
        "status_read_error read log:\n" + r.log)
+
+    # --- crtblank A2-4188: self-yield inside the bounce loop ----------------
+    # A frame is clear (ESC[2J ESC[H) + move + glyph $40 $41 + move + HH:MM.
+    frame_clear = "\x1b[2J\x1b[H"
+    def one_frame(text):
+        return (text.count(frame_clear) == 1 and
+                text.count("\x1b[1;1H") == 1 and
+                text.count("\x1b[1;4H") == 1 and
+                "@A" in text and re.search(r"\d\d:\d\d", text) is not None and
+                "crtblank: awake" not in text)
+
+    # 1. Already bouncing in text mode; $C01A becomes graphics (0x00) on
+    #    poll #2.  Must exit 0 with exactly the first frame (no restore
+    #    clear / awake text / second frame), no screen RAM or $C051 write.
+    r = run_crtblank(tmp, sim, "crt_yield_graphics", ["-n", "-m", "-c"],
+                     extra=["--poke", "0xC01A:0x80",
+                            "--poll-poke", "2:%d:0" % 0xC01A])
+    ck(r.rc == 0, "crtblank graphics yield rc=%d stderr=%r" %
+       (r.rc, r.stderr))
+    ck(one_frame(r.out), "crtblank graphics yield output=%r" % r.out)
+    ck(log_has(r, "poll-poke n=2 addr=0xC01A value=0x00"),
+       "graphics transition not injected:\n" + r.log)
+    ck(log_has(r, "screen_writes=0 c051_writes=0"),
+       "graphics yield touched screen/C051:\n" + r.log)
+    ck(not any("signo=0" in l for l in r.log.splitlines()),
+       "graphics yield probed inhibit:\n" + r.log)
+    m = re.search(r"exit status=0 .* tick=(\d+)", r.log)
+    ck(m is not None, "graphics yield exit tick missing:\n" + r.log)
+    if m:
+        pt = re.search(r"poll-poke n=2 .*", r.log)
+        pm = re.search(r"poll n=2 .* tick=(\d+) ", r.log)
+        ck(pm is not None, "graphics yield poll tick missing:\n" + r.log)
+        if pm:
+            # Transition occurs at poll #2; it must exit at that same
+            # check, not one 120-tick frame later (<0.5 s = 30 ticks).
+            ck(int(m.group(1)) - int(pm.group(1)) < 30,
+               "graphics yield delayed: exit=%s poll=%s" %
+               (m.group(1), pm.group(1)))
+
+    # 2. Already bouncing in text mode; /tmp/crtblank.inhibit appears with a
+    #    live PID (42) on poll #2.  Must exit 0 cleanly with no extra frame.
+    inh_host = os.path.join(tmp, "crt_yield_inhibit_live")
+    os.makedirs(inh_host, exist_ok=True)
+    inh_file = os.path.join(inh_host, "inhibit.txt")
+    open(inh_file, "wb").write(b"42\n")
+    r = run_crtblank(tmp, sim, "crt_yield_inhibit", ["-n", "-m", "-c"],
+                     kill_rules=("42:0",), wnew=["CRTBLANK.INHIBIT"],
+                     extra=["--poke", "0xC01A:0x80",
+                            "--poll-file",
+                            "2:CRTBLANK.INHIBIT:%s" % inh_file])
+    ck(r.rc == 0, "crtblank inhibit yield rc=%d stderr=%r" %
+       (r.rc, r.stderr))
+    ck(one_frame(r.out), "crtblank inhibit yield output=%r" % r.out)
+    ck(log_has(r, "poll-file n=2 name=CRTBLANK.INHIBIT len=3 present=1"),
+       "inhibit creation not injected:\n" + r.log)
+    ck(log_has(r, "kill pid=42 signo=0 result=ok"),
+       "live inhibit PID probe missing:\n" + r.log)
+    ck(log_has(r, "screen_writes=0 c051_writes=0"),
+       "inhibit yield touched screen/C051:\n" + r.log)
+
+    # 3. Graphics or inhibit already active at entry: no draw at all.
+    r = run_crtblank(tmp, sim, "crt_entry_graphics", ["-n", "-m", "-c"],
+                     extra=["--poke", "0xC01A:0x00"])
+    ck(r.rc == 0 and r.out == "",
+       "entry graphics must exit 0 with empty stdout: rc=%d out=%r" %
+       (r.rc, r.out))
+    ck(log_has(r, "screen_writes=0 c051_writes=0"),
+       "entry graphics touched screen/C051:\n" + r.log)
+
+    # 4. Normal text-mode saver still draws and keyboard-wakes with text
+    #    restore (second clear + awake marker).
+    r = run_crtblank(tmp, sim, "crt_text_key_wake", ["-n", "-m", "-c"],
+                     extra=["--poke", "0xC01A:0x80",
+                            "--poll-at", "2:ready:0x01"])
+    ck(r.rc == 0, "crtblank text key wake rc=%d stderr=%r" %
+       (r.rc, r.stderr))
+    ck(r.out.count(frame_clear) == 2 and "@A" in r.out and
+       "crtblank: awake" in r.out,
+       "text key wake output=%r" % r.out)
+    ck(log_has(r, "poll n=2 mask=0x01") and
+       log_has(r, "result=ready:0x01"),
+       "text key wake poll missing:\n" + r.log)
+    ck(log_has(r, "screen_writes=0 c051_writes=0"),
+       "text key wake touched screen/C051:\n" + r.log)
+
+    # 5. Default blank mode (no glyph/clock) still blanks and wakes in text.
+    r = run_crtblank(tmp, sim, "crt_blank_key_wake", ["-n"],
+                     extra=["--poke", "0xC01A:0x80",
+                            "--poll-at", "2:ready:0x01"])
+    ck(r.rc == 0 and r.out.count(frame_clear) == 2 and
+       "crtblank: awake" in r.out,
+       "default blank key wake rc/out=%d %r" % (r.rc, r.out))
+    ck(log_has(r, "screen_writes=0 c051_writes=0"),
+       "default blank wake touched screen/C051:\n" + r.log)
 
     # --- mshwrap: $C01A graphics guard vs text ----------------------------
     for tag, rd in [("msh_text_80", 0x80), ("msh_text_a0", 0xA0)]:
