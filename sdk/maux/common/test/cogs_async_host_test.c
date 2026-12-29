@@ -14,17 +14,6 @@
 
 #include <cogs.h>
 
-/* A2-4119 red-first fallbacks: the fixed SDK defines these in cogs.h /
- * errno.h; the guards let this suite compile against the pre-fix tree so
- * every new test fails on behaviour, not on a missing macro. */
-#ifndef COGS_AQ_QUARANTINED
-#define COGS_AQ_QUARANTINED 5
-#endif
-#ifndef EMSGSIZE
-#define EMSGSIZE 90
-#endif
-#define A2_4119_CLOCK_BAD 0xFFFFFFFFUL
-
 /* sdk/maux/include/errno.h's non-cc65 arm addresses _errno directly (the
  * LLVM-MOS library defines it; the host test owns the one definition). */
 int _errno;
@@ -311,12 +300,10 @@ static void test_error_and_timeout(void)
     f.clock += 101UL;
     check(cogs_aq_poll(&aq, &ev) == 1 && ev.kind == COGS_AQ_TIMEOUT && ev.len == 0,
           "the deadline produces one timeout event");
-    check(aq.state == COGS_AQ_FAILED && aq.last_err == ETIMEDOUT,
-          "the timeout fails the transaction");
-    check(cogs_aq_poll(&aq, &ev) == 0, "the timeout is reported once, not again");
-
-    check(aq.state == COGS_AQ_QUARANTINED,
-          "the timeout quarantines the session");
+    check(aq.state == COGS_AQ_QUARANTINED && aq.last_err == ETIMEDOUT,
+          "the timeout quarantines the transaction");
+    check(cogs_aq_poll(&aq, &ev) == -1 && errno == EIO,
+          "the timeout is reported once, then polling fails EIO");
     check(cogs_aq_submit(&aq, 0x05, 0x85, 0, 0, 100) == -1 && errno == EIO,
           "a quarantined session refuses a new submit with EIO");
     check(cogs_aq_poll(&aq, &ev) == -1 && errno == EIO,
@@ -378,7 +365,7 @@ static void test_clock_wrap_and_conversion(void)
 
     memset(&aq, 0, sizeof aq);
     memset(&f, 0, sizeof f);
-    f.clock = A2_4119_CLOCK_BAD;
+    f.clock = COGS_AQ_CLOCK_BAD;
     check(cogs_aq_open(&aq, &XPORT, &f) == 0, "clockbad: open");
     check(cogs_aq_submit(&aq, 0x05, 0x85, 0, 0, 1000) == -1 && errno == EIO &&
               f.sn == 0 && aq.state == COGS_AQ_FAILED,
@@ -386,7 +373,7 @@ static void test_clock_wrap_and_conversion(void)
     f.clock = 1000UL;
     check(cogs_aq_submit(&aq, 0x05, 0x85, 0, 0, 1000) == 0,
           "clockbad: submit succeeds once the clock runs");
-    f.clock = A2_4119_CLOCK_BAD;
+    f.clock = COGS_AQ_CLOCK_BAD;
     check(cogs_aq_poll(&aq, &ev) == -1 && errno == EIO &&
               aq.state == COGS_AQ_QUARANTINED,
           "clockbad: a vanishing clock fails EIO instead of hanging");
@@ -435,6 +422,21 @@ static void test_late_reply_quarantine(void)
     check(cogs_aq_poll(&aq, &ev) == 1 && ev.kind == 0x85 && ev.len == 2 &&
               memcmp(cogs_aq_payload(&aq), "\x03\x04", 2) == 0,
           "late: the fresh reply completes the fresh request");
+
+    /* Explicit reset: same transport, clears quarantine/counters and forces
+     * a resync acquire. */
+    f.clock = 0;
+    check(cogs_aq_submit(&aq, 0x05, 0x85, 0, 0, 1000) == 0,
+          "late: submit for explicit reset case");
+    f.clock = 2000UL;
+    check(cogs_aq_poll(&aq, &ev) == 1 && ev.kind == COGS_AQ_TIMEOUT &&
+              aq.state == COGS_AQ_QUARANTINED,
+          "late: second timeout quarantines again");
+    check(cogs_aq_reset(&aq) == 0 && aq.state == COGS_AQ_IDLE &&
+              f.qn == 0 && aq.skipped == 0 && aq.matches == 0,
+          "late: cogs_aq_reset clears quarantine, queue and counters");
+    check(cogs_aq_submit(&aq, 0x05, 0x85, 0, 0, 1000) == 0,
+          "late: reset session submits again");
     cogs_aq_close(&aq);
 }
 
@@ -461,6 +463,7 @@ static void test_oversize_payload(void)
           "oversize: the frame was consumed and nothing is left");
     check(cogs_aq_submit(&aq, 0x20, COGS_AQ_HTTP_DONE, "\x00\x00", 2, 1000) == 0,
           "oversize: a fresh submit is allowed after the consumed error");
+    big[0] = 0;                         /* socket 0 DATA payload */
     fx_push(&f, COGS_AQ_DATA, big, COGS_AQ_FRAME_MAX);
     check(cogs_aq_poll(&aq, &ev) == 1 && ev.kind == COGS_AQ_DATA &&
               ev.len == COGS_AQ_FRAME_MAX &&
@@ -481,6 +484,7 @@ static void test_socket_demux(void)
     static const unsigned char errff[] = { 0xFF, 10, 1, 'X' };
     static const unsigned char done3[] = { 3, 0x2C, 0x01, 0, 0, 0, 0 };
     static const unsigned char done0[] = { 0, 0xC8, 0, 10, 0, 0, 0 };
+    static const unsigned char done1[] = { 1, 0xC8, 0, 10, 0, 0, 0 };
     static const unsigned char data3[] = { 3, 'A', 'B' };
     static const unsigned char connected1[] = { 1, 0 };
     static const unsigned char connected2[] = { 2, 0 };
@@ -537,16 +541,19 @@ static void test_socket_demux(void)
     check(cogs_aq_submit(&aq, 0x10, 0x90, conn2, sizeof conn2, 1000) == -1 &&
               errno == EBUSY,
           "demux: socket 1 is still busy");
-    fx_push(&f, COGS_AQ_HTTP_DONE, done0, sizeof done0);
-    fx_push(&f, COGS_AQ_HTTP_DONE, done0, sizeof done0);
-    /* Drain nothing: the queue holds two frames; first is foreign, second too.
-     * Replace with the matching socket 1 frame after draining. */
-    check(cogs_aq_poll(&aq, &ev) == 0 && cogs_aq_poll(&aq, &ev) == 0,
-          "demux: two more foreign socket 0 completions skipped");
     fx_push(&f, COGS_AQ_DATA, (const unsigned char *)"\x01\xAA", 2);
     check(cogs_aq_poll(&aq, &ev) == 1 && ev.kind == COGS_AQ_DATA &&
-              aq.state == COGS_AQ_DONE,
-          "demux: a socket 1 DATA frame does not complete the HTTP request");
+              ev.len == 2 && aq.state == COGS_AQ_BUSY,
+          "demux: a matching socket 1 DATA frame does not end the transaction");
+    fx_push(&f, COGS_AQ_HTTP_DONE, done0, sizeof done0);
+    fx_push(&f, COGS_AQ_HTTP_DONE, done0, sizeof done0);
+    check(cogs_aq_poll(&aq, &ev) == 0 && cogs_aq_poll(&aq, &ev) == 0 &&
+              aq.skipped == 7 && aq.state == COGS_AQ_BUSY,
+          "demux: two more foreign socket 0 completions skipped");
+    fx_push(&f, COGS_AQ_HTTP_DONE, done1, sizeof done1);
+    check(cogs_aq_poll(&aq, &ev) == 1 && ev.kind == COGS_AQ_HTTP_DONE &&
+              cogs_aq_payload(&aq)[0] == 1 && aq.state == COGS_AQ_DONE,
+          "demux: socket 1 HTTP_DONE completes the socket 1 request");
 
     check(cogs_aq_submit(&aq, 0x10, 0x90, conn2, sizeof conn2, 1000) == 0,
           "demux: CONNECT on socket 2");

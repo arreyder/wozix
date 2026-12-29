@@ -59,7 +59,8 @@ int __fastcall__ __mappederrno(unsigned char code);
 #define ENOTCONN 36
 #define EHOSTUNREACH 37
 #define ENOTSUP 38
-#define __MAUX_ELAST 38
+#define EMSGSIZE 39
+#define __MAUX_ELAST 39
 #else
 #define _ERRNO_H_
 extern int _errno;
@@ -96,6 +97,7 @@ extern int _errno;
 #define ENOTEMPTY 39
 #define EILSEQ 84
 #define EUNKNOWN 85
+#define EMSGSIZE 90
 #define ECONNRESET 104
 #define ENOTCONN 107
 #define ETIMEDOUT 110

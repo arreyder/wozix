@@ -635,8 +635,9 @@ static void test_transactions(void)
         f.clock += 200;
         check(cogs_aq_poll(&aq, &ev) == 1 && ev.kind == COGS_AQ_TIMEOUT,
               "txn: the deadline yields exactly one TIMEOUT");
-        check(aq.state == COGS_AQ_FAILED && cogs_aq_poll(&aq, &ev) == 0,
-              "txn: after the timeout the session is FAILED and quiet");
+        check(aq.state == COGS_AQ_QUARANTINED &&
+                  cogs_aq_poll(&aq, &ev) == -1 && errno == EIO,
+              "txn: after the timeout the session is QUARANTINED and polling fails EIO");
     }
 
     cogs_aq_close(&aq);

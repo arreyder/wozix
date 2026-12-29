@@ -48,10 +48,11 @@ def check(cond, what):
         print("FAIL: %s" % what)
 
 
-def run_unit(tmp, name, sources):
+def run_unit(tmp, name, sources, defs=()):
     exe = os.path.join(tmp, name)
-    subprocess.run(["gcc", "-std=c99", "-Wall", "-Wextra", "-Werror",
-                    "-I", INC] + sources + ["-o", exe], check=True)
+    subprocess.run(["gcc", "-std=c99", "-Wall", "-Wextra", "-Werror"] +
+                   list(defs) + ["-idirafter", INC] + sources +
+                   ["-o", exe], check=True)
     out = subprocess.run([exe], capture_output=True, text=True)
     last = out.stdout.strip().splitlines()[-1] if out.stdout.strip() else ""
     check(out.returncode == 0 and "0 failed" in last,
@@ -59,7 +60,7 @@ def run_unit(tmp, name, sources):
     return last
 
 
-def run_unit_sanitized(tmp, name, sources):
+def run_unit_sanitized(tmp, name, sources, defs=()):
     """A2-1499: the lifetime case needs ASan's stack-use-after-return
     detection, which only clang's fake stack provides
     (-fsanitize-address-use-after-return=always plus
@@ -72,7 +73,8 @@ def run_unit_sanitized(tmp, name, sources):
     if os.path.basename(cc).startswith("clang"):
         flags.append("-fsanitize-address-use-after-return=always")
     subprocess.run([cc, "-std=c99", "-Wall", "-Wextra", "-Werror"] + flags +
-                   ["-I", INC] + sources + ["-o", exe], check=True)
+                   list(defs) + ["-idirafter", INC] + sources +
+                   ["-o", exe], check=True)
     env = dict(os.environ, ASAN_OPTIONS="detect_stack_use_after_return=1")
     out = subprocess.run([exe], capture_output=True, text=True, env=env)
     last = out.stdout.strip().splitlines()[-1] if out.stdout.strip() else ""
@@ -83,7 +85,8 @@ def run_unit_sanitized(tmp, name, sources):
 def check_header_contract():
     hdr = open(os.path.join(INC, "cogs.h"), errors="replace").read()
     for sym in ("cogs_aq_open", "cogs_aq_submit", "cogs_aq_poll",
-                "cogs_aq_write", "cogs_aq_close", "COGS_AQ_DATA",
+                "cogs_aq_write", "cogs_aq_close", "cogs_aq_reset",
+                "COGS_AQ_QUARANTINED", "COGS_AQ_CLOCK_BAD", "COGS_AQ_DATA",
                 "COGS_AQ_HTTP_DONE", "COGS_AQ_ERROR"):
         check(sym in hdr, "<cogs.h> declares %s" % sym)
     kst = open(os.path.join(INC, "kstat.h"), errors="replace").read()
@@ -114,6 +117,14 @@ def main():
                            [os.path.join(COMMON, "cogs_async.c"),
                             os.path.join(COMMON, "cogs_open.c"),
                             os.path.join(TEST, "cogs_open_host_test.c")])
+        run_unit(tmp, "cogs_port_host_test",
+                 [os.path.join(COMMON, "cogs_port.c"),
+                  os.path.join(TEST, "cogs_port_host_test.c")],
+                 defs=("-DCOGS_PORT_HOST_TEST",))
+        run_unit_sanitized(tmp, "cogs_port_host_test",
+                           [os.path.join(COMMON, "cogs_port.c"),
+                            os.path.join(TEST, "cogs_port_host_test.c")],
+                           defs=("-DCOGS_PORT_HOST_TEST",))
         check_header_contract()
     print("test-cogs-async: %d checks, %d failed" % (CHECKS, FAILS))
     return 1 if FAILS else 0

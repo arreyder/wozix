@@ -19,9 +19,10 @@
  * Ownership: the FIFOs are one shared resource. Opening a session takes the
  * exclusive lease, so a second opener fails EBUSY and a raw cogs_aq_write()
  * while a transaction is in flight fails EBUSY too; close, exit or an error
- * end releases it. The lease is enforced by the transport (cogs_port.c takes
- * an atomic /var/run directory on Wozix), and the state machine refuses the
- * same operations even when a transport lease is not available.
+ * end releases it. The lease is enforced by the transport (cogs_port.c keeps
+ * an owned /var/run PID lease file on Wozix and reclaims stale owners), and
+ * the state machine refuses the same operations even when a transport lease
+ * is not available.
  *
  * No card, no lease: cogs_aq_open() returns -1 with ENODEV, which is the
  * documented fallback path for the 65C02 software implementation.
@@ -59,6 +60,12 @@
 #define COGS_AQ_BUSY      2     /* a request is in flight */
 #define COGS_AQ_DONE      3     /* its terminal event arrived */
 #define COGS_AQ_FAILED    4     /* it ended in ERROR or a timeout */
+#define COGS_AQ_QUARANTINED 5   /* timed out/desynced: close or reset first */
+
+/* now() returns COGS_AQ_CLOCK_BAD when the 60 Hz tick source is absent or
+ * frozen (maux_tick error, or timer mode 0 unprobed / 3 cooperative), so a
+ * deadline-bearing operation fails closed instead of spinning forever. */
+#define COGS_AQ_CLOCK_BAD 0xFFFFFFFFUL
 
 struct cogs_aq_xport {
     /* Take the exclusive FIFO lease. 0 on success, else -1 with errno set:
@@ -73,7 +80,8 @@ struct cogs_aq_xport {
      * pending, -1 on a transport error. */
     int (*recv)(void *ctx, unsigned char *payload, unsigned cap, unsigned *len,
                 unsigned char *op);
-    /* Monotonic milliseconds, for deadlines only (no absolute meaning). */
+    /* Monotonic 32-bit 60 Hz ticks, wrapping; COGS_AQ_CLOCK_BAD when no
+     * ticking timer source exists. */
     unsigned long (*now)(void *ctx);
 };
 
@@ -88,7 +96,9 @@ struct cogs_aq {
     unsigned char last_err;     /* sticky errno-style code, 0 = none */
     unsigned char matches;      /* transactions completed */
     unsigned char skipped;      /* events that were not this transaction's */
-    unsigned long deadline;     /* when the in-flight request times out */
+    unsigned char tx_sock;      /* in-flight request socket, 0xFF = untracked */
+    unsigned char timed;        /* 1 while deadline is armed */
+    unsigned long deadline;     /* absolute 32-bit 60 Hz tick, 0 = none */
     unsigned char buf[COGS_AQ_FRAME_MAX];
 };
 
@@ -105,7 +115,8 @@ int cogs_aq_open(struct cogs_aq *aq, const struct cogs_aq_xport *x, void *ctx);
  * The payload is staged in aq->buf behind the 3-byte header, so it may be at
  * most COGS_AQ_FRAME_MAX - 3 bytes (A2-1832: the old bound let a 1,040-byte
  * payload run 3 bytes past aq->buf). 0, or -1 with errno EBADF (no session)
- * / EBUSY (one already in flight) / EINVAL (too long). */
+ * / EIO (quarantined or no ticking clock for a timed request) / EBUSY (one
+ * already in flight) / EINVAL (too long). */
 int cogs_aq_submit(struct cogs_aq *aq, unsigned char op, unsigned char want_op,
                    const void *payload, unsigned len, unsigned timeout_ms);
 
@@ -121,12 +132,22 @@ int cogs_aq_submit_frame(struct cogs_aq *aq, unsigned char want_op,
                          unsigned timeout_ms);
 
 /* Read at most one pending frame. 1 = an event was returned in *ev,
- * 0 = nothing pending yet, -1 = an error (errno EBADF when not open).
- * A timeout is reported here once, as kind COGS_AQ_TIMEOUT. */
+ * 0 = nothing pending yet, -1 = an error (errno EBADF when not open, EIO on
+ * a quarantined/desynced session or unavailable clock, EMSGSIZE on an
+ * oversize receive frame). Socket-scoped events for another socket are
+ * consumed and counted in skipped. A timeout is reported here once, as kind
+ * COGS_AQ_TIMEOUT, and quarantines the session until close or reset. */
 int cogs_aq_poll(struct cogs_aq *aq, struct cogs_aq_event *ev);
 
+/* Explicitly reset a live session: drop the lease, clear all counters and
+ * quarantine state, reacquire (the transport resynchronizes its parser and
+ * flushes stale replies), and return to COGS_AQ_IDLE. 0, or -1 with errno
+ * (EBADF when closed, or the transport's acquire errno, leaving CLOSED). */
+int cogs_aq_reset(struct cogs_aq *aq);
+
 /* A raw frame write that is NOT part of an async transaction. 0, or -1 with
- * errno EBUSY while one is in flight (the single-FIFO-owner rule) / EBADF. */
+ * errno EBUSY while one is in flight (the single-FIFO-owner rule) / EIO when
+ * quarantined / EBADF. */
 int cogs_aq_write(struct cogs_aq *aq, const void *frame, unsigned len);
 
 /* Release the lease and return to COGS_AQ_CLOSED. Safe on any state. */

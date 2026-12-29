@@ -26,6 +26,49 @@
 #pragma clang attribute push(__attribute__((section(".lc.text"), noinline)), apply_to = function)
 #endif
 
+#define AQ_SOCK_NONE 0xFF
+
+/* Request payload[0] is the socket for the socket-scoped commands. */
+static unsigned char aq_frame_sock(const unsigned char *frame, unsigned flen)
+{
+    if (flen < 4)
+        return AQ_SOCK_NONE;
+    switch (frame[0]) {
+    case 0x10:                          /* CONNECT */
+    case 0x11:                          /* SEND */
+    case 0x12:                          /* CLOSE */
+    case 0x20:                          /* HTTP */
+    case 0x32:                          /* JSON_GET */
+        return frame[3] <= 3 ? frame[3] : AQ_SOCK_NONE;
+    }
+    return AQ_SOCK_NONE;
+}
+
+static int aq_event_foreign(unsigned char op, unsigned char sock,
+                            unsigned char tx_sock)
+{
+    if (sock == tx_sock)
+        return 0;
+    switch (op) {
+    case COGS_AQ_DATA:
+    case COGS_AQ_HTTP_DONE:
+    case 0x90:                          /* CONNECTED */
+    case 0x92:                          /* CLOSED */
+    case 0x9A:                          /* SEND_ACK */
+        return 1;
+    case COGS_AQ_ERROR:
+        return sock != 0xFF;            /* $FF is command-scoped for us */
+    }
+    return 0;
+}
+
+static unsigned long aq_ms_to_ticks(unsigned long ms)
+{
+    if (ms > 0x7FFFFFFFUL)
+        ms = 0x7FFFFFFFUL;
+    return (ms + 16UL) / 17UL;
+}
+
 /* 0 timeout_ms means "no deadline". */
 static void clear_session(struct cogs_aq *aq)
 {
@@ -36,6 +79,8 @@ static void clear_session(struct cogs_aq *aq)
     aq->last_err = 0;
     aq->matches = 0;
     aq->skipped = 0;
+    aq->tx_sock = AQ_SOCK_NONE;
+    aq->timed = 0;
     aq->deadline = 0;
 }
 
@@ -45,7 +90,9 @@ int cogs_aq_open(struct cogs_aq *aq, const struct cogs_aq_xport *x, void *ctx)
         errno = EINVAL;
         return -1;
     }
-    if (aq->state != COGS_AQ_CLOSED) {  /* this struct already owns a session */
+    if (aq->state >= COGS_AQ_IDLE && aq->state <= COGS_AQ_QUARANTINED) {
+        /* this struct already owns a session (garbage high bytes are an
+         * uninitialized caller, treated as CLOSED) */
         errno = EBUSY;
         return -1;
     }
@@ -67,6 +114,10 @@ int cogs_aq_submit(struct cogs_aq *aq, unsigned char op, unsigned char want_op,
 {
     if (!aq || aq->state == COGS_AQ_CLOSED) {
         errno = EBADF;
+        return -1;
+    }
+    if (aq->state == COGS_AQ_QUARANTINED) {
+        errno = EIO;
         return -1;
     }
     if (aq->state == COGS_AQ_BUSY) {     /* one transaction at a time */
@@ -93,6 +144,10 @@ int cogs_aq_submit_frame(struct cogs_aq *aq, unsigned char want_op,
         errno = EBADF;
         return -1;
     }
+    if (aq->state == COGS_AQ_QUARANTINED) {
+        errno = EIO;
+        return -1;
+    }
     if (aq->state == COGS_AQ_BUSY) {
         errno = EBUSY;
         return -1;
@@ -102,16 +157,39 @@ int cogs_aq_submit_frame(struct cogs_aq *aq, unsigned char want_op,
         errno = EINVAL;
         return -1;
     }
-    if (aq->x->send(aq->ctx, frame, flen) != 0) {
-        aq->last_err = (unsigned char)errno;
-        aq->state = COGS_AQ_FAILED;
-        return -1;
+    {
+        unsigned long now = 0, ticks = 0;
+        if (timeout_ms) {
+            ticks = aq_ms_to_ticks(timeout_ms);
+            now = aq->x->now(aq->ctx);
+            if (now == COGS_AQ_CLOCK_BAD) {
+                aq->last_err = (unsigned char)EIO;
+                aq->state = COGS_AQ_FAILED;
+                aq->tx_sock = AQ_SOCK_NONE;
+                aq->timed = 0;
+                aq->deadline = 0;
+                errno = EIO;
+                return -1;
+            }
+        }
+        if (aq->x->send(aq->ctx, frame, flen) != 0) {
+            aq->last_err = (unsigned char)errno;
+            aq->state = COGS_AQ_FAILED;
+            aq->tx_sock = AQ_SOCK_NONE;
+            aq->timed = 0;
+            aq->deadline = 0;
+            return -1;
+        }
+        aq->pend_op = frame[0];
+        aq->want_op = want_op;
+        aq->card_err = 0;
+        aq->tx_sock = aq_frame_sock(frame, flen);
+        aq->state = COGS_AQ_BUSY;
+        aq->timed = timeout_ms ? 1 : 0;
+        aq->deadline = timeout_ms
+            ? (unsigned long)(uint32_t)((uint32_t)now + (uint32_t)ticks)
+            : 0;
     }
-    aq->pend_op = frame[0];
-    aq->want_op = want_op;
-    aq->card_err = 0;
-    aq->state = COGS_AQ_BUSY;
-    aq->deadline = timeout_ms ? aq->x->now(aq->ctx) + timeout_ms : 0;
     return 0;
 }
 
@@ -125,30 +203,66 @@ int cogs_aq_poll(struct cogs_aq *aq, struct cogs_aq_event *ev)
         errno = EBADF;
         return -1;
     }
+    if (aq->state == COGS_AQ_QUARANTINED) {
+        errno = EIO;
+        return -1;
+    }
     /* A deadline first: the caller must learn about it even if the FIFO is
      * now holding an unrelated event. Signed difference, so a 32-bit tick
      * wrap does not turn into an early timeout. */
-    if (aq->state == COGS_AQ_BUSY && aq->deadline &&
-        (long)(aq->x->now(aq->ctx) - aq->deadline) >= 0) {
-        aq->state = COGS_AQ_FAILED;
-        aq->last_op = COGS_AQ_TIMEOUT;
-        aq->last_err = (unsigned char)ETIMEDOUT;
-        aq->deadline = 0;
-        ev->kind = COGS_AQ_TIMEOUT;
-        ev->card_err = 0;
-        ev->len = 0;
-        return 1;
+    if (aq->state == COGS_AQ_BUSY && aq->timed) {
+        unsigned long now = aq->x->now(aq->ctx);
+        if (now == COGS_AQ_CLOCK_BAD) {
+            aq->last_err = (unsigned char)EIO;
+            aq->state = COGS_AQ_QUARANTINED;
+            aq->card_err = 0;
+            aq->tx_sock = AQ_SOCK_NONE;
+            aq->timed = 0;
+            aq->deadline = 0;
+            errno = EIO;
+            return -1;
+        }
+        if ((int32_t)((uint32_t)now - (uint32_t)aq->deadline) >= 0) {
+            aq->state = COGS_AQ_QUARANTINED;
+            aq->last_op = COGS_AQ_TIMEOUT;
+            aq->last_err = (unsigned char)ETIMEDOUT;
+            aq->card_err = 0;
+            aq->tx_sock = AQ_SOCK_NONE;
+            aq->timed = 0;
+            aq->deadline = 0;
+            ev->kind = COGS_AQ_TIMEOUT;
+            ev->card_err = 0;
+            ev->len = 0;
+            return 1;
+        }
     }
     r = aq->x->recv(aq->ctx, aq->buf, COGS_AQ_FRAME_MAX, &len, &op);
     if (r < 0) {
         aq->last_err = (unsigned char)errno;
-        aq->state = COGS_AQ_FAILED;
+        aq->state = COGS_AQ_QUARANTINED;
+        aq->card_err = 0;
+        aq->tx_sock = AQ_SOCK_NONE;
+        aq->timed = 0;
+        aq->deadline = 0;
         return -1;
     }
     if (r == 0)
         return 0;                       /* bounded, non-blocking: nothing yet */
-    if (len > COGS_AQ_FRAME_MAX)
-        len = COGS_AQ_FRAME_MAX;
+    if (len > COGS_AQ_FRAME_MAX) {
+        aq->last_err = (unsigned char)EMSGSIZE;
+        aq->state = COGS_AQ_FAILED;
+        aq->card_err = 0;
+        aq->tx_sock = AQ_SOCK_NONE;
+        aq->timed = 0;
+        aq->deadline = 0;
+        errno = EMSGSIZE;
+        return -1;
+    }
+    if (aq->tx_sock != AQ_SOCK_NONE && len >= 1 &&
+        aq_event_foreign(op, aq->buf[0], aq->tx_sock)) {
+        ++aq->skipped;                  /* foreign socket reply: consumed */
+        return 0;
+    }
     ev->kind = op;
     ev->len = (unsigned short)len;
     ev->card_err = 0;
@@ -160,6 +274,8 @@ int cogs_aq_poll(struct cogs_aq *aq, struct cogs_aq_event *ev)
                                               : (len ? aq->buf[0] : 0));
         aq->card_err = ev->card_err;
         aq->state = COGS_AQ_FAILED;
+        aq->tx_sock = AQ_SOCK_NONE;
+        aq->timed = 0;
         aq->deadline = 0;
         return 1;
     }
@@ -167,6 +283,8 @@ int cogs_aq_poll(struct cogs_aq *aq, struct cogs_aq_event *ev)
         return 1;                       /* the stream, not the end of it */
     if (aq->state == COGS_AQ_BUSY && op == aq->want_op) {
         aq->state = COGS_AQ_DONE;
+        aq->tx_sock = AQ_SOCK_NONE;
+        aq->timed = 0;
         aq->deadline = 0;
         ++aq->matches;
     } else {
@@ -179,6 +297,10 @@ int cogs_aq_write(struct cogs_aq *aq, const void *frame, unsigned len)
 {
     if (!aq || aq->state == COGS_AQ_CLOSED) {
         errno = EBADF;
+        return -1;
+    }
+    if (aq->state == COGS_AQ_QUARANTINED) {
+        errno = EIO;
         return -1;
     }
     if (aq->state == COGS_AQ_BUSY) {    /* the single-FIFO owner rule */
@@ -204,6 +326,22 @@ void cogs_aq_close(struct cogs_aq *aq)
         aq->x->release(aq->ctx);
     aq->state = COGS_AQ_CLOSED;
     clear_session(aq);
+}
+
+int cogs_aq_reset(struct cogs_aq *aq)
+{
+    if (!aq || aq->state == COGS_AQ_CLOSED) {
+        errno = EBADF;
+        return -1;
+    }
+    if (aq->x && aq->x->release)
+        aq->x->release(aq->ctx);
+    clear_session(aq);
+    aq->state = COGS_AQ_CLOSED;
+    if (!aq->x || aq->x->acquire(aq->ctx) != 0)
+        return -1;
+    aq->state = COGS_AQ_IDLE;
+    return 0;
 }
 
 /* A2-1390 Phase C: HASH ($30) one-shot framing (see cogs.h). */

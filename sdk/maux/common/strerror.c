@@ -18,6 +18,7 @@ const char *strerror(int e)         /* the LLVM-MOS libc declares it const */
     case EINTR: return "Interrupted system call";
     case EIO: return "Input/output error";
     case E2BIG: return "Argument list too long";
+    case EMSGSIZE: return "Message too long";
     case ENOEXEC: return "Exec format error";
     case EBADF: return "Bad file descriptor";
     case ECHILD: return "No child processes";
