@@ -42,13 +42,16 @@
 #define MAUX_WOZ_LORES_H
 
 #include <stdint.h>
+#include <string.h>
 
 #if defined(__GNUC__) || defined(__clang__)
 #define WOZ_LORES_UNUSED __attribute__((unused))
 #define WOZ_LORES_INLINE static inline __attribute__((unused))
+#define WOZ_LORES_NOINLINE static __attribute__((noinline, unused))
 #else
 #define WOZ_LORES_UNUSED
 #define WOZ_LORES_INLINE static inline
+#define WOZ_LORES_NOINLINE static
 #endif
 
 /* SYS_FDSTAT fd-kind bytes (inc/sc.devfd.equ, CI_FDST_CON0..3). */
@@ -376,6 +379,34 @@ WOZ_LORES_INLINE void woz_lores_hud_restore(uint8_t *page1,
     for (r = 20; r < 24; ++r)
         for (x = 0; x < 40; ++x)
             page1[woz_lores_row_off[r] + x] = saved[n++];
+}
+
+/* Blit a shadow framebuffer (20 rows x 40 bytes = 800 B, row-major) into
+ * page-1 graphics rows 0..19.  Only the 40 visible bytes of each row are
+ * written at page1 + woz_lores_row_off[r]; rows 20..23 and all 64 screen
+ * holes are untouched.  On 65C02 each row copy is bracketed by one
+ * 80STORE/TXTPAGE1 window (20 brackets total instead of per-pixel), so
+ * only Main $0400-$07FF is written; on HOST the copy is direct. */
+WOZ_LORES_NOINLINE void woz_lores_blit(uint8_t *page1, const uint8_t fb[800])
+{
+    const uint8_t *src = fb;
+    uint8_t r;
+
+    if (!page1 || !fb)
+        return;
+    for (r = 0; r < 20u; ++r) {
+        uint8_t *dst = page1 + woz_lores_row_off[r];
+#if defined(__mos__)
+        uint8_t fl = woz_lores_main_begin();
+        uint8_t x;
+        for (x = 0; x < 40u; ++x)
+            dst[x] = src[x];
+        woz_lores_main_end(fl);
+#else
+        memcpy(dst, src, 40u);
+#endif
+        src += 40;
+    }
 }
 
 #if defined(__mos__)

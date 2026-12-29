@@ -293,6 +293,61 @@ static void test_hud(void)
         CHECK(woz_lores_row_off[r] + 39 < 1024, "graphics row stays in page");
 }
 
+static void test_blit(void)
+{
+    uint8_t page[1024], holes[64], fb[800], ref[1024], out[1024], holes2[64];
+    uint8_t fb_pixels[800], before[1024];
+    int r, x;
+
+    /* Raw 20x40 shadow bytes -> page rows 0..19; HUD rows 20..23 and
+     * all 64 screen-hole sentinels stay untouched. */
+    fill_page_pattern(page, holes);
+    for (r = 0; r < 20; ++r)
+        for (x = 0; x < 40; ++x)
+            fb[r * 40 + x] = (uint8_t)((r * 17 + x * 29 + 3) & 0xFF);
+    woz_lores_hud_row(page, 0, "BLIT HUD ROW 0");
+    woz_lores_hud_row(page, 3, "KEEP HUD ROW 3");
+    memcpy(ref, page, sizeof page);
+    woz_lores_blit(page, fb);
+    for (r = 0; r < 20; ++r)
+        for (x = 0; x < 40; ++x)
+            CHECK(page[woz_lores_row_off[r] + x] == fb[r * 40 + x],
+                  "blit copies shadow byte into graphics row");
+    for (r = 20; r < 24; ++r)
+        for (x = 0; x < 40; ++x)
+            CHECK(page[woz_lores_row_off[r] + x] == ref[woz_lores_row_off[r] + x],
+                  "blit preserves HUD rows 20..23");
+    CHECK(holes_match(page, holes), "blit preserves 64 screen-hole bytes");
+
+    /* Pixel parity: shadow built from the engine's own clear/plot/line
+     * pixels blits to byte-identical rows as the direct engine page. */
+    fill_page_pattern(ref, holes);
+    fill_page_pattern(out, holes2);
+    woz_lores_clear(ref, 0);
+    woz_lores_line(ref, 3, 4, 33, 27, 9);
+    woz_lores_line(ref, 39, 0, 0, 39, 14);
+    woz_lores_plot(ref, 20, 10, 15);
+    woz_lores_plot(ref, 7, 39, 2);
+    for (r = 0; r < 20; ++r)
+        for (x = 0; x < 40; ++x) {
+            uint8_t lo = get_nibble(ref, x, r * 2);
+            uint8_t hi = get_nibble(ref, x, r * 2 + 1);
+            fb_pixels[r * 40 + x] = (uint8_t)(lo | (uint8_t)(hi << 4));
+        }
+    woz_lores_blit(out, fb_pixels);
+    for (r = 0; r < 20; ++r)
+        for (x = 0; x < 40; ++x)
+            CHECK(out[woz_lores_row_off[r] + x] ==
+                  ref[woz_lores_row_off[r] + x],
+                  "blit pixel parity with plot/line");
+    CHECK(holes_match(out, holes2), "blit pixel parity preserves holes");
+
+    memcpy(before, out, sizeof out);
+    woz_lores_blit((uint8_t *)0, fb_pixels);
+    woz_lores_blit(out, (const uint8_t *)0);
+    CHECK(memcmp(before, out, sizeof out) == 0, "blit NULL args ignored");
+}
+
 struct mock_bus {
     uint8_t text, mixed, page2, hires, col80;
     int nread;
@@ -421,6 +476,7 @@ int main(void)
     test_plot_nibbles();
     test_lines();
     test_hud();
+    test_blit();
     test_softswitches();
     if (fails) {
         printf("WOZ_LORES_HOST FAIL checks=%d failures=%d\n", checks, fails);

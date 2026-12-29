@@ -243,6 +243,42 @@ static void test_mesh(int mesh, int seen[16])
     }
 }
 
+static void test_shadow_engine_parity(void)
+{
+    uint8_t ref[1024];
+    int r, x;
+
+    check((const uint8_t *)woz_lores_fb == (const uint8_t *)woz_ascii_buf,
+          "Lo-Res 800 B shadow aliases woz_ascii_buf union (0 extra BSS)");
+    check(sizeof woz_lores_fb == 800u, "shadow framebuffer is 800 bytes");
+    check(setup_run(0, 0), "parity setup");
+    memset(ref, 0, sizeof ref);
+    woz_lores_clear(ref, 0);
+    woz_lores_line(ref, 0, 0, 39, 39, 15);
+    woz_lores_line(ref, 39, 0, 0, 39, 14);
+    woz_lores_line(ref, 5, 5, 30, 15, 2);
+    woz_lores_line(ref, 12, 34, 0, 0, 14);
+    woz_lores_plot(ref, 12, 34, 15);
+    woz_lores_plot(ref, 7, 39, 13);
+    woz_lores_plot(ref, 39, 39, 15);
+    wozcube_lores_begin();
+    wozcube_lores_draw_edge(0, 0, 39, 39, 2);
+    wozcube_lores_draw_edge(39, 0, 0, 39, 1);
+    wozcube_lores_draw_edge(5, 5, 30, 15, 0);
+    wozcube_lores_draw_edge(12, 34, 0, 0, 1);
+    wozcube_lores_draw_vertex(12, 34, 2);
+    wozcube_lores_draw_vertex(7, 39, 1);
+    wozcube_lores_draw_vertex(39, 39, 2);
+    wozcube_lores_end();
+    for (r = 0; r < 20; ++r)
+        for (x = 0; x < 40; ++x)
+            check(woz_lores_host_page[woz_lores_row_off[r] + x] ==
+                  ref[woz_lores_row_off[r] + x],
+                  "8-bit shadow edge/vertex pixel parity with engine");
+    check(woz_lores_host_holes_intact(), "shadow parity preserves 64 holes");
+    finish_run();
+}
+
 static void test_signals(void)
 {
     check(setup_run(0, 0), "signal setup");
@@ -274,6 +310,7 @@ int main(void)
     check(seen[15] > 0, "near edge/vertex palette color 15 present");
     check(seen[13] > 0, "bright vertex palette color 13 present");
     check(seen[0] > 0, "black cleared background present");
+    test_shadow_engine_parity();
     test_signals();
     if (failures) {
         printf("WOZCUBE_LORES_HOST FAIL checks=%d failures=%d\n", checks, failures);

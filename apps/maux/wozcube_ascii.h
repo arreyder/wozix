@@ -8,8 +8,19 @@
 
 #define WOZ_ASCII_COLS 80
 #define WOZ_ASCII_ROWS 24
+#define WOZ_ASCII_LORES_FB_BYTES 800
 
-static char woz_ascii_buf[WOZ_ASCII_ROWS][WOZ_ASCII_COLS + 1];
+/* Backend #1 (ASCII cell buffer, 1944 B) and backend #2 (Lo-Res shadow
+ * framebuffer, 20x40 = 800 B) are mutually exclusive display backends.
+ * Share one static union so Lo-Res reuses woz_ascii_buf with 0 extra BSS
+ * bytes (A2-4132).  The macros keep the existing woz_ascii_buf[...] API
+ * for wozcube.c/host tests while woz_lores_fb names the 800-byte shadow. */
+static union woz_ascii_lores_shared {
+    char ascii_buf[WOZ_ASCII_ROWS][WOZ_ASCII_COLS + 1];
+    uint8_t fb[WOZ_ASCII_LORES_FB_BYTES];
+} woz_ascii_lores_shared;
+#define woz_ascii_buf (woz_ascii_lores_shared.ascii_buf)
+#define woz_lores_fb (woz_ascii_lores_shared.fb)
 
 static void woz_ascii_line(int x0, int y0, int x1, int y1, char ch)
 {
