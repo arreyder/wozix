@@ -96,3 +96,107 @@ FNV-1a over Main+Aux+LC1, so any stray write fails the check.
 
 The same vector file is the stimulus a full-engine RTL testbench should
 reuse, so the C checker and the future RTL sim stay in lockstep.
+
+## Slice 2 (A2-4138, GH #69/#93): Bank-2 raster integration & Slot-4 coexistence
+
+**`NON-DEPLOYABLE` (simulation-first; NO bitstream deployed, ZERO flashing,
+ZERO 65C02 guest/kernel bytes).**  `a2fpga_raster` is now wired into the unified
+single-slot `a2fpga_coproc_top.v` as **Bank 2** (`$C0CF <- 8'h02`), with the
+existing Bank 0 passive tap (reset default) and Bank 1 proactive side-port
+completely unchanged.  `ENABLE_RASTER=0` is a compile-time hardware bypass:
+Bank 2 writes fail closed (bank unchanged), the rasterizer is not instantiated,
+and every scanout/status output is tied low (`5 BSRAM / 0 raster`, old
+coproc profile).  With `ENABLE_RASTER=1` (default), Bank 2 exposes the native
+A2-4116 map `0x0 CTRL, 0x1 STATUS, 0x2 ID=0x52, 0x3 CAPS=0x07, 0x4-0x7
+X0/Y0/X1/Y1, 0x8 COLOR`; offsets `0x9-0xF` fail closed.  The top-level scanout
+ports use the exact `a2fpga_raster` contract (`scan_x`, `scan_y`,
+`scan_vblank` -> registered `overlay_active`, `overlay_pixel`,
+`overlay_color`; plus `raster_busy`, `raster_front_buf`) and are independent
+of the active bus bank so the HDMI compositor can sample the front buffer
+while Bank 0/1 traffic or a Bank-2 line draw is in flight.  Switching
+`$C0CF` away from 2 never resets or stalls an in-progress `DRAW_LINE`; the
+raster register file is selected only while `bank==2`, so Bank 0/1 writes can
+never leak into Bank 2.
+
+### RTL simulation evidence (iverilog, HOST-only)
+
+| Check | Result |
+|---|---|
+| `make raster-check` (`tb_a2fpga_raster.v` + `raster_ref.c`, 3 frames) | **PASS**, `frames=3 pixels=46080 mismatches=0`; PPM hashes `ddea7ea8…`, `3c09386f…`, `c635209f…`; Verilator lint OK |
+| `make coproc-bank2-check` (`tb_a2fpga_coproc_bank2.v`, 3-frame program through Bank 2 of `a2fpga_coproc_top`) | **PASS**, `TB_COPROC_BANK2 PASS ops=190 pixels=46080`; `raster_ref: frames=3 pixels=46080 mismatches=0`; clear 1,920 / cube 1,222 / mesh64 2,542 busy cycles |
+| `make coproc-check` (`tb_a2fpga_coproc_top.v`, INV1-5 + Bank 2) | **PASS**, `coproc-top: PASS`; reset bank 0; mid-`DRAW_LINE` `0->2->0->1->2` while MB4/Bank 0 writes and Bank 1 IDTAG read/write execute (8/8 busy, no data leak); scanout **15,360/15,360** pixels bit-exact, color `0xF`; concurrent back draw + Bank 0/1 traffic + front scanout **15,360/15,360** bit-exact; `ENABLE_RASTER=0` bypass rejects bank 2 select and holds all raster outputs 0 |
+| `make coproc-invariants` (`check-coproc-invariants.py`) | **PASS**, clean bench + **5/5** mutants caught (`INV1` ownership, `INV2` absent/unmapped, `INV3` SDK ops, `INV4` bus drive, `INV5` reset/overflow isolation) |
+
+All tests are simulation/HOST only; no MAME, no hardware, no flashing.
+
+### Integrated GW2AR-18 Yosys + nextpnr-himbaechel-gowin numbers
+
+Tools on host: Yosys `0.52` (`synth_gowin -family gw2a`), Nextpnr
+`himbaechel-gowin` device `GW2A-LV18QN88C8/I7` / family `GW2A-18C`,
+constraints `rtl/coproc_raster_pnr_top.cst` (same package pins as
+`coproc_pnr_top`: clk=4, reset_n=88, status_out[0..3]=87/70/73/31).
+**These are open-source GW2A-18C P&R probe estimates, NOT proprietary Gowin
+EDA full-chip HDMI+MB4 synthesis and NOT full-card timing signoff; the probe
+has no card pins and is never flashable (`NON-DEPLOYABLE-PROBE`).**
+
+| Profile (`coproc_raster_pnr_top`, all `ENABLE_RASTER=1` unless noted) | LUT1 | LUT2 | LUT3 | LUT4 | LUT1-4 total | MUX2_LUT5-8 | DFF* total | BSRAM (DPB / DPX9B / SDPX9B) | DSP |
+|---|---:|---:|---:|---:|---:|---:|---:|---|---:|
+| Standalone `a2fpga_raster` (`raster-synth`) | 36 | 64 | 125 | 173 | 398 | 90 | 165 | **2** (2 DPB / 0 / 0) | **0** |
+| Integrated, shipping tap `RING_AW=10` (1,024 rec = 4 BSRAM) | 1004 | 411 | 612 | 1539 | **3,566** | 1,277 | **1,677** | **7** (2 DPB / 5 DPX9B / 0) | **0** |
+| Integrated, resource-closed `RING_AW=9` (512 rec = 2 BSRAM) | 1306 | 367 | 684 | 1545 | **3,902** | 1,584 | **1,674** | **5** (2 DPB / 1 DPX9B / 2 SDPX9B) | **0** |
+| Integrated `ENABLE_RASTER=0` bypass, `RING_AW=10` | 1001 | 408 | 482 | 1359 | **3,250** | n/a (`ALU` 809) | **1,509** | **5** (0 DPB / 5 DPX9B / 0) | **0** |
+
+`check_coproc_pnr.py` defaults are unchanged (LUT1-4 <= 4,261 = 35% of 12,176
+free; DFF* <= 2,880 = 25% of 11,523 free; BSRAM <= 5 of the 6 free blocks;
+min Fmax >= 108 MHz = 2x the 54 MHz `clk_logic` constraint):
+
+- **Resource-closed integrated profile (`RING_AW=9`, `make coproc-raster-pnr`):**
+  Yosys + 3-seed nextpnr (`COP_RASTER_SEEDS=3`, seeds 1/2/3):
+  LUT1-4 **3,902 / 4,261** PASS (32.0% of 12,176 free; 359 under cap),
+  DFF* **1,674 / 2,880** PASS (14.5% of 11,523 free; 1,206 under cap),
+  BSRAM **5 / 5 gate cap** PASS (5 of 6 classic free blocks; leaves **1 free**),
+  DSP **0**.  Fmax: seed1 **112.66 MHz**, seed2 **120.00 MHz**, seed3
+  **116.25 MHz** -> min **112.66**, median **116.25**, max **120.00 MHz**:
+  **PASS at 54 MHz (+108% margin) and PASS >= 108 MHz 2x-margin gate**
+  (`coproc-pnr: PASS`).  This profile reduces the passive-tap ring from
+  1,024 to 512 records (parameter only; `a2fpga_coproc_top` default remains
+  `RING_AW=10`, existing Bank 0/1 tests unchanged).  Adopting `RING_AW=9` for
+  raster-enabled hardware is an explicit owner configuration decision.
+- **Shipping-default integrated profile (`RING_AW=10`):** LUT/DFF pass, but
+  BSRAM **7 > 5 gate cap** (DPB2 + DPX9B5) and **7 > 6 classic free blocks**:
+  with the documented 40/46 classic HDMI+MB4 baseline this totals **47/46
+  BSRAM = 1 block over device**, so this profile **FAILS the full-card BSRAM
+  budget** and is not claimed as hardware-fit.  3-seed nextpnr Fmax
+  (seeds 1/2/3): **107.02 / 109.35 / 107.33 MHz** -> min **107.02**, median
+  **107.33**, max **109.35 MHz**: PASS at 54 MHz (+98.2% margin), but min is
+  **0.98 MHz below the 108 MHz 2x-margin gate** (critical path is
+  `u_pro.drain_off`, not raster).  No threshold was weakened; gate default
+  reports fit FAIL (BSRAM 7 > 5) and timing FAIL (min 107.02 < 108).
+
+### Full-card HDMI + MB4 headroom table (documented classic a2n20v2 baseline)
+
+Baseline from the documented classic build (`docs/hardware/wpu/
+a2fpga-bus-trace-architecture.md` / `a2fpga-hardware-toolchain-audit.md`):
+LUT 8,560/20,736 used (**12,176 free**), Register 4,227/15,750 used
+(**11,523 free**), **BSRAM 40/46 used (6 free)**, DSP 14/24 used (10 free).
+`make fullcard-timing` (`test/check-fullcard-timing.sh`) prints
+**`SKIP/BLOCKED`** (a2fpga_core integrated card top absent; Gowin EDA absent);
+it never emits PASS and explicitly rejects standalone probe P&R as full-card
+timing.  The table adds the open-source integrated engine deltas for the
+resource-closed `RING_AW=9` profile:
+
+| Resource | Classic baseline used | + integrated engines (`RING_AW=9`) | Total | Device total | Headroom / verdict |
+|---|---:|---:|---:|---:|---|
+| LUT4 | 8,560 | 3,902 | 12,462 | 20,736 | 8,274 raw free; gate cap 4,261 -> **PASS (359 under cap)** |
+| DFF/Register | 4,227 | 1,674 | 5,901 | 15,750 | 9,849 raw free; gate cap 2,880 -> **PASS (1,206 under cap)** |
+| BSRAM | 40 | 5 (tap 2 + proactive 1 + raster 2) | **45** | **46** | **1 free (97.8% used) -> fits classic budget; PASS <=5 gate cap** |
+| DSP | 14 | 0 | 14 | 24 | **10 free; raster 0 DSP** |
+
+With shipping `RING_AW=10` instead of 9, the delta is LUT 3,566 / DFF 1,677 /
+BSRAM **7** -> total **47/46 BSRAM (1 over device)**: does **not** fit the
+documented classic baseline.  Closing that requires either `RING_AW=9`
+(loses 512 tap records, 1 BSRAM free) or reclaiming 2 BSRAM elsewhere in the
+full-card design; `coproc_pnr_top.v` / Bank 0/1 default behavior is untouched.
+All numbers remain **NON-DEPLOYABLE / simulation-first**, zero bitstream
+deployed, zero hardware flashing; full-card signoff still requires the real
+`a2fpga_core` (HDMI + MB4) vendor Gowin EDA place-and-route, which is absent.

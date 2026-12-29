@@ -35,6 +35,7 @@ SOURCES = [
     RTL / 'a2fpga_passive_tap.v',
     RTL / 'a2fpga_tap_mmio.v',
     RTL / 'a2fpga_proactive.v',
+    RTL / 'a2fpga_raster.v',
     RTL / 'a2fpga_coproc_top.v',
     TB,
 ]
@@ -47,17 +48,17 @@ MUTANTS = [
      'wire        tap_rd = tap_sel && !we;',
      'wire tap_rd = sel && !we;'),
     ('absent', 'INV2',
-     "wire pro_sel = sel && (bank == 1'b1) &&\n                   (off >= 4'hC) && (off <= 4'hE);",
-     "wire pro_sel = sel && (bank == 1'b1);"),
+     "wire pro_sel = sel && (bank == 2'd1) &&\n                   (off >= 4'hC) && (off <= 4'hE);",
+     "wire pro_sel = sel && (bank == 2'd1);"),
     ('sdk-ops', 'INV3',
-     "            if (wdata == 8'h01) begin\n                bank <= 1'b1;",
-     "            if (wdata == 8'h01) begin\n                bank <= 1'b0;"),
+     "            if (wdata == 8'h01) begin\n                bank <= 2'd1;",
+     "            if (wdata == 8'h01) begin\n                bank <= 2'd0;"),
     ('bus-drive', 'INV4',
      'wire        tap_rd = tap_sel && !we;',
      'wire        tap_rd = tap_sel;'),
     ('isolation', 'INV5',
-     "wire pro_sel = sel && (bank == 1'b1) &&\n                   (off >= 4'hC) && (off <= 4'hE);",
-     "wire pro_sel = sel && (bank == 1'b1) &&\n                   (off >= 4'hC) && (off <= 4'hE) &&\n                   (tap_overflow_sticky == 1'b0);"),
+     "wire pro_sel = sel && (bank == 2'd1) &&\n                   (off >= 4'hC) && (off <= 4'hE);",
+     "wire pro_sel = sel && (bank == 2'd1) &&\n                   (off >= 4'hC) && (off <= 4'hE) &&\n                   (tap_overflow_sticky == 1'b0);"),
 ]
 
 CLEAN_PASS = 'coproc-top: PASS'

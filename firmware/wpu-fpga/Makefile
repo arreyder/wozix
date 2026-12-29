@@ -60,6 +60,7 @@ SYNTH_GATE := test/check_synth_stat.py
 PAR_GATE   := test/check_par_fmax.py
 PAR_SEEDS  ?= 8
 PAR_MIN_MHZ ?= 108
+COP_RASTER_SEEDS ?= 3
 FR_SEEDS   ?= 3
 YOSYS   ?= $(shell command -v yosys 2>/dev/null)
 NEXTPNR ?= $(shell command -v nextpnr-himbaechel-gowin 2>/dev/null)
@@ -139,7 +140,7 @@ RTL_GEN    := test/gen_rtl_vectors.c
 MOS_MAUX   := ../../sdk/maux/bin/mos-maux-clang
 A2EMU65    ?= $(shell command -v a2emu65 2>/dev/null)
 
-.PHONY: raster-check raster-synth
+.PHONY: raster-check raster-synth coproc-bank2-check coproc-raster-pnr
 .PHONY: all test test-asan bench rtl-check tap-gate flight-recorder-gate flight-recorder-synth flight-recorder-pnr synth-gate par-gate parity-gate synth-gowin coproc-check coproc-pnr gh18-closeout fullcard-timing clean multired-check chain-check chained-workload-check wc-crc-check
 
 all: test
@@ -353,7 +354,7 @@ coproc-invariants:
 coproc-check:
 	mkdir -p build
 	@if command -v iverilog >/dev/null 2>&1; then \
-	  iverilog -g2005 -o build/coproc.vvp rtl/a2fpga_passive_tap.v rtl/a2fpga_tap_mmio.v rtl/a2fpga_proactive.v rtl/a2fpga_coproc_top.v rtl/tb_a2fpga_coproc_top.v && \
+	  iverilog -g2005 -o build/coproc.vvp rtl/a2fpga_passive_tap.v rtl/a2fpga_tap_mmio.v rtl/a2fpga_proactive.v rtl/a2fpga_raster.v rtl/a2fpga_coproc_top.v rtl/tb_a2fpga_coproc_top.v && \
 	  vvp build/coproc.vvp | tee build/coproc-rtl.log | grep -q "coproc-top: PASS"; \
 	else echo "coproc-check: iverilog not installed -- skipped"; fi
 
@@ -373,6 +374,26 @@ coproc-pnr:
 	  else echo "coproc-pnr: gowin_pack absent -- no probe bitstream written"; fi; \
 	  python3 -I -B $(COPROC_GATE) --stat build/synth/coproc-synth.log --seeds build/synth/coproc-seed-*.log; \
 	else echo "coproc-pnr: yosys/nextpnr-himbaechel-gowin not installed -- skipped"; fi
+
+# A2-4138 (GitHub #69 Slice 2) integrated tap + proactive + Bank-2
+# rasterizer P&R/timing probe.  RING_AW defaults to 9 (512-record tap =
+# 2 BSRAM) so tap(2)+proactive(1)+raster(2) = 5 BSRAM fits the 6-free
+# classic A2N20v2 budget (<=5 gate cap); RING_AW=10 shipping default
+# integrated measures 7 BSRAM (over free budget by 1) and is documented
+# separately in rtl/README.md.  Gate checks LUT<=4261, DFF<=2880,
+# BSRAM<=5, min Fmax>=108 MHz across COP_RASTER_SEEDS seeds.
+coproc-raster-pnr:
+	mkdir -p build/synth
+	@echo "coproc-raster-pnr: NON-DEPLOYABLE-PROBE (integrated tap+proactive+Bank-2 raster; RING_AW=9 resource-closed profile; not full-card a2fpga_core timing; never flash)"
+	@if [ -n "$(YOSYS)" ] && [ -n "$(NEXTPNR)" ]; then \
+	  $(YOSYS) -p "read_verilog rtl/a2fpga_passive_tap.v rtl/a2fpga_tap_mmio.v rtl/a2fpga_proactive.v rtl/a2fpga_raster.v rtl/a2fpga_coproc_top.v rtl/coproc_raster_pnr_top.v; chparam -set RING_AW 9 coproc_raster_pnr_top; hierarchy -top coproc_raster_pnr_top; synth_gowin -family gw2a -top coproc_raster_pnr_top -json build/synth/coproc_raster_pnr_top.json; stat" > build/synth/coproc-raster-synth.log 2>&1 || exit 1; \
+	  rm -f build/synth/coproc-raster-seed-*.log; \
+	  for s in $$(seq 1 $(COP_RASTER_SEEDS)); do \
+	    $(NEXTPNR) --device GW2A-LV18QN88C8/I7 --vopt family=GW2A-18C --vopt cst=rtl/coproc_raster_pnr_top.cst --json build/synth/coproc_raster_pnr_top.json --write build/synth/coproc-raster-seed$$s.json --freq 54 --timing-allow-fail --seed $$s --report build/synth/coproc-raster-seed$$s-report.json > build/synth/coproc-raster-seed-$$s.log 2>&1 || exit 1; \
+	    grep -E "Max frequency" build/synth/coproc-raster-seed-$$s.log | tail -1; \
+	  done; \
+	  python3 -I -B $(COPROC_GATE) --stat build/synth/coproc-raster-synth.log --seeds build/synth/coproc-raster-seed-*.log; \
+	else echo "coproc-raster-pnr: yosys/nextpnr-himbaechel-gowin not installed -- skipped"; fi
 
 # Machine-checked RTL handoff: regenerate the golden vectors twice, replay
 # them through the models (with an independent SW-oracle check), run the
@@ -1214,3 +1235,18 @@ raster-synth: $(RASTER_RTL)
 	 d=$$(awk '/^3\. Printing statistics/{f=1} f && $$1 ~ /^(MULT|MULTALU|MULTADDALU|ALU54D|PADD)/ {n+=$$2} END{print n+0}' build/raster/yosys.log); \
 	 echo "raster-synth: bsram=$$b dsp=$$d (standalone; not an integrated-fit proof)"; \
 	 test $$b -le 2 && test $$d -eq 0
+
+# A2-4138 (GitHub #69 Slice 2) integrated Bank-2 rasterizer testbench:
+# runs the exact A2-4116 raster_ref 3-frame / 46,080-pixel program through
+# the unified coproc top via bank-select writes (0xCF <- 0x02), verifying
+# bank-2 decode + scanout are bit-exact in the integrated wrapper.
+coproc-bank2-check: $(RASTER_RTL) $(RASTER_REF) rtl/a2fpga_coproc_top.v rtl/tb_a2fpga_coproc_bank2.v
+	@command -v iverilog >/dev/null 2>&1 || { echo "coproc-bank2-check: iverilog not installed (required)" >&2; exit 2; }
+	mkdir -p build/raster
+	$(CC) $(CFLAGS) -Wno-unused-function -o build/raster/raster_ref $(RASTER_REF)
+	./build/raster/raster_ref gen build/raster/coproc_prog.hex build/raster/coproc_ref.txt
+	iverilog -g2005 -o build/raster/coproc_bank2.vvp rtl/a2fpga_passive_tap.v rtl/a2fpga_tap_mmio.v rtl/a2fpga_proactive.v $(RASTER_RTL) rtl/a2fpga_coproc_top.v rtl/tb_a2fpga_coproc_bank2.v
+	vvp -n build/raster/coproc_bank2.vvp +prog=build/raster/coproc_prog.hex +dump=build/raster/coproc_rtl.txt | tee build/raster/coproc_bank2.log | grep -v WARNING
+	grep -q "TB_COPROC_BANK2 PASS" build/raster/coproc_bank2.log
+	./build/raster/raster_ref cmp build/raster/coproc_ref.txt build/raster/coproc_rtl.txt build/raster/coproc_frame
+	@echo "coproc-bank2-check: PASS (integrated Bank-2 46,080/46,080 pixels bit-exact)"

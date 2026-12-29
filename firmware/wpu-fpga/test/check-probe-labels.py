@@ -31,6 +31,7 @@ MARK = 'NON-DEPLOYABLE-PROBE'
 PROBE_FILES = [
     ROOT / 'rtl/tap_pnr_top.v',
     ROOT / 'rtl/coproc_pnr_top.v',
+    ROOT / 'rtl/coproc_raster_pnr_top.v',
     ROOT / 'rtl/proactive_pnr_top.v',
     ROOT / 'rtl/flight_recorder_pnr_top.v',
     ROOT / 'test/check_par_fmax.py',

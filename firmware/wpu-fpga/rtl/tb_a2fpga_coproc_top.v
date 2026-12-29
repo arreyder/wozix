@@ -25,9 +25,19 @@
  *   INV5 reset/overflow isolation: a tap ring overflow or reset does
  *        not corrupt the proactive result (and vice versa).
  *
+ * Slice 2 (A2-4138, gh#69): Bank 2 rasterizer coexistence.  The bank
+ * map is 0=tap, 1=proactive, 2=raster (ID 0x52); invalid values fail
+ * closed.  Additional checks prove reset defaults to Bank 0, Bank
+ * 0/1/2 switching mid-DRAW_LINE (MB4 audio IRQ interleaving) never
+ * corrupts the active raster line or the other banks' state, and
+ * scanout reads stay coherent while Bank 0/1 traffic and Bank 2 drawing
+ * proceed concurrently.  Hardware bypass ENABLE_RASTER=0 keeps Bank 2
+ * unselectable and scanout outputs inert.
+ *
  * Run:  iverilog -g2005 -o build/coproc.vvp rtl/a2fpga_passive_tap.v \
  *           rtl/a2fpga_tap_mmio.v rtl/a2fpga_proactive.v \
- *           rtl/a2fpga_coproc_top.v rtl/tb_a2fpga_coproc_top.v
+ *           rtl/a2fpga_raster.v rtl/a2fpga_coproc_top.v \
+ *           rtl/tb_a2fpga_coproc_top.v
  *       vvp build/coproc.vvp
  */
 `timescale 1ns/1ps
@@ -65,6 +75,11 @@ module tb_a2fpga_coproc_top;
     wire [7:0]  pro_status, pro_errcode;
     wire [31:0] pro_moved, pro_hits, pro_range, pro_drops;
     wire [4:0]  pro_fifo_len;
+    reg  [6:0]  scan_x = 7'd0, scan_y = 7'd0;
+    reg         scan_vblank = 1'b0;
+    wire        overlay_active, overlay_pixel;
+    wire [3:0]  overlay_color;
+    wire        raster_busy, raster_front_buf;
 
     a2fpga_coproc_top #(.RING_AW(10), .SLOT(3'd4)) dut (
         .clk(clk), .reset_n(reset_n),
@@ -81,7 +96,33 @@ module tb_a2fpga_coproc_top;
         .pro_crc(pro_crc), .pro_status(pro_status),
         .pro_errcode(pro_errcode), .pro_moved(pro_moved),
         .pro_hits(pro_hits), .pro_range(pro_range),
-        .pro_drops(pro_drops), .pro_fifo_len(pro_fifo_len)
+        .pro_drops(pro_drops), .pro_fifo_len(pro_fifo_len),
+        .scan_x(scan_x), .scan_y(scan_y), .scan_vblank(scan_vblank),
+        .overlay_active(overlay_active), .overlay_pixel(overlay_pixel),
+        .overlay_color(overlay_color),
+        .raster_busy(raster_busy), .raster_front_buf(raster_front_buf)
+    );
+
+    /* ENABLE_RASTER=0 hardware-bypass instance: Bank 2 writes must be
+     * ignored and every scanout/status output must remain zero. */
+    reg        byp_sel = 1'b0, byp_we = 1'b0;
+    reg  [3:0] byp_off = 4'h0;
+    reg  [7:0] byp_wdata = 8'h00;
+    wire [7:0] byp_rdata;
+    wire       byp_oe, byp_active, byp_pixel, byp_busy, byp_front;
+    wire [3:0] byp_color;
+    a2fpga_coproc_top #(.RING_AW(4), .SLOT(3'd4), .ENABLE_RASTER(0))
+    dut_bypass (
+        .clk(clk), .reset_n(reset_n),
+        .sel(byp_sel), .off(byp_off), .we(byp_we), .wdata(byp_wdata),
+        .rdata(byp_rdata), .data_oe(byp_oe),
+        .a2_addr(16'h0000), .a2_data(8'h00), .a2_rw(1'b1),
+        .a2_ioselect(1'b0), .a2_devsel(1'b0), .a2_irq(1'b0),
+        .a2_res(1'b0), .a2_sample(1'b0),
+        .scan_x(7'd0), .scan_y(7'd0), .scan_vblank(1'b0),
+        .overlay_active(byp_active), .overlay_pixel(byp_pixel),
+        .overlay_color(byp_color), .raster_busy(byp_busy),
+        .raster_front_buf(byp_front)
     );
 
     integer fails = 0;
@@ -95,6 +136,13 @@ module tb_a2fpga_coproc_top;
     reg [31:0] snap_crc, snap_hits, snap_range, snap_moved;
     reg [10:0] snap_ring;
     reg [31:0] snap_ovf;
+
+    /* Slice 2 bank-2 / scanout reference model and helpers */
+    reg [127:0] ref_rows [0:119];
+    integer rf_x, rf_y, rf_dx, rf_dy, rf_sx, rf_sy, rf_err, rf_e2;
+    integer rf_mism, rf_color_mism, busy_seen;
+    reg scan_act, scan_pix;
+    reg [7:0] snap_pro_idtag;
 
     always #5 clk = ~clk;   /* 100 MHz sim clock; the logic is 54 MHz */
 
@@ -131,6 +179,13 @@ module tb_a2fpga_coproc_top;
     /* bank select + native-offset window helpers */
     task tap_page(); begin card_wr(8'hCF, 8'h00); end endtask
     task pro_page(); begin card_wr(8'hCF, 8'h01); end endtask
+    task raster_page(); begin card_wr(8'hCF, 8'h02); end endtask
+    task rwr(input [3:0] o, input [7:0] v);
+        begin raster_page(); card_wr(8'hC0 | {4'h0, o}, v); end
+    endtask
+    task rrd(input [3:0] o, output [7:0] v);
+        begin raster_page(); card_rd(8'hC0 | {4'h0, o}, v); end
+    endtask
     task twr(input [3:0] o, input [7:0] v);
         begin tap_page(); card_wr(8'hC0 | {4'h0, o}, v); end
     endtask
@@ -159,6 +214,102 @@ module tb_a2fpga_coproc_top;
         end
     endtask
 
+    /* ---- Slice 2 Bank 2 raster helpers / independent C-equivalent
+     * textbook Bresenham reference framebuffer ---- */
+    task ref_clear;
+        begin
+            for (rf_y = 0; rf_y < 120; rf_y = rf_y + 1)
+                ref_rows[rf_y] = 128'h0;
+        end
+    endtask
+
+    task ref_draw_line;
+        input [7:0] ax0, ay0, ax1, ay1, acolor;
+        begin
+            rf_dx = (ax1 >= ax0) ? (ax1 - ax0) : (ax0 - ax1);
+            rf_dy = (ay1 >= ay0) ? (ay1 - ay0) : (ay0 - ay1);
+            rf_dy = -rf_dy;
+            rf_sx = (ax0 < ax1) ? 1 : -1;
+            rf_sy = (ay0 < ay1) ? 1 : -1;
+            rf_err = rf_dx + rf_dy;
+            rf_x = ax0;
+            rf_y = ay0;
+            begin : ref_loop
+                forever begin
+                    ref_rows[rf_y][rf_x] = acolor[0];
+                    if (rf_x == ax1 && rf_y == ay1)
+                        disable ref_loop;
+                    rf_e2 = 2 * rf_err;
+                    if (rf_e2 >= rf_dy) begin
+                        rf_err = rf_err + rf_dy;
+                        rf_x = rf_x + rf_sx;
+                    end
+                    if (rf_e2 <= rf_dx) begin
+                        rf_err = rf_err + rf_dx;
+                        rf_y = rf_y + rf_sy;
+                    end
+                end
+            end
+        end
+    endtask
+
+    task raster_wait_idle;
+        integer g;
+        begin
+            g = 0;
+            while (raster_busy && g < 100000) begin
+                @(posedge clk);
+                g = g + 1;
+            end
+            repeat (3) @(posedge clk);
+            if (g >= 100000) begin
+                fails = fails + 1;
+                $display("FAIL: INV2: raster BUSY stuck");
+            end
+        end
+    endtask
+
+    task raster_line_issue;
+        input [7:0] lx0, ly0, lx1, ly1, lcolor;
+        begin
+            rwr(4'h4, lx0); rwr(4'h5, ly0);
+            rwr(4'h6, lx1); rwr(4'h7, ly1);
+            rwr(4'h8, lcolor);
+            rwr(4'h0, 8'h0A);   /* DRAW_LINE | OVERLAY_ENABLE */
+        end
+    endtask
+
+    task raster_vblank_pulse;
+        begin
+            @(negedge clk); scan_vblank = 1'b1;
+            repeat (3) @(negedge clk);
+            scan_vblank = 1'b0;
+            @(negedge clk);
+        end
+    endtask
+
+    task scan_pixel;
+        input [6:0] sx, sy;
+        output act, pix;
+        begin
+            @(negedge clk); scan_x = sx; scan_y = sy;
+            @(negedge clk); @(negedge clk);
+            act = overlay_active;
+            pix = overlay_pixel;
+        end
+    endtask
+
+    task scan_pixel_stable;
+        input [6:0] sx, sy;
+        output act, pix;
+        begin
+            @(negedge clk); scan_x = sx; scan_y = sy;
+            repeat (6) @(negedge clk);
+            act = overlay_active;
+            pix = overlay_pixel;
+        end
+    endtask
+
     /* invariant-tagged comparisons */
     task chk(input [7:0] got_v, input [7:0] want, input integer inv,
              input [8*56-1:0] what);
@@ -167,6 +318,15 @@ module tb_a2fpga_coproc_top;
                 fails = fails + 1;
                 $display("FAIL: INV%0d: %0s got %02x want %02x",
                          inv, what, got_v, want);
+            end
+        end
+    endtask
+
+    task check(input cond, input [8*64-1:0] what);
+        begin
+            if (!cond) begin
+                fails = fails + 1;
+                $display("FAIL: INV2: %0s", what);
             end
         end
     endtask
@@ -329,9 +489,21 @@ module tb_a2fpga_coproc_top;
             $display("FAIL: INV2: bank1 0xF answered (rdata=%02x oe=%b)", got, last_oe);
         end
 
-        /* invalid bank values leave the bank unchanged (fail closed) */
+        /* Slice 2: bank 0x02 selects the raster page; invalid values fail closed */
         card_wr(8'hCF, 8'h02);
-        card_rd(8'hC2, got); chk(got, 8'h00, 2, "invalid bank 0x02 keeps bank 1");
+        card_rd(8'hC2, got); chk(got, 8'h52, 2, "bank 2 selects raster ID");
+        chk_oe(1'b1, 2, "bank 2 raster ID read answers");
+        card_rd(8'hC3, got); chk(got, 8'h07, 2, "bank 2 raster CAPS");
+        for (i = 9; i < 16; i = i + 1) begin
+            card_rd(8'hC0 + i[7:0], got);
+            if (got !== 8'h00 || last_oe !== 1'b0) begin
+                fails = fails + 1;
+                $display("FAIL: INV2: bank2 unmapped 0x%02x answered (rdata=%02x oe=%b)",
+                         8'hC0 + i, got, last_oe);
+            end
+        end
+        card_wr(8'hCF, 8'h03);
+        card_rd(8'hC2, got); chk(got, 8'h52, 2, "invalid bank 0x03 keeps bank 2");
         card_wr(8'hCF, 8'h00);
         card_rd(8'hC2, got); chk(got, 8'h54, 2, "bank 0x00 returns to the tap page");
         card_wr(8'hCF, 8'hFF);
@@ -578,6 +750,223 @@ module tb_a2fpga_coproc_top;
         end
         twr(4'hE, 8'h00); trd(4'hF, got);
         chk(got, (snap_ring[7:0]), 5, "tap count lo after proactive disarm");
+
+        /* ============================================================ */
+        /* A2-4138 Slice 2 — Bank 2 raster coexistence & scanout        */
+        /* ============================================================ */
+        raster_page();
+        card_wr(8'hC0, 8'h80);           /* soft reset: overlay off, front=0 */
+        rrd(4'h1, got); chk(got, 8'h00, 2, "bank2 reset STATUS");
+        rrd(4'h2, got); chk(got, 8'h52, 2, "bank2 ID=0x52");
+        rrd(4'h3, got); chk(got, 8'h07, 2, "bank2 CAPS=0x07");
+        rwr(4'h0, 8'h08);                /* OVERLAY_ENABLE=1 */
+        rrd(4'h0, got); chk(got, 8'h08, 2, "bank2 CTRL readback OVERLAY");
+        rrd(4'h1, got); chk(got, 8'h10, 2, "bank2 STATUS overlay-on idle");
+
+        /* Bank 0/1 state snapshots. */
+        tap_page();
+        card_wr(8'hCC, 8'h3C);           /* tap WINDOW_LO */
+        card_rd(8'hCC, got); chk(got, 8'h3C, 2, "bank0 tap WINDOW_LO initial");
+        prd(8'h00, got); chk(got, 8'h50, 2, "bank1 proactive ID initial");
+        prd(8'h0B, snap_pro_idtag);
+
+        /* Clear back buffer via bank 2. */
+        ref_clear();
+        rwr(4'h0, 8'h09);                /* CLEAR | OVERLAY_ENABLE */
+        raster_wait_idle();
+
+        /* Diagonal line: switch 0->2->0->1->2 mid-DRAW_LINE exactly as an
+         * MB4 audio IRQ / scheduler context switch would. */
+        ref_draw_line(8'd0, 8'd0, 8'd127, 8'd119, 8'hF1);
+        rwr(4'h4, 8'd0); rwr(4'h5, 8'd0);
+        rwr(4'h6, 8'd127); rwr(4'h7, 8'd119);
+        rwr(4'h8, 8'hF1);
+        rwr(4'h0, 8'h0A);                /* DRAW_LINE into back buffer */
+        check(raster_busy, "bank2 diagonal draw starts BUSY");
+        busy_seen = 0;
+        for (i = 0; i < 8; i = i + 1) begin
+            /* Simulated MB4 audio IRQ: leave raster bank mid-draw. */
+            card_wr(8'hCF, 8'h00);
+            card_wr(8'hCC, 8'h30 + i[7:0]);
+            card_rd(8'hCC, got);
+            chk(got, 8'h30 + i[7:0], 2, "bank0 MB4 write delivered during draw");
+            chk_oe(1'b1, 2, "bank0 read response during draw");
+            /* Bank 1 read + write while raster draw continues. */
+            card_wr(8'hCF, 8'h01);
+            card_wr(8'hCC, 8'h00);       /* proactive ID index */
+            card_rd(8'hCD, got);
+            chk(got, 8'h50, 2, "bank1 ID intact during draw");
+            card_wr(8'hCC, 8'h0B);       /* proactive IDTAG index */
+            card_wr(8'hCD, 8'h05);
+            card_wr(8'hCC, 8'h0B);
+            card_rd(8'hCD, got);
+            chk(got, 8'h05, 2, "bank1 write delivered during draw");
+            /* Return to Bank 2; COLOR flip must not alter latched line. */
+            card_wr(8'hCF, 8'h02);
+            card_wr(8'hC8, 8'hF0);
+            if (raster_busy) busy_seen = busy_seen + 1;
+        end
+        if (busy_seen != 8) begin
+            fails = fails + 1;
+            $display("FAIL: INV2: raster left BUSY during bank switches (%0d/8)", busy_seen);
+        end
+        raster_wait_idle();
+        rrd(4'h1, got); chk(got, 8'h10, 2, "bank2 status idle/no-err after interleaved draw");
+        tap_page(); card_rd(8'hCC, got);
+        chk(got, 8'h37, 2, "bank0 final MB4 write preserved");
+        prd(8'h00, got);
+        chk(got, 8'h50, 2, "bank1 ID preserved after draw");
+        prd(8'h0B, got); chk(got, 8'h05, 2, "bank1 IDTAG write preserved");
+        rrd(4'h4, got); chk(got, 8'h00, 2, "bank2 X0 latched");
+        rrd(4'h5, got); chk(got, 8'h00, 2, "bank2 Y0 latched");
+        rrd(4'h6, got); chk(got, 8'h7F, 2, "bank2 X1 latched");
+        rrd(4'h7, got); chk(got, 8'h77, 2, "bank2 Y1 latched");
+        rrd(4'h8, got); chk(got, 8'hF0, 2, "bank2 COLOR readback");
+
+        /* Draw remaining reference lines into back buffer. */
+        ref_draw_line(8'd127, 8'd0, 8'd0, 8'd119, 8'hF1);
+        raster_line_issue(8'd127, 8'd0, 8'd0, 8'd119, 8'hF1);
+        raster_wait_idle();
+        ref_draw_line(8'd64, 8'd60, 8'd120, 8'd70, 8'hF1);
+        raster_line_issue(8'd64, 8'd60, 8'd120, 8'd70, 8'hF1);
+        raster_wait_idle();
+        ref_draw_line(8'd64, 8'd60, 8'd8, 8'd50, 8'hF1);
+        raster_line_issue(8'd64, 8'd60, 8'd8, 8'd50, 8'hF1);
+        raster_wait_idle();
+        ref_draw_line(8'd64, 8'd60, 8'd8, 8'd70, 8'hF1);
+        raster_line_issue(8'd64, 8'd60, 8'd8, 8'd70, 8'hF1);
+        raster_wait_idle();
+        ref_draw_line(8'd64, 8'd60, 8'd54, 8'd5, 8'hF1);
+        raster_line_issue(8'd64, 8'd60, 8'd54, 8'd5, 8'hF1);
+        raster_wait_idle();
+        ref_draw_line(8'd5, 8'd7, 8'd5, 8'd7, 8'hF1);
+        raster_line_issue(8'd5, 8'd7, 8'd5, 8'd7, 8'hF1);
+        raster_wait_idle();
+        ref_draw_line(8'd10, 8'd60, 8'd118, 8'd60, 8'hF0);
+        raster_line_issue(8'd10, 8'd60, 8'd118, 8'd60, 8'hF0);
+        raster_wait_idle();
+        ref_draw_line(8'd0, 8'd0, 8'd127, 8'd0, 8'hF1);
+        raster_line_issue(8'd0, 8'd0, 8'd127, 8'd0, 8'hF1);
+        raster_wait_idle();
+
+        /* Tear-free swap then scan all 15,360 pixels of the frame through
+         * the top-level scanout contract; every pixel must match the
+         * independent reference exactly. */
+        rwr(4'h0, 8'h0C);                /* SWAP_ON_VBLANK | OVERLAY_ENABLE */
+        raster_vblank_pulse();
+        check(raster_front_buf == 1'b1, "bank2 swap flips front buffer");
+        rf_mism = 0;
+        rf_color_mism = 0;
+        for (rf_y = 0; rf_y < 120; rf_y = rf_y + 1) begin
+            for (rf_x = 0; rf_x < 128; rf_x = rf_x + 1) begin
+                scan_pixel(rf_x[6:0], rf_y[6:0], scan_act, scan_pix);
+                if (!scan_act || scan_pix !== ref_rows[rf_y][rf_x]) begin
+                    if (rf_mism < 4)
+                        $display("FAIL: INV2: scanned pixel mismatch x=%0d y=%0d act=%b pix=%b want=%b",
+                                 rf_x, rf_y, scan_act, scan_pix, ref_rows[rf_y][rf_x]);
+                    rf_mism = rf_mism + 1;
+                end
+                if (overlay_color !== 4'hF)
+                    rf_color_mism = rf_color_mism + 1;
+            end
+        end
+        if (rf_mism != 0 || rf_color_mism != 0) begin
+            fails = fails + 1;
+            $display("FAIL: INV2: bank2 scanout mismatches=%0d color_mismatches=%0d",
+                     rf_mism, rf_color_mism);
+        end else begin
+            $display("bank2: scanout coherent 15360/15360 pixels bit-exact, color=0xF");
+        end
+
+        /* Concurrent scanout of the front buffer while a back-buffer
+         * diagonal draws and Bank 0/1 traffic runs.  Front pixels are
+         * held/checked stable and the whole frame is re-scanned after. */
+        rwr(4'h0, 8'h09);                /* CLEAR back (front unchanged) */
+        raster_wait_idle();
+        rwr(4'h4, 8'd0); rwr(4'h5, 8'd0);
+        rwr(4'h6, 8'd127); rwr(4'h7, 8'd119);
+        rwr(4'h8, 8'hF1);
+        rwr(4'h0, 8'h0A);                /* start back draw while front visible */
+        check(raster_busy, "concurrent back draw BUSY");
+        busy_seen = 0;
+        for (k = 0; k < 10; k = k + 1) begin
+            rf_x = k * 11;
+            rf_y = k * 9;
+            scan_pixel_stable(rf_x[6:0], rf_y[6:0], scan_act, scan_pix);
+            if (!scan_act || scan_pix !== ref_rows[rf_y][rf_x]) begin
+                fails = fails + 1;
+                $display("FAIL: INV2: concurrent scan x=%0d y=%0d act=%b pix=%b want=%b",
+                         rf_x, rf_y, scan_act, scan_pix, ref_rows[rf_y][rf_x]);
+            end
+            card_wr(8'hCF, 8'h00);
+            card_wr(8'hCC, 8'h60 + k[7:0]);
+            card_rd(8'hCC, got);
+            chk(got, 8'h60 + k[7:0], 2, "concurrent bank0 MB4 write");
+            card_wr(8'hCF, 8'h01);
+            card_wr(8'hCC, 8'h00);
+            card_rd(8'hCD, got);
+            chk(got, 8'h50, 2, "concurrent bank1 ID intact");
+            card_wr(8'hCF, 8'h02);
+            if (raster_busy) busy_seen = busy_seen + 1;
+        end
+        if (busy_seen != 10) begin
+            fails = fails + 1;
+            $display("FAIL: INV2: concurrent back draw ended early (%0d/10)", busy_seen);
+        end
+        raster_wait_idle();
+        /* Front frame still bit-exact after concurrent traffic (no swap). */
+        rf_mism = 0;
+        for (rf_y = 0; rf_y < 120; rf_y = rf_y + 1) begin
+            for (rf_x = 0; rf_x < 128; rf_x = rf_x + 1) begin
+                scan_pixel(rf_x[6:0], rf_y[6:0], scan_act, scan_pix);
+                if (!scan_act || scan_pix !== ref_rows[rf_y][rf_x])
+                    rf_mism = rf_mism + 1;
+            end
+        end
+        if (rf_mism != 0) begin
+            fails = fails + 1;
+            $display("FAIL: INV2: post-concurrent front frame mismatches=%0d", rf_mism);
+        end else begin
+            $display("bank2: concurrent scanout front frame 15360/15360 bit-exact");
+        end
+
+        /* Bank 0 stock bypass: reset-like bank 0 write sweep must not
+         * assert raster busy/swap/front or scanout overlay while overlay
+         * is off; checked on a clean Bank 2 soft reset first. */
+        rwr(4'h0, 8'h80);                /* overlay off, front=0 */
+        tap_page();
+        for (i = 0; i < 9; i = i + 1)
+            card_wr(8'hC0 + i[7:0], 8'hFF);
+        scan_x = 7'd0; scan_y = 7'd0; repeat (4) @(posedge clk);
+        if (raster_busy !== 1'b0 || raster_front_buf !== 1'b0 ||
+            overlay_active !== 1'b0 || overlay_pixel !== 1'b0 ||
+            overlay_color !== 4'h0) begin
+            fails = fails + 1;
+            $display("FAIL: INV2: Bank 0 writes perturbed raster outputs");
+        end
+
+        /* ENABLE_RASTER=0 hardware bypass: bank-2 select is ignored and
+         * every raster output stays inert. */
+        @(negedge clk);
+        byp_sel = 1'b1; byp_we = 1'b1; byp_off = 4'hF; byp_wdata = 8'h02;
+        @(negedge clk);
+        byp_sel = 1'b0; byp_we = 1'b0; byp_wdata = 8'h00;
+        @(negedge clk);
+        byp_sel = 1'b1; byp_we = 1'b0; byp_off = 4'h2; #1;
+        if (byp_rdata !== 8'h54 || byp_oe !== 1'b1) begin
+            fails = fails + 1;
+            $display("FAIL: INV2: ENABLE_RASTER=0 accepted bank 2 (rdata=%02x oe=%b)",
+                     byp_rdata, byp_oe);
+        end
+        @(negedge clk);
+        byp_sel = 1'b0;
+        @(negedge clk);
+        if (byp_active !== 1'b0 || byp_pixel !== 1'b0 || byp_color !== 4'h0 ||
+            byp_busy !== 1'b0 || byp_front !== 1'b0) begin
+            fails = fails + 1;
+            $display("FAIL: INV2: ENABLE_RASTER=0 outputs not inert");
+        end
+        $display("bank2: mid-draw 0->2->0->1->2 MB4/Bank1 interleave + ENABLE_RASTER=0 bypass PASS");
 
         if (fails == 0) begin
             $display("coproc-top: PASS (INV1-5; tap 201 records x2, proactive crc=%08x hits=%0d range=%0d)",

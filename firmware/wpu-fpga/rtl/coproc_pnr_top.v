@@ -1,7 +1,10 @@
 /*
  * coproc_pnr_top.v — NON-DEPLOYABLE-PROBE: place-and-route / timing
- * probe top for the unified coprocessor (A2-1902, single-slot rework
- * A2-1913; GitHub #18 + #19).  SYNTH/P&R PROBE ONLY — not a card top.
+ * probe top for the unified tap + proactive coprocessor baseline
+ * (A2-1902, single-slot rework A2-1913; GitHub #18 + #19).  A2-4138
+ * pins ENABLE_RASTER=0 here so this historical 5-BSRAM baseline probe
+ * stays unchanged; the Bank-2 rasterizer is measured by the separate
+ * rtl/coproc_raster_pnr_top.v probe.  SYNTH/P&R PROBE ONLY — not a card top.
  * The routed JSON/bitstream must never be flashed to a Slot-4 card:
  * it has no card pin constraints and no a2n20v2 integration.
  *
@@ -66,7 +69,7 @@ module coproc_pnr_top (
     wire [31:0] pro_moved, pro_hits, pro_range, pro_drops;
     wire [4:0]  pro_fifo_len;
 
-    a2fpga_coproc_top #(.RING_AW(RING_AW), .SLOT(3'd4)) u_top (
+    a2fpga_coproc_top #(.RING_AW(RING_AW), .SLOT(3'd4), .ENABLE_RASTER(0)) u_top (
         .clk(clk), .reset_n(reset_n),
         .sel(sel), .off(sel_off), .we(we), .wdata(wdata), .rdata(rdata),
         .data_oe(data_oe),

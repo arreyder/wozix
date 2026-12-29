@@ -31,9 +31,25 @@
  *      offsets 0x0-0xB and 0xF are unmapped and fail closed (read
  *      0x00, no response, writes ignored).
  *
- * Bank writes: `0x01` selects bank 1, `0x00` selects bank 0, any other
- * value leaves the bank unchanged (fail closed).  The bank register is
- * reset to 0 (tap page) by reset_n.
+ *   bank 2  `$C0C0-$C0C8` = the A2-4116 rasterizer native map
+ *      `$C0C0 CTRL`, `$C0C1 STATUS`, `$C0C2 ID=0x52`, `$C0C3 CAPS=0x07`,
+ *      `$C0C4-$C0C7 X0/Y0/X1/Y1`, `$C0C8 COLOR`; offsets 0x9-0xF are
+ *      unmapped in the raster page and fail closed (read 0, no response).
+ *      Bank 2 is enabled by default (`ENABLE_RASTER=1`) and can be
+ *      compiled out (`ENABLE_RASTER=0`) for a 100% inert stock bypass
+ *      (bank 2 writes ignored, raster not instantiated, scanout outputs
+ *      tied low).  Bank switching never resets or stalls an in-progress
+ *      raster line; the raster page is selected only while bank==2 so
+ *      Bank 0/1 writes can never leak into it.
+ *
+ * Bank writes: `0x01` selects bank 1, `0x02` selects bank 2 (only when
+ * `ENABLE_RASTER`), `0x00` selects bank 0, any other value leaves the
+ * bank unchanged (fail closed).  The bank register is reset to 0 (tap
+ * page) by reset_n.  Scanout uses the exact a2fpga_raster port contract
+ * (`scan_x`, `scan_y`, `scan_vblank` -> registered `overlay_active`,
+ * `overlay_pixel`, `overlay_color`) and is independent of the active
+ * bank so the HDMI compositor can sample the front buffer while MB4 /
+ * Bank 0 or Bank 1 traffic is in flight.
  *
  * PASSIVITY.  Every Apple //e bus pin is `input wire` only (raw
  * HIGH=READ, LOW=WRITE).  The top has no bus output driver, no DMA
@@ -45,14 +61,17 @@
  * pins and advance on the same `a2_sample` strobe.
  *
  * NON-DEPLOYABLE: this module is a design-under-test for RTL cosim and
- * the open-source GW2A-18C P&R probe (rtl/coproc_pnr_top.v).  It is not
- * a card firmware image and must never be flashed to a Slot-4 card.
+ * the open-source GW2A-18C P&R probes (rtl/coproc_pnr_top.v for the
+ * ENABLE_RASTER=0 tap+proactive baseline and rtl/coproc_raster_pnr_top.v
+ * for the Bank-2 integrated raster profile, A2-4138).  It is not a card
+ * firmware image and must never be flashed to a Slot-4 card.
  */
 `default_nettype none
 
 module a2fpga_coproc_top #(
     parameter RING_AW = 10,       /* 1024 records = 4 BSRAM blocks (8 KiB) */
-    parameter [2:0] SLOT = 3'd4   /* $C080 + (SLOT << 4) */
+    parameter [2:0] SLOT = 3'd4,  /* $C080 + (SLOT << 4) */
+    parameter ENABLE_RASTER = 1   /* 0 = hardware bypass: Bank 2 + raster fully inert */
 ) (
     input  wire        clk,       /* 54 MHz clk_logic */
     input  wire        reset_n,
@@ -90,7 +109,19 @@ module a2fpga_coproc_top #(
     output wire [31:0] pro_hits,
     output wire [31:0] pro_range,
     output wire [31:0] pro_drops,
-    output wire [4:0]  pro_fifo_len
+    output wire [4:0]  pro_fifo_len,
+
+    /* Raster scanout interface (exact a2fpga_raster.v port contract).
+     * Independent of the active bank; all outputs are zero when
+     * ENABLE_RASTER=0 or overlay is disabled/reset. */
+    input  wire [6:0]  scan_x,
+    input  wire [6:0]  scan_y,
+    input  wire        scan_vblank,
+    output wire        overlay_active,
+    output wire        overlay_pixel,
+    output wire [3:0]  overlay_color,
+    output wire        raster_busy,
+    output wire        raster_front_buf
 );
 
     /* ------------------------------------------------------------------ */
@@ -98,7 +129,7 @@ module a2fpga_coproc_top #(
     /* ------------------------------------------------------------------ */
     localparam [3:0] W_BANK = 4'hF;
 
-    reg  bank;                    /* 0 = tap page, 1 = proactive page */
+    reg  [1:0] bank;              /* 0 = tap, 1 = proactive, 2 = raster */
     wire bank_wr = sel && we && (off == W_BANK);
 
     /* The tap wrapper keeps an asynchronous reset while the proactive
@@ -107,12 +138,14 @@ module a2fpga_coproc_top #(
     /* verilator lint_off SYNCASYNCNET */
     always @(posedge clk) begin
         if (!reset_n) begin
-            bank <= 1'b0;
+            bank <= 2'd0;
         end else if (bank_wr) begin
             if (wdata == 8'h01) begin
-                bank <= 1'b1;
+                bank <= 2'd1;
+            end else if (ENABLE_RASTER != 0 && wdata == 8'h02) begin
+                bank <= 2'd2;
             end else if (wdata == 8'h00) begin
-                bank <= 1'b0;
+                bank <= 2'd0;
             end
             /* any other value: bank unchanged (fail closed) */
         end
@@ -122,17 +155,26 @@ module a2fpga_coproc_top #(
     /* ------------------------------------------------------------------ */
     /* Single-slot decoder: exactly one owner per offset                  */
     /* ------------------------------------------------------------------ */
-    wire tap_sel = sel && (bank == 1'b0);
+    wire tap_sel = sel && (bank == 2'd0);
     /* The proactive side-port only exists at its native 0xC-0xE offsets
      * of the bank-1 page; every other bank-1 offset is unmapped and must
      * not respond. */
-    wire pro_sel = sel && (bank == 1'b1) &&
+    wire pro_sel = sel && (bank == 2'd1) &&
                    (off >= 4'hC) && (off <= 4'hE);
+    /* Bank 2 raster page: owned exclusively while bank==2 and raster
+     * enabled; offset 0xF is the shared bank register (unmapped here,
+     * so the raster's own data_oe/mapped decode is 0 for 0x9-0xF). */
+    wire raster_sel = (ENABLE_RASTER != 0) && sel && (bank == 2'd2);
 
     wire        tap_rd = tap_sel && !we;
     wire        pro_rd = pro_sel && !we;
     wire [7:0]  tap_rdata;
     wire [7:0]  pro_rdata;
+    wire [7:0]  raster_rdata;
+    wire        raster_oe;
+    wire        raster_busy_i, raster_front_buf_i;
+    wire        raster_ovl_active, raster_ovl_pixel;
+    wire [3:0]  raster_ovl_color;
     /* status/latch observability not needed by this top or the probe */
     /* verilator lint_off UNUSEDSIGNAL */
     wire [7:0]  pro_gen_lat, pro_id_lat;
@@ -141,8 +183,18 @@ module a2fpga_coproc_top #(
 
     /* Response strobe + read mux: zero on writes, idle, unmapped
      * offsets, and any access outside the card's single slot window. */
-    assign rdata   = tap_rd ? tap_rdata : (pro_rd ? pro_rdata : 8'h00);
-    assign data_oe = tap_rd || pro_rd;
+    wire        raster_rd = raster_oe;
+    assign rdata   = tap_rd ? tap_rdata :
+                     (pro_rd ? pro_rdata :
+                      (raster_rd ? raster_rdata : 8'h00));
+    assign data_oe = tap_rd || pro_rd || raster_rd;
+
+    /* Scanout observability exposed at top level; zero in bypass. */
+    assign overlay_active  = raster_ovl_active;
+    assign overlay_pixel   = raster_ovl_pixel;
+    assign overlay_color   = raster_ovl_color;
+    assign raster_busy     = raster_busy_i;
+    assign raster_front_buf = raster_front_buf_i;
 
     /* ------------------------------------------------------------------ */
     /* Passive tap page (bank 0, $C0C0-$C0CF native map)                  */
@@ -202,6 +254,40 @@ module a2fpga_coproc_top #(
         .base_live(pro_base_live),
         .len_live(pro_len_live)
     );
+
+    /* ------------------------------------------------------------------ */
+    /* Rasterizer page (bank 2, 0x0-0x8 native A2-4116 map)               */
+    /* ------------------------------------------------------------------ */
+    generate
+        if (ENABLE_RASTER != 0) begin : g_raster
+            a2fpga_raster u_raster (
+                .clk(clk),
+                .reset_n(reset_n),
+                .sel(raster_sel),
+                .off(off),
+                .we(we),
+                .wdata(wdata),
+                .rdata(raster_rdata),
+                .data_oe(raster_oe),
+                .scan_x(scan_x),
+                .scan_y(scan_y),
+                .scan_vblank(scan_vblank),
+                .overlay_active(raster_ovl_active),
+                .overlay_pixel(raster_ovl_pixel),
+                .overlay_color(raster_ovl_color),
+                .busy(raster_busy_i),
+                .front_buf(raster_front_buf_i)
+            );
+        end else begin : g_no_raster
+            assign raster_rdata = 8'h00;
+            assign raster_oe = 1'b0;
+            assign raster_ovl_active = 1'b0;
+            assign raster_ovl_pixel = 1'b0;
+            assign raster_ovl_color = 4'h0;
+            assign raster_busy_i = 1'b0;
+            assign raster_front_buf_i = 1'b0;
+        end
+    endgenerate
 
 endmodule
 
