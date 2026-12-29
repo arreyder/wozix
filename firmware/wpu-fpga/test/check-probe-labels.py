@@ -36,6 +36,8 @@ PROBE_FILES = [
     ROOT / 'rtl/coproc_ring9_overlay_pnr_top.v',
     ROOT / 'rtl/a2fpga_hdmi_overlay.v',
     ROOT / 'rtl/a2n20v2_coproc_shim.sv',
+    ROOT / 'rtl/a2n20v2_coproc_stub_ifs.sv',
+    ROOT / 'rtl/tb_a2n20v2_coproc_shim.sv',
     ROOT / 'rtl/mesh_transform_feasibility_top.v',
     ROOT / 'synth/check_a2n20v2_gowin_report.py',
     ROOT / 'rtl/proactive_pnr_top.v',

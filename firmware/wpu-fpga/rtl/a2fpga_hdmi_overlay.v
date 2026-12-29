@@ -21,19 +21,24 @@
  *
  * scan_x[7:0]/scan_y[6:0] are combinational from hdmi_x/hdmi_y (the
  * rasterizer registers them internally: 2 clk latency to
- * overlay_active/overlay_pixel/overlay_color).  The base video RGB,
- * active flag and in-window flag are delayed through a matching 2-stage
- * pipeline so the composited output is pixel-aligned with the input:
+ * overlay_active/overlay_pixel/overlay_color).  With ENABLE_RASTER != 0
+ * the base video RGB, active flag and in-window flag are delayed through a
+ * matching 2-stage pipeline so the composited output is pixel-aligned with
+ * the input:
  *
  *   output = (ENABLE_RASTER != 0 && in_window && raster_active &&
  *             raster_pixel) ? Apple-II-LoRes-RGB888(raster_color)
  *                            : delayed base video
  *
- * ENABLE_RASTER=0 or raster_active=0 (OVERLAY_ENABLE=0 / reset) is a
- * 100% transparent passthrough of the base Apple video samples (same
- * pixel values, fixed 2-clk pipeline latency).  scan_vblank is high for
- * hdmi_y >= 480 so the rasterizer swaps front/back on the active-frame
- * boundary (tear-free presentation).
+ * ENABLE_RASTER=0 is a 0-cycle combinational transparent passthrough of the
+ * base Apple video inputs (no pipeline registers, palette LUT or output
+ * mux); the top-level integration disables its 1-pixel HDMI lookahead in
+ * that mode.  ENABLE_RASTER!=0 has fixed 2-clk_logic (1-clk_pixel) pipeline
+ * latency, compensated by the top-level hdmi_x/hdmi_y lookahead.  At
+ * runtime raster_active=0 (OVERLAY_ENABLE=0 / reset) passes the base video
+ * through the 2-stage pipeline.  scan_vblank is high for hdmi_y >= 480 so
+ * the rasterizer swaps front/back on the active-frame boundary (tear-free
+ * presentation).
  *
  * RGB palette: standard Apple II 16-color Lo-Res sRGB 4-bit-per-channel
  * palette from a2fpga_core/hdl/video/apple_video_gen.sv, expanded to
@@ -101,8 +106,6 @@ module a2fpga_hdmi_overlay #(
             assign win_y = (hdmi_y >= WIN_Y0_W) && (hdmi_y < WIN_Y1_W);
         end
     endgenerate
-    wire in_window = win_x && win_y;
-
     /* Only bits [9:2] (or [8:2]) are used after the 4x downscale; the
      * sub-pixel remainder bits are intentionally discarded by the shift. */
     /* verilator lint_off UNUSEDSIGNAL */
@@ -117,29 +120,6 @@ module a2fpga_hdmi_overlay #(
      * are blanking, so the rising edge of scan_vblank is the tear-free
      * SWAP_ON_VBLANK boundary. */
     assign scan_vblank = (hdmi_y >= DST_H_W);
-
-    /* ------------------------------------------------------------------ */
-    /* Two-clock alignment pipeline (matches a2fpga_raster scanout regs)  */
-    /* ------------------------------------------------------------------ */
-    reg [7:0] r_d1, r_d2;
-    reg [7:0] g_d1, g_d2;
-    reg [7:0] b_d1, b_d2;
-    reg       active_d1, active_d2;
-    reg       win_d1, win_d2;
-
-    always @(posedge clk) begin
-        r_d1 <= video_r_i;
-        g_d1 <= video_g_i;
-        b_d1 <= video_b_i;
-        active_d1 <= video_active_i;
-        win_d1 <= in_window;
-
-        r_d2 <= r_d1;
-        g_d2 <= g_d1;
-        b_d2 <= b_d1;
-        active_d2 <= active_d1;
-        win_d2 <= win_d1;
-    end
 
     /* ------------------------------------------------------------------ */
     /* Standard Apple II 16-color Lo-Res palette (RGB444 -> RGB888)       */
@@ -169,21 +149,58 @@ module a2fpga_hdmi_overlay #(
         end
     endfunction
 
-    wire [11:0] pal_444 = palette444(raster_color);
-    wire [7:0]  pal_r = {pal_444[11:8], 4'h0};
-    wire [7:0]  pal_g = {pal_444[7:4],  4'h0};
-    wire [7:0]  pal_b = {pal_444[3:0],  4'h0};
+    generate
+        if (ENABLE_RASTER == 0) begin : g_bypass
+            /* 0-cycle combinational base-video passthrough: no pipeline
+             * registers, palette LUT or output mux in bypass builds. */
+            /* verilator lint_off UNUSEDSIGNAL */
+            wire unused_bypass_inputs = &{1'b0, clk, raster_active,
+                                           raster_pixel, raster_color,
+                                           win_x, win_y, rel_x, rel_y};
+            /* verilator lint_on UNUSEDSIGNAL */
+            assign video_active_o = video_active_i;
+            assign video_r_o      = video_r_i;
+            assign video_g_o      = video_g_i;
+            assign video_b_o      = video_b_i;
+        end else begin : g_overlay
+            /* Two-clock alignment pipeline (matches a2fpga_raster scanout
+             * regs and the registered overlay_active/pixel/color outputs). */
+            wire in_window = win_x && win_y;
+            reg [7:0] r_d1, r_d2;
+            reg [7:0] g_d1, g_d2;
+            reg [7:0] b_d1, b_d2;
+            reg       active_d1, active_d2;
+            reg       win_d1, win_d2;
 
-    /* Compile-time hardware bypass AND runtime overlay enable both yield
-     * exact passthrough.  Outside the centered source window, in-window
-     * black pixels, and blanking also pass the base video through. */
-    wire overlay_hit = (ENABLE_RASTER != 0) && win_d2 &&
-                       raster_active && raster_pixel;
+            always @(posedge clk) begin
+                r_d1 <= video_r_i;
+                g_d1 <= video_g_i;
+                b_d1 <= video_b_i;
+                active_d1 <= video_active_i;
+                win_d1 <= in_window;
 
-    assign video_r_o      = overlay_hit ? pal_r : r_d2;
-    assign video_g_o      = overlay_hit ? pal_g : g_d2;
-    assign video_b_o      = overlay_hit ? pal_b : b_d2;
-    assign video_active_o = active_d2 | overlay_hit;
+                r_d2 <= r_d1;
+                g_d2 <= g_d1;
+                b_d2 <= b_d1;
+                active_d2 <= active_d1;
+                win_d2 <= win_d1;
+            end
+
+            wire [11:0] pal_444 = palette444(raster_color);
+            wire [7:0]  pal_r = {pal_444[11:8], 4'h0};
+            wire [7:0]  pal_g = {pal_444[7:4],  4'h0};
+            wire [7:0]  pal_b = {pal_444[3:0],  4'h0};
+
+            /* Runtime overlay disable/enable and pixels outside the centered
+             * source window (or unpainted) pass the delayed base video. */
+            wire overlay_hit = win_d2 && raster_active && raster_pixel;
+
+            assign video_r_o      = overlay_hit ? pal_r : r_d2;
+            assign video_g_o      = overlay_hit ? pal_g : g_d2;
+            assign video_b_o      = overlay_hit ? pal_b : b_d2;
+            assign video_active_o = active_d2 | overlay_hit;
+        end
+    endgenerate
 
 endmodule
 

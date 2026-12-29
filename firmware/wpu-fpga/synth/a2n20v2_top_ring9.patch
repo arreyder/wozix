@@ -27,7 +27,38 @@
      end else begin : gen_pixel_stream_video
  
          // -----------------------------------------------------------------
-@@ -500,20 +513,54 @@
+@@ -361,12 +374,27 @@
+         // is CDC'd back to clk_pixel for the SuperSprite compositor.
+         // -----------------------------------------------------------------
+ 
+-        // CDC HDMI raster counters into clk_logic (synchronous 2:1 clocks)
++        // CDC HDMI raster counters into clk_logic (synchronous 2:1 clocks).
++        // A2-4182: advance hdmi_x/hdmi_y by a 1-pixel (2 clk_logic) lookahead
++        // when the overlay rasterizer is enabled, compensating the overlay's
++        // 2-stage pixel pipeline so base video and overlay land on the
++        // current HDMI pixel.  ENABLE_RASTER=0 is a 0-cycle combinational
++        // bypass in a2fpga_hdmi_overlay, so the lookahead is disabled there.
++        localparam COPROC_ENABLE_RASTER = 1'b1;
++        localparam [9:0] HDMI_FRAME_W_LAST = 10'd857;
++        localparam [9:0] HDMI_FRAME_H_LAST = 10'd524;
++        wire [9:0] hdmi_x_lookahead = (hdmi_x == HDMI_FRAME_W_LAST) ?
++                                      10'd0 : (hdmi_x + 10'd1);
++        wire [9:0] hdmi_y_lookahead = (hdmi_x == HDMI_FRAME_W_LAST) ?
++                                      ((hdmi_y == HDMI_FRAME_H_LAST) ?
++                                       10'd0 : (hdmi_y + 10'd1)) : hdmi_y;
+         reg [9:0] hdmi_x_logic_r;
+         reg [9:0] hdmi_y_logic_r;
+         always @(posedge clk_logic_w) begin
+-            hdmi_x_logic_r <= hdmi_x;
+-            hdmi_y_logic_r <= hdmi_y;
++            hdmi_x_logic_r <= COPROC_ENABLE_RASTER ?
++                              hdmi_x_lookahead : hdmi_x;
++            hdmi_y_logic_r <= COPROC_ENABLE_RASTER ?
++                              hdmi_y_lookahead : hdmi_y;
+         end
+ 
+         // Border color: 4-bit palette index -> RGB444 (Apple II + IIgs palettes)
+@@ -500,20 +528,56 @@
          wire [7:0] ps_b_w      = use_vgc_r ? dd_vgc_b_w : dd_apple_b_w;
          wire       ps_active_w = use_vgc_r ? vgc_ps.active : apple_ps.active;
  
@@ -35,15 +66,17 @@
 +         * NON-DEPLOYABLE until vendor gw_sh full-card signoff and separate
 +         * owner flashing approval.  Taps a2bus_if read-only and Slot-4
 +         * DEVSEL; preserves Bank 0 passive ring (RING_AW=9), Bank 1
-+         * proactive predictor and Bank 2 rasterizer; ENABLE_RASTER=0 is
-+         * exact base-video bypass. */
++         * proactive predictor and Bank 2 rasterizer.  ENABLE_RASTER=1
++         * advances hdmi_x/y by 1 pixel (2 clk_logic) to compensate the
++         * overlay's 2-stage pipeline; ENABLE_RASTER=0 is a 0-cycle
++         * combinational base-video bypass with lookahead disabled. */
 +        wire [7:0] coproc_video_r_w;
 +        wire [7:0] coproc_video_g_w;
 +        wire [7:0] coproc_video_b_w;
 +        wire       coproc_video_active_w;
 +        a2n20v2_coproc_shim #(
 +            .RING_AW(9),
-+            .ENABLE_RASTER(1),
++            .ENABLE_RASTER(COPROC_ENABLE_RASTER),
 +            .SRC_W(128),
 +            .SRC_H(120)
 +        ) u_coproc_shim (
@@ -90,7 +123,7 @@
          end
  
          // CDC clk_logic -> clk_pixel (synchronous 2:1 clocks)
-@@ -607,7 +654,6 @@
+@@ -607,7 +671,6 @@
  
      wire [7:0] mb_d_w;
      wire mb_rd;
@@ -98,7 +131,7 @@
      wire [9:0] mb_audio_l;
      wire [9:0] mb_audio_r;
  
-@@ -659,16 +705,17 @@
+@@ -659,16 +722,17 @@
  
      // Data output
  

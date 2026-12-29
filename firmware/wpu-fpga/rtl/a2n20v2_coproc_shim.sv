@@ -16,17 +16,20 @@
  *
  *  - Runs entirely on clk_logic_w (54 MHz, clk_logic PLL output).
  *  - Taps `a2bus_if` read-only pins: addr, data, raw rw_n (1=read,
- *    0=write), phi0_posedge sample strobe; preserves Bank 0 passive tap
- *    (RING_AW=9, 512 records = 2 BSRAM) and Bank 1 proactive predictor
- *    (1 BSRAM).  No Apple bus address/data/R/W drive; only the Slot-4
- *    mapped read response `rd_en_o` / `rdata_o` is returned to top.sv's
- *    existing data_out mux.
+ *    0=write), phi0_posedge for read-response launch and phi0_negedge for
+ *    write-data capture/passive bus snooping (65C02 late-phase data is
+ *    valid at phi0_negedge, not at the start of phi0).  Preserves Bank 0
+ *    passive tap (RING_AW=9, 512 records = 2 BSRAM) and Bank 1 proactive
+ *    predictor (1 BSRAM).  No Apple bus address/data/R/W drive; only the
+ *    Slot-4 mapped read response `rd_en_o` / `rdata_o` is returned to
+ *    top.sv's existing data_out mux.
  *  - Decodes ONLY Slot-4 DEVSEL `$C0C0-$C0CF` (slot_if.slot==4,
- *    card_id==2, dev_select_n low, normal config, phi0_posedge single
- *    strobe).  `$C400-$C4FF` MB4 IOSEL is never decoded and `$C0D0-$C0DF`
- *    (Slot 5) is never decoded.  Reads are captured on the strobe and
- *    held through phi0 so top.sv's existing data_out sampling sees a
- *    stable combinational response without repeated writes.
+ *    card_id==2, dev_select_n low, normal config).  `$C400-$C4FF` MB4
+ *    IOSEL is never decoded and `$C0D0-$C0DF` (Slot 5) is never decoded.
+ *    Reads launch on the single-cycle `phi0_posedge` strobe and are held
+ *    through phi0 so top.sv's existing data_out sampling sees a stable
+ *    response; register writes and `.a2_sample` snooping strobe on
+ *    `phi0_negedge` when `a2bus_if.data` is stable (never on posedge).
  *  - Passes Slot-4 IRQ (mb_irq_n_i -> mb_irq_n_o) straight through; the
  *    shim never drives/combines/steals the Slot-4 IRQ line.  In the
  *    top.sv hookup the existing `irq_n_w = mb_irq_n && vdp_irq_n &&
@@ -35,13 +38,16 @@
  *  - Taps the pixel-stream Apple video (base RGB + active) on clk_logic_w
  *    and composites the Bank-2 1-bpp overlay via a2fpga_hdmi_overlay
  *    (HDMI hdmi_x/hdmi_y from top.sv's clk_logic raster counters).  The
- *    overlay's 2-clk alignment matches a2fpga_raster scanout; the top
- *    hookup registers the composited pixel before the existing
- *    clk_logic->clk_pixel CDC and delays the pixel x/y coordinate by the
- *    same 2 clk_logic cycles.
+ *    overlay's 2-clk_logic (1-clk_pixel) pipeline matches a2fpga_raster
+ *    scanout; the top.sv hookup advances hdmi_x/hdmi_y by a 1-pixel
+ *    lookahead (2 clk_logic cycles) when ENABLE_RASTER=1 so both base
+ *    video and overlay land on the current HDMI pixel, then registers the
+ *    composited pixel before the existing clk_logic->clk_pixel CDC.
  *  - ENABLE_RASTER=0 is a compile-time hardware bypass: Bank 2 is
- *    unselectable, the rasterizer is removed by generate, and the
- *    overlay is 100% base-video passthrough.  Bank 0/1 stay active.
+ *    unselectable, the rasterizer is removed by generate, the overlay is
+ *    a 0-cycle combinational base-video passthrough, and the top hookup
+ *    disables its lookahead so bypass timing is unchanged.  Bank 0/1
+ *    stay active.
  *
  * The full-card hookup is applied by synth/run_a2n20v2_ring9_gowin.tcl
  * using synth/a2n20v2_top_ring9.patch against a temporary copy of
@@ -95,8 +101,14 @@ module a2n20v2_coproc_shim #(
                         (slot_if.slot == 3'd4) &&
                         (slot_if.card_id == 8'd2) &&
                         !slot_if.dev_select_n;
-    wire coproc_sel = a2bus_if.system_reset_n &&
-                      slot4_devsel && a2bus_if.phi0_posedge;
+    /* Read responses launch at the start of phi0; write data and passive
+     * bus snoop are only valid late in phi0 and strobe on phi0_negedge
+     * when a2bus_if.data is stable. */
+    wire coproc_read_sel = a2bus_if.system_reset_n && slot4_devsel &&
+                           a2bus_if.rw_n && a2bus_if.phi0_posedge;
+    wire coproc_write_sel = a2bus_if.system_reset_n && slot4_devsel &&
+                            !a2bus_if.rw_n && a2bus_if.phi0_negedge;
+    wire coproc_sel = coproc_read_sel || coproc_write_sel;
     wire coproc_we  = !a2bus_if.rw_n; /* raw pin: 1=READ, 0=WRITE */
 
     /* Sensed pins for Bank 0 passive flags (replica decode only; nothing
@@ -115,7 +127,11 @@ module a2n20v2_coproc_shim #(
     wire [7:0]  coproc_rdata;
     wire        coproc_data_oe;
     wire        ov_scan_vblank;
+    /* SRC_W=128 uses scan_x[6:0]; coproc_top exposes 7-bit scan_x, so
+     * overlay bit 7 is intentionally unused in this profile. */
+    /* verilator lint_off UNUSEDSIGNAL */
     wire [7:0]  ov_scan_x;
+    /* verilator lint_on UNUSEDSIGNAL */
     wire [6:0]  ov_scan_y;
     wire        ov_active;
     wire        ov_pixel;
@@ -141,7 +157,7 @@ module a2n20v2_coproc_shim #(
         .a2_devsel(a2_devsel),
         .a2_irq(a2_irq),
         .a2_res(a2_res),
-        .a2_sample(a2bus_if.phi0_posedge),
+        .a2_sample(a2bus_if.phi0_negedge),
         .tap_overflow_count(),
         .tap_overflow_sticky(),
         .tap_ring_count(),
@@ -171,13 +187,13 @@ module a2n20v2_coproc_shim #(
     reg [7:0] rdata_hold_r;
     reg       rd_hold_r;
 
-    always @(posedge clk_logic_w) begin
+    always @(posedge clk_logic_w or negedge reset_n) begin
         if (!reset_n) begin
             rdata_hold_r <= 8'h00;
             rd_hold_r <= 1'b0;
         end else if (!a2bus_if.phi0) begin
             rd_hold_r <= 1'b0;
-        end else if (coproc_sel) begin
+        end else if (coproc_read_sel) begin
             rdata_hold_r <= coproc_rdata;
             rd_hold_r <= !coproc_we && coproc_data_oe;
         end

@@ -16,7 +16,15 @@ def load(p):
 
 def parse_resources(t):
     out = {}
-    m = re.search(r"\((\d+)\s+LUT", t)
+    # Gowin's report prints the total LUT4-consuming cell count before the
+    # parenthesized breakdown, e.g.
+    #   --LUT,ALU,ROM16 | 7690(6515 LUT, 1151 ALU, 24 ROM16)
+    # ALU and ROM16 share LUT4 sites, so the total (7690) is what must be
+    # gated against the 20,736-LUT4 device cap, not the inner 6515 LUT count.
+    m = re.search(r"--?\s*LUT,ALU,ROM16\s*\|\s*(\d+)", t)
+    if not m:
+        m = re.search(
+            r"\b(\d+)\s*\(\s*\d+\s+LUT,\s*\d+\s+ALU,\s*\d+\s+ROM16", t)
     if m:
         out["lut"] = int(m.group(1))
     else:
@@ -68,18 +76,23 @@ def selftest():
     p.write("3. Resource Usage Summary\n --LUT,ALU,ROM16 | 7690(6515 LUT, 1151 ALU, 24 ROM16) | -\n Register | 4227/15750 | 27%\n BSRAM | 45/46 | 98%\n DSP | 14/24 | 59%\n"); p.close()
     t = tempfile.NamedTemporaryFile("w", suffix=".tr.html", delete=False)
     t.write("Max frequency for clock 'clk_logic': 139.16 MHz\nMax frequency for clock 'clk_pixel': 150.0 MHz\nMax frequency for clock 'clk_hdmi': 140.0 MHz\n"); t.close()
-    badt = badr = None
+    badt = badr = badl = None
     try:
         lim = dict(max_lut=20736, max_dff=15750, max_bsram=46, max_dsp=24,
                    min_logic=54.0, min_pixel=27.0, min_hdmi=135.0)
         ok = run(p.name, t.name, lim) == 0
-        # negative fixtures: timing below, BSRAM over, parse missing
+        ok = ok and parse_resources(open(p.name).read()).get("lut") == 7690
+        # negative fixtures: timing below, BSRAM over, total LUT+ALU+ROM16
+        # over max_lut while inner LUT stays under the cap, parse missing
         badt = tempfile.NamedTemporaryFile("w", suffix=".tr.html", delete=False)
         badt.write("Max frequency for clock 'clk_logic': 139.16 MHz\nMax frequency for clock 'clk_pixel': 150.0 MHz\nMax frequency for clock 'clk_hdmi': 120.0 MHz\n"); badt.close()
         badr = tempfile.NamedTemporaryFile("w", suffix=".rpt.txt", delete=False)
         badr.write("--LUT,ALU,ROM16 | 9000(8000 LUT, 1 ALU, 0 ROM16)\nRegister | 4227/15750\nBSRAM | 47/46\nDSP | 14/24\n"); badr.close()
+        badl = tempfile.NamedTemporaryFile("w", suffix=".rpt.txt", delete=False)
+        badl.write("--LUT,ALU,ROM16 | 20737(15000 LUT, 5000 ALU, 737 ROM16)\nRegister | 4227/15750\nBSRAM | 45/46\nDSP | 14/24\n"); badl.close()
         ok = ok and run(p.name, badt.name, lim) == 1
         ok = ok and run(badr.name, t.name, lim) == 1
+        ok = ok and run(badl.name, t.name, lim) == 1
         try:
             with contextlib.redirect_stderr(io.StringIO()):
                 missing_rc = run("/nonexistent-report", t.name, lim)
@@ -88,7 +101,8 @@ def selftest():
         ok = ok and missing_rc != 0
     finally:
         for f in (p.name, t.name, badt.name if badt else None,
-                  badr.name if badr else None):
+                  badr.name if badr else None,
+                  badl.name if badl else None):
             if f:
                 os.unlink(f)
     print("check_a2n20v2_gowin_report: SELFTEST %s" % ("PASS" if ok else "FAIL"))

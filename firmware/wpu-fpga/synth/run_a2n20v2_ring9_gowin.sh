@@ -3,7 +3,20 @@
 set -u
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 FW=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
-A2FPGA_CORE_DIR=${A2FPGA_CORE_DIR:-$(CDPATH= cd -- "$FW/../../../.." && pwd)/upstream-cache/a2fpga_core}
+# Resolve the default upstream cache relative to the checkout root (plus
+# its parent for worktree layouts), never assuming a fixed 4-level climb.
+if [ -z "${A2FPGA_CORE_DIR:-}" ]; then
+  for candidate in \
+    "$FW/../../upstream-cache/a2fpga_core" \
+    "$FW/../../../upstream-cache/a2fpga_core" \
+    "$FW/../../../../upstream-cache/a2fpga_core"; do
+    if [ -d "$candidate/boards/a2n20v2" ]; then
+      A2FPGA_CORE_DIR=$candidate
+      break
+    fi
+  done
+  A2FPGA_CORE_DIR=${A2FPGA_CORE_DIR:-$FW/../../upstream-cache/a2fpga_core}
+fi
 export A2FPGA_WPU_FPGA_DIR="$FW"
 export A2FPGA_CORE_DIR
 export A2N20V2_GOWIN_WORK=${A2N20V2_GOWIN_WORK:-"$FW/build/a2n20v2-fullcard-ring9"}

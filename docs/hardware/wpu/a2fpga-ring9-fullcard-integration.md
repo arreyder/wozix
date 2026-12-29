@@ -142,8 +142,8 @@ present every vblank (60 fps); mesh64's 20,178-cycle render budget exceeds
 one 60 Hz period by 3,153 cycles (50.6 fps unpaced; synchronous vblank
 pacing misses alternating vblanks unless submission overlaps drawing).
 Even the native WPU bus-bound geometry (1,544 / 4,808 / 6,348) does not
-change these conclusions for cube/torus32 and leaves mesh64 at 16,930 cycles
-before line busy. No measurement hinges on the probe P&R numbers.
+change these conclusions for cube/torus32 and leaves mesh64 at 13,388 cycles
+before line busy (15,930 cycles total including the 2,542 line-busy cycles). No measurement hinges on the probe P&R numbers.
 
 ## 5. Gate (d) — FPGA-resident mesh + matrix-only submission feasibility
 

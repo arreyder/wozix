@@ -143,13 +143,16 @@ module coproc_ring9_overlay_pnr_top #(
         end else begin
             lfsr <= {lfsr[30:0], lfsr[31] ^ lfsr[21] ^ lfsr[1]};
             fold_tap <= tap_ring_count[3:0] ^ tap_ring_head[3:0] ^
-                        tap_window_base[3:0] ^ rdata[3:0] ^
+                        tap_window_base[3:0] ^
+                        rdata[7:4] ^ rdata[3:0] ^
                         {3'b000, tap_overflow_sticky} ^ {3'b000, data_oe};
             fold_pro <= pro_crc[3:0] ^ pro_status[3:0] ^
                         pro_moved[3:0] ^ pro_hits[3:0] ^
                         pro_fifo_len[3:0];
-            /* Include every overlay output so scan-mapping, palette and
-             * compositor logic stay observable in synthesis/P&R. */
+            /* Include every overlay output bit (both nibbles of each RGB
+             * channel) so the palette444 LUT, upper-nibble muxes and all
+             * RGB alignment DFFs stay observable in synthesis/P&R.  The
+             * Apple II palette lives in [7:4]; [3:0] is 4'h0. */
             fold_raster <= overlay_color ^
                            {3'b000, overlay_active} ^
                            {3'b000, overlay_pixel} ^
@@ -158,7 +161,9 @@ module coproc_ring9_overlay_pnr_top #(
                            {3'b000, scan_vblank} ^
                            scan_x[3:0] ^ {1'b0, scan_y[2:0]} ^
                            {3'b000, ov_video_active} ^
-                           ov_r[3:0] ^ ov_g[3:0] ^ ov_b[3:0];
+                           ov_r[7:4] ^ ov_r[3:0] ^
+                           ov_g[7:4] ^ ov_g[3:0] ^
+                           ov_b[7:4] ^ ov_b[3:0];
         end
         status_out <= fold_tap ^ fold_pro ^ fold_raster;
     end
