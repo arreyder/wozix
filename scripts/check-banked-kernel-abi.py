@@ -156,7 +156,8 @@ BANK1_VECTORS = ('B1_DUP2_SET', 'B1_DUP2', 'B1_FDSTAT', 'B1_PSTAT',
                  'B1_SIGNAL', 'B1_SIGPEND', 'B1_POOL_INIT', 'B1_SIG_TST',
                  'B1_SIG_ZRO', 'B1_SIG_INH', 'B1_SIG_DSP',
                  'B1_PTY_OPEN', 'B1_PTY_WRMS', 'B1_PTY_SYNC',
-                 'B1_NICE', 'B1_STAT')
+                 'B1_NICE', 'B1_STAT', 'B1_BULK_SETUP', 'B1_BULK_LOOP',
+                 'B1_FILE_COPY')
 
 
 def bank1_code_offset(vectors=BANK1_VECTORS):
@@ -169,16 +170,16 @@ def bank1_code_offset(vectors=BANK1_VECTORS):
 _BANK1_RES_RE = re.compile(
     r'^[0-9A-F]{6}r\s+\d+\s+'
     r'(?:(?:[0-9A-F]{2}|rr)(?: (?:[0-9A-F]{2}|rr))*\s+)?'
-    r'(?:[\w@]+:\s+)?\.res\s+(\$[0-9A-Fa-f]+|\d+)\s*(?:;.*)?$')
+    r'(?:[\w@]*:\s+)?\.res\s+(\$[0-9A-Fa-f]+|\d+)\s*(?:;.*)?$')
 _BANK1_BYTE_RE = re.compile(
     r'^[0-9A-F]{6}r\s+\d+\s+'
     r'((?:[0-9A-F]{2}|rr)(?: (?:[0-9A-F]{2}|rr))*)\s+'
-    r'(?:[\w@]+:\s+)?\.byte\b')
+    r'(?:[\w@]*:\s+)?\.(?:byte|word)\b')
 
 _BANK1_INSTR_RE = re.compile(
     r'^[0-9A-F]{6}r\s+\d+\s+'
     r'(?:((?:[0-9A-F]{2}|rr)(?: (?:[0-9A-F]{2}|rr))*)\s+)?'
-    r'(?:[\w@]+:\s+)?([a-z]{3}(?:@[\w]+)?)(?:\s+(.*?))?\s*$')
+    r'(?:[\w@]*:\s+)?([a-z]{3}(?:@[\w]+)?)(?:\s+(.*?))?\s*$')
 
 
 def walk_bank1_listing(listing, start, code_offset):
@@ -212,7 +213,7 @@ def walk_bank1_listing(listing, start, code_offset):
             pc += len(raw)
             continue
         if (re.match(r'^[0-9A-F]{6}r\s+\d+\s+', line)
-                and re.search(r'(?:^|\s)\.byte\b', line.split(';')[0])):
+                and re.search(r'(?:^|\s)\.(?:byte|word)\b', line.split(';')[0])):
             raise SystemExit('bank1: unparsable .byte row: %r' % line)
         m = _BANK1_INSTR_RE.match(line)
         if not m or not m.group(1):

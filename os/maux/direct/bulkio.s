@@ -74,6 +74,7 @@ tmpfs_bulk_bank = * + 1         ; the live bulk bank, zero page $52
         ldy K_CPY_LEN           ; Y = low byte of the count
         jsr copy
         stz K_CPY_ERR
+vfs_done:
         rts
 vfs_firmware:
         jmp (P1_VTAB,x)
@@ -82,16 +83,31 @@ vfs_firmware:
 ; bank. A:Y is the validated byte count and X selects the direction.
 ; Main mapping and I=1 are required on entry and restored on return.
 ; A2-4153: file_copy setup lives in the bank-1 island (b1_file_copy)
-; to free $E100-page room for the short-copy fast path in `copy:`. The
-; island routine returns through `copy:` and restores the entry LC
-; bank from the $C011 byte pushed here.
+; to free $E100-page room for the short-copy fast path in `copy:`.
+; A2-4155 (judge KERN-01): the island stays memory-only (no $C0xx
+; operand, per scripts/check-banked-kernel-abi.py); every softswitch
+; access is in this resident page. The island setup stores
+; BULK_BANK, pushes K_CURBANK for the $C073 select below and points
+; K_CPY_PROC/K_CPY_MAIN at the buffers, then returns here; the tail
+; maps the window, runs `copy:` and restores RAMWRT and the entry
+; LC bank through bulk_out.
 file_copy:
         sta BULK_PAGES
         lda $C011
         pha
         bit $C08B
         bit $C08B
-        jmp B1_FILE_COPY
+        jsr B1_FILE_COPY
+        sta $C073
+        lda $C018
+        pha
+        sta $C000
+        jsr copy
+        pla
+        bpl :+
+        sta $C001
+:       clc
+        jmp bulk_out
 
 ; A2-4063: the x4-unrolled loop lives in the LC bank 1 island
 ; (bank1_bulk.inc). Select bank 1 RAM with I=1, prepare the window there,
@@ -105,20 +121,19 @@ file_copy:
 copy:   .assert * = BULK_COPY, lderror, "bulk copy address"
         tya
         ora BULK_PAGES
-        beq @zret
+        beq vfs_done
+        lda $C011
+        pha
         lda BULK_PAGES
         bne @big
-        cpy #146
-        bcs @big
         ; A2-4153: short single-piece copies (the 32-byte RW_CHUNK
         ; pieces from b59stub) stay in this page: the island setup +
         ; two bank selects cost a flat ~79 cycles over main for
         ; <=145 B (a2emu65 --cycles, A2-4153). Patch the byte-loop
         ; operands from K_CPY_PROC/K_CPY_MAIN, take the same mapped
-        ; window, and rejoin the shared tail. X=4 marks the path at
-        ; @start (the arms preserve X; the island path has X=0/2).
-        lda $C011
-        pha
+        ; window, and rejoin the shared tail. sec at @pdone marks
+        ; the path at @start (the island setup returns C=0); txa at
+        ; @bigsel and the arms (lda/sta) preserve carry.
         tya
         eor #$FF
         inc
@@ -126,35 +141,27 @@ copy:   .assert * = BULK_COPY, lderror, "bulk copy address"
         lda BULK_KCPY_PROC,x
         sec
         sbc BULK_KCPY_LEN
-        sta @sld+1
+        sta bulk_sld+1
         lda BULK_KCPY_PROC+1,x
         sbc #0
-        sta @sld+2
+        sta bulk_sld+2
         txa
         eor #2
         tax
         lda BULK_KCPY_PROC,x
-        sec
-        sbc BULK_KCPY_LEN
-        sta @sst+1
+        sbc BULK_KCPY_LEN       ; C=1 from the src hi subtract above
+        sta bulk_sst+1
         lda BULK_KCPY_PROC+1,x
         sbc #0
-        sta @sst+2
-        sec
-        php
-        cpx #0
-        beq @write
-        bra @read
-@zret:  rts
-@big:   lda $C011               ; bit 7 = bank 2 selected on entry
-        pha
+        sta bulk_sst+2
+@pdone:                         ; sec marks bulk_sloop; txa at @bigsel
+        sec                     ; preserves carry into @start
+        bra @bigsel
+@big:   bit $C08B
         bit $C08B
-        bit $C08B
-        lda BULK_PAGES
-        jsr B1_BULK_SETUP       ; C=1: zero count; else X = destination
-        bcs @out
-        php
-        cpx #0
+        jsr B1_BULK_SETUP       ; zero counts return at `copy:` entry
+@bigsel:
+        txa
         beq @write
 @read:  lda #BULK_READ_AUX
         sta BULK_MODE
@@ -163,25 +170,25 @@ copy:   .assert * = BULK_COPY, lderror, "bulk copy address"
 @write: lda #BULK_WRITE_AUX
         sta BULK_MODE
         sta $C005
-@start: plp
-        bcs @sloop
+@start: bcs bulk_sloop
         cli
         jsr B1_BULK_LOOP
-@tail:  sei
+bulk_tail:  sei
         sta $C002
         sta $C004
         stz BULK_MODE
-@out:   .assert * = BULK_OUT, lderror, "bulk out address"
+bulk_out:
+        .assert * = BULK_OUT, lderror, "bulk out address"
         pla
         bpl :+
         bit $C083
         bit $C083
 :
 @ret:   rts
-@sloop: cli
+bulk_sloop: cli
         ldx BULK_KCPY_LEN
-@sld:   lda $FFFF,x
-@sst:   sta $FFFF,x
+bulk_sld:   lda $FFFF,x
+bulk_sst:   sta $FFFF,x
         inx
-        bne @sld
-        bra @tail
+        bne bulk_sld
+        bra bulk_tail

@@ -14,7 +14,7 @@ BULK_PAGES     = $FC            ; zp hold for the count high byte (K_CPY_ERR;
                     ; vfs_copy clears it after jsr copy)
 BULK_KCPY_PROC = $F7            ; K_CPY_PROC zp (K_CPY_MAIN = $F9)
 BULK_KCPY_LEN  = $FB            ; K_CPY_LEN zp (low count)
-BULK_COPY      = $E16C          ; bulkio.s `copy:` entry (asserted there)
-BULK_OUT       = $E1E7          ; bulkio.s @out tail (asserted there)
+BULK_COPY      = $E183          ; bulkio.s `copy:` entry (asserted there)
+BULK_OUT       = $E1E8          ; bulkio.s @out tail (asserted there)
 BULK_READ_AUX  = $80
 BULK_WRITE_AUX = $40

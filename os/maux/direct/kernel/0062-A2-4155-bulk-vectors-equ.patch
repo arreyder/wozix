@@ -1,0 +1,25 @@
+From 786ba45d5e4ea2cc2cefbae0e707bbb5b6406403 Mon Sep 17 00:00:00 2001
+From: a2-agent-5 <agent-5@wozix.invalid>
+Date: Tue, 29 Dec 2026 03:16:45 -0600
+Subject: [PATCH] A2-4063: equ B1_BULK_SETUP/B1_BULK_LOOP/B1_FILE_COPY vectors
+
+---
+ inc/direct.equ | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/inc/direct.equ b/inc/direct.equ
+index 4b0fb3d..c623639 100644
+--- a/inc/direct.equ
++++ b/inc/direct.equ
+@@ -38,3 +38,8 @@ B1_SIG_DSP   equ   $D01E
+ B1_NICE      equ   $D02A
+ *-- A2-3860: native PD_STAT (0xDE) broker in the bank 1 island.
+ B1_STAT      equ   $D02D
++*-- A2-4063: bulk copy engine entries in the bank 1 island
++*-- (check-banked-kernel-abi.py vector registry, A2-4155).
++B1_BULK_SETUP equ   $D030
++B1_BULK_LOOP  equ   $D033
++B1_FILE_COPY  equ   $D036
+-- 
+2.53.0
+
