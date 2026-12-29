@@ -80,8 +80,8 @@ EXPECTED = {
 # the card ships these bytes, the native fixed tail regression binary comes
 # from the patched maux build tree (same bytes as EXPECTED above).
 SBASE_PROMOTED_TAIL = (
-    19493,
-    "0286f03a72e269ef9638dd5995734293a2301780ad8e7aca8d7a4244bd112a07",  # pin-ok: A2-3907 follow-up PD_STAT stat.c/layout pin; deterministic SOURCE_DATE_EPOCH card build; sbase tail promoted by A2-3093/A2-3356/A2-3452
+    19551,
+    "003386c7df0cb39d48f4d9df265544617077dabe736fe1dc7762497500de3c0e",  # pin-ok: A2-3907 follow-up PD_STAT stat.c/layout pin; deterministic SOURCE_DATE_EPOCH card build; sbase tail promoted by A2-3093/A2-3356/A2-3452
 )
 NATIVE_TAIL_REL = Path("third_party/src/maux-patched/build/tail.bin")
 

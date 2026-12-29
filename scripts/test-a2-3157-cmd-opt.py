@@ -82,16 +82,16 @@ EXPECTED = {
         "37bc7784222c16fe291960b1a8054f0bb2c83f2e91d6a8663116c7e34449e887",
     ),
     "tail": (
-        19493,
-        "0286f03a72e269ef9638dd5995734293a2301780ad8e7aca8d7a4244bd112a07",  # pin-ok: A2-3907 follow-up PD_STAT stat.c/layout pin; deterministic SOURCE_DATE_EPOCH card build; sbase tail promoted by A2-3093/A2-3356/A2-3452
+        19551,
+        "003386c7df0cb39d48f4d9df265544617077dabe736fe1dc7762497500de3c0e",  # pin-ok: A2-3907 follow-up PD_STAT stat.c/layout pin; deterministic SOURCE_DATE_EPOCH card build; sbase tail promoted by A2-3093/A2-3356/A2-3452
     ),
     "nl": (
         6493,
         "c5998fc206810753149c1737d316de55a80bdc3c6c551240b021805bb9969f4d",
     ),
     "wc": (
-        16377,
-        "4f5eae0bde6b157079f62beed93fd920f54598b7c6b342fa7782536354d2408c",  # pin-ok: A2-3895 wc ibuf 1024->2048 B (P0-FS-THROUGHPUT-OPT Slice 6)
+        16410,
+        "0b0ce39e4d51edf1e0f380a4540ad65d0893107b079f4d4a0f171edce2e90a7d",  # pin-ok: A2-3895 wc ibuf 1024->2048 B (P0-FS-THROUGHPUT-OPT Slice 6)
     ),
 }
 

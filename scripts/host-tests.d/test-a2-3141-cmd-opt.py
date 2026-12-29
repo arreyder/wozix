@@ -50,8 +50,8 @@ ABSENT = ("pg",)
 # deterministically with SOURCE_DATE_EPOCH=1767225600.
 EXPECTED = {
     "less": (
-        34670,
-        "e307dd7e37d39cd61694398caae060ca5bf4f73979c7b5be31453bc37cc0a271",
+        34723,
+        "47de651c3c419ae7e53491d67431e56f936f5b3b52f4078d84ef6a0499acfaf3",
     ),
     "more": (
         12456,

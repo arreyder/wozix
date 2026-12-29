@@ -72,10 +72,10 @@ DEFAULT_CYCLES = 20_000_000
 HANG_CYCLES = 250_000
 
 EXPECTED = {
-    "comm": (11576, "ac1586502fd5143f8504afe94f6b7c4346ee2efdb7aa3272e983e6133cb41302"),
+    "comm": (11634, "ce6fed28b4f655280f476d32098412ce8b30a3d309fe3b47a133156e098754a8"),
     "join": (3764, "d79dd115f7eaea8b805bc7b52950879a080a463f90b13c13eea99b32a8aa6b0a"),
     "expand": (2264, "41613b9c512a41547a9ed19fa64841679f8b9b909f4a8e307cb9620771a1e9d0"),
-    "tr": (16139, "81a44599724320eaf1366da832783e003bc9785da93e473a524ffbddd0bc84ee"),  # pin-ok: A2-3132 -Oz shipped build
+    "tr": (16193, "49a277cf46996c7bf14513dfd912c50753416935fd9117f6ee682f1c64fb3beb"),  # pin-ok: A2-3132 -Oz shipped build
 }
 BUILD_PATHS = {
     "comm": ROOT / "build" / "bin" / "maux-llvm" / "comm.bin",

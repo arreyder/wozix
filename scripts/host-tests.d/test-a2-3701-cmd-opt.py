@@ -81,8 +81,8 @@ TOOL = "rand"
 PINNED = {
     TOOL: (
         # A2-3753: libmaux with both A2-3705 (PR #66) and A2-3525 (PR #71).
-        11249,
-        "d8503708cf8b1f28b88ee9edbcc8311939eed4cfd1b2a0273399a3717fecdbb9",
+        15511,
+        "fcbce09a2e5e0760110c05baf36ff99b5aae654bec179098633a667a00f20678",
     ),
 }
 
@@ -369,9 +369,9 @@ def cardless_check():
        "def splitmix_bytes(" in src,
        "independent source-derived models present")
     ck("TOOL = \"rand\"" in src and
-       PINNED[TOOL][0] == 11249 and
+       PINNED[TOOL][0] == 15511 and
        PINNED[TOOL][1] ==
-       "d8503708cf8b1f28b88ee9edbcc8311939eed4cfd1b2a0273399a3717fecdbb9",
+       "fcbce09a2e5e0760110c05baf36ff99b5aae654bec179098633a667a00f20678",
        "shipped /bin/rand provenance pin present")
     ck("count = 16" in src, "default count 16 modeled")
     ck(str(TICK_STEP_MAX) in src and str(COUNT_MAX) in src,

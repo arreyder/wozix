@@ -76,8 +76,8 @@ PINNED = {
         # plus s1_exec FIFO page/counted rewrite (+96 B text, 0 B BSS/data),
         # plus A2-3896 Slot-1 streaming 2048 B aligned read chunk (+2 B BSS),
         # plus A2-4030/A2-3984 shared WPU plane gate via offload.c (size unchanged).
-        38264,
-        "c12ca4b995a4b4ec370653d3e919762b5aae9fcc2acdefb9a540b1574e62c82b",  # pin-ok: A2-4030/A2-3984 shipped /bin/sha256sum provenance refresh
+        41081,
+        "3d1d00b341cf753568e962bc95e8a6776ec99e0eb744eb7dd125a6ab3bbfedfb",  # pin-ok: A2-4030/A2-3984 shipped /bin/sha256sum provenance refresh
     ),
 }
 

@@ -58,6 +58,7 @@ PINNED = {
     "tr": [
         (15655, "e9239e6f7ba557921a9409be318881e31c4f437359c117f7951577e470c0a6d9"),
         (16139, "81a44599724320eaf1366da832783e003bc9785da93e473a524ffbddd0bc84ee"),
+        (16193, "49a277cf46996c7bf14513dfd912c50753416935fd9117f6ee682f1c64fb3beb"),  # pin-ok: A2-4148 CoGS SDK strerror.c growth (gh#76)
     ],
 }
 

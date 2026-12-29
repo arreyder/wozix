@@ -80,18 +80,18 @@ ALL_BINS = TOOLS + ("pkg",)
 # (2048 B chunks, A2-3869) on the same base.
 PINNED = {
     "sha256sum": (
-        38264,
-        "c12ca4b995a4b4ec370653d3e919762b5aae9fcc2acdefb9a540b1574e62c82b",  # pin-ok: A2-4030/A2-3984 shipped /bin/sha256sum provenance refresh
+        41081,
+        "3d1d00b341cf753568e962bc95e8a6776ec99e0eb744eb7dd125a6ab3bbfedfb",  # pin-ok: A2-4030/A2-3984 shipped /bin/sha256sum provenance refresh
     ),
     "crc32": (
         # A2-4030/A2-3984: shared WPU plane gate via offload.c (size unchanged).
-        18225,
-        "4251db120a63a9f31ca39c222c971d6c78231cad32318203ebbdfcbac280123f",  # pin-ok: A2-4030/A2-3984 shipped /bin/crc32 provenance refresh
+        18274,
+        "23e4e5036a496f01143ea69d4fc49a95bc41e758801c9ae5a11f341c236586bf",  # pin-ok: A2-4030/A2-3984 shipped /bin/crc32 provenance refresh
     ),
     "pkg": (
         # A2-4030/A2-3984: shared WPU plane gate (+3 B text).
-        45996,
-        "a758a7ec222c4296014cff0dfc5118cc0bfeb2764f4f694b492b454c428481da",  # pin-ok: A2-4030/A2-3984 shipped /bin/pkg provenance refresh
+        46049,
+        "423c9c7e338af2283f8219b841c1615a6deaf124bf4fe826d4a30e92626f9163",  # pin-ok: A2-4030/A2-3984 shipped /bin/pkg provenance refresh
     ),
 }
 
@@ -105,7 +105,7 @@ PINNED = {
 # exact PINNED hash above or the pinned size plus SHA-256 with both 4-byte build-id
 # words after MLC1 zeroed; every other byte stays pinned.
 MASKED_LC_PIN = {
-    "pkg": (45996, "fb1dc2e1ef77af1e916678807680b2d8b766eefc055aea75a03802c16edd4b30"),  # pin-ok: masks only the two 4-byte toolchain/libmaux-derived LC build-id words
+    "pkg": (46049, "d53e08bf56ca286b9539f17971412b309c4b5b0055dc01cc488b8519383f15b6"),  # pin-ok: masks only the two 4-byte toolchain/libmaux-derived LC build-id words
 }
 
 MAX_CYCLES = 40_000_000

@@ -71,8 +71,8 @@ TOOL = "tac"
 # a provenance pin, not the behavioral oracle.
 PINNED = {
     TOOL: (
-        13803,
-        "6c62345bed498a34f157d15d651a35a94d967d9c379ab10a5a0dd43da038d142",
+        13861,
+        "ddee9c695af679f2bca93b4725829f891bf04ceba4b370ada0df83e4d78cc3e2",
     ),
 }
 
@@ -821,9 +821,9 @@ def cardless_check():
        "def norm_text(" in src and "def strerror_model(" in src and
        "def osmaperrno_model(" in src,
        "independent source-derived models present")
-    ck('TOOL = "tac"' in src and PINNED[TOOL][0] == 13803 and
+    ck('TOOL = "tac"' in src and PINNED[TOOL][0] == 13861 and
        PINNED[TOOL][1] ==
-       "6c62345bed498a34f157d15d651a35a94d967d9c379ab10a5a0dd43da038d142",
+       "ddee9c695af679f2bca93b4725829f891bf04ceba4b370ada0df83e4d78cc3e2",
        "shipped /bin/tac provenance pin present")
     ck(not re.search(r"shutil\.which|os\.system|subprocess\.getoutput",
                      body),
