@@ -362,7 +362,7 @@ coproc-pnr:
 	mkdir -p build/synth
 	@echo "coproc-pnr: NON-DEPLOYABLE-PROBE (standalone LFSR probe; not full-card a2fpga_core timing; never flash)"
 	@if [ -n "$(YOSYS)" ] && [ -n "$(NEXTPNR)" ]; then \
-	  $(YOSYS) -p "read_verilog rtl/a2fpga_passive_tap.v rtl/a2fpga_tap_mmio.v rtl/a2fpga_proactive.v rtl/a2fpga_coproc_top.v rtl/coproc_pnr_top.v; hierarchy -top coproc_pnr_top; synth_gowin -family gw2a -top coproc_pnr_top -json build/synth/coproc_pnr_top.json; stat" > build/synth/coproc-synth.log 2>&1 || exit 1; \
+	  $(YOSYS) -p "read_verilog rtl/a2fpga_passive_tap.v rtl/a2fpga_tap_mmio.v rtl/a2fpga_proactive.v rtl/a2fpga_raster.v rtl/a2fpga_coproc_top.v rtl/coproc_pnr_top.v; hierarchy -top coproc_pnr_top; synth_gowin -family gw2a -top coproc_pnr_top -json build/synth/coproc_pnr_top.json; stat" > build/synth/coproc-synth.log 2>&1 || exit 1; \
 	  rm -f build/synth/coproc-seed-*.log; \
 	  for s in $$(seq 1 $(PAR_SEEDS)); do \
 	    $(NEXTPNR) --device GW2A-LV18QN88C8/I7 --vopt family=GW2A-18C --vopt cst=rtl/coproc_pnr_top.cst --json build/synth/coproc_pnr_top.json --write build/synth/coproc_seed$$s.json --freq 54 --timing-allow-fail --seed $$s --report build/synth/coproc_seed$$s-report.json > build/synth/coproc-seed-$$s.log 2>&1 || exit 1; \
@@ -488,7 +488,7 @@ rtl-check: build/gen_rtl_vectors build/gen_rtl_vectors_asan build/test_passive_t
 	iverilog -g2001 -DE2E_RING_AW3 -o build/rtl-vectors/tb_mmio_ovf.vvp rtl/a2fpga_passive_tap.v rtl/a2fpga_tap_mmio.v rtl/tb_a2fpga_tap_mmio.v
 	sh test/run_rtl_tb.sh build/rtl-vectors/tb-mmio-a21896-ovf.log 'tb_a2fpga_tap_mmio: PASS' -- vvp build/rtl-vectors/tb_mmio_ovf.vvp +VECTORS=$(PARITY_OVF_VEC)
 	@if command -v iverilog >/dev/null 2>&1; then \
-	  iverilog -g2005 -o build/coproc.vvp rtl/a2fpga_passive_tap.v rtl/a2fpga_tap_mmio.v rtl/a2fpga_proactive.v rtl/a2fpga_coproc_top.v rtl/tb_a2fpga_coproc_top.v && \
+	  iverilog -g2005 -o build/coproc.vvp rtl/a2fpga_passive_tap.v rtl/a2fpga_tap_mmio.v rtl/a2fpga_proactive.v rtl/a2fpga_raster.v rtl/a2fpga_coproc_top.v rtl/tb_a2fpga_coproc_top.v && \
 	  vvp build/coproc.vvp | tee build/coproc-rtl.log | grep -q "coproc-top: PASS" && \
 	  python3 -I -B test/check-coproc-invariants.py; \
 	else echo "rtl-check: iverilog not installed -- unified coproc cosim SKIPPED"; fi
