@@ -64,7 +64,7 @@ b1_vec:
         .export b1_sig_tst, b1_sig_zro, b1_sig_inh, b1_sig_dsp
         .export b1_pool_addbank, b1_pool_release, b1_pool_syscall
         .export b1_pty_open, b1_pty_wrms, b1_pty_sync
-        .export b1_nice, b1_file_copy
+        .export b1_nice, b1_file_copy, b1_bulk_setup, b1_bulk_loop
         .export b1_stat
 
         .include "bank1_pool.inc"
