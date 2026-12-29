@@ -149,7 +149,10 @@ int main(void)
     uint16_t sum;
     woz_lores_saved_t st;
 
-    g_lores = 1;
+    /* Derive the mode from the volatile PARAM block so LLVM-MOS cannot
+     * constant-fold wozcube_color_is_dbl() and dead-code-eliminate the
+     * runtime g_lores == 2 checks that shipped wozcube.bin executes. */
+    g_lores = (PARAM[0] == 255u) ? 2 : 1;
     init_endpoints();
     fill_holes();
     woz_lores_enter(&st);

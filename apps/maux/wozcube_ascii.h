@@ -17,12 +17,20 @@
  * woz_ascii_buf with 0 extra BSS bytes (A2-4132/A2-4142).  dlores_raw is
  * the full 1,600-byte subobject for whole-shadow clears (no out-of-bounds
  * access through the 800-byte fb/aux subobjects); main_fb avoids the
- * 'main' macro collision in host tests without preprocessor tricks. */
+ * 'main' macro collision in host tests without preprocessor tricks.
+ * The unused tail (offsets 1,600..1,943) stages the 65C02 Aux-Bank-0 copy
+ * parameters and HUD row so those helpers add 0 BSS bytes. */
 static union woz_ascii_lores_shared {
     char ascii_buf[WOZ_ASCII_ROWS][WOZ_ASCII_COLS + 1];
     uint8_t fb[WOZ_ASCII_LORES_FB_BYTES];
     uint8_t dlores_raw[1600];
     struct { uint8_t aux[800]; uint8_t main_fb[800]; } dlores;
+    struct {
+        uint8_t shadow[1600];
+        volatile uint8_t params[8];
+        uint8_t row[40];
+        volatile uint8_t row_main[40];
+    } bank0;
 } woz_ascii_lores_shared;
 #if defined(__GNUC__) || defined(__clang__)
 static int g_lores __attribute__((unused)); /* 0 ascii, 1 lores, 2 dlores */

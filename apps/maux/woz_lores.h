@@ -159,25 +159,6 @@ WOZ_LORES_INLINE void woz_lores_main_end(uint8_t flags)
         :: "a"(flags) : "cc", "memory");
 }
 
-/* Double Lo-Res Aux-bank window: 80STOREON ($C001) + TXTPAGE2 ($C055)
- * routes $0400-$07FF to Aux display RAM; end always restores TXTPAGE1
- * ($C054) and clears 80STORE ($C000) before restoring IRQ flags. */
-WOZ_LORES_INLINE uint8_t woz_lores_aux_begin(void)
-{
-    uint8_t flags;
-    __asm__ volatile(
-        "php\n\tpla\n\tsei\n\tsta $C001\n\tsta $C055"
-        : "=a"(flags) :: "cc", "memory");
-    return flags;
-}
-
-WOZ_LORES_INLINE void woz_lores_aux_end(uint8_t flags)
-{
-    __asm__ volatile(
-        "sta $C054\n\tsta $C000\n\tpha\n\tplp"
-        :: "a"(flags) : "cc", "memory");
-}
-
 static void woz_lores_fill_rows(uint8_t *page1, int n_rows, uint8_t fill)
 {
     int r, x;

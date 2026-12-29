@@ -8,9 +8,10 @@
  * dlores.main_fb[800] with dlores_raw[1600] for whole-shadow clears.
  * (1,600 B <= 1,944 B).  begin() clears the shadow with IRQs enabled; edges
  * and vertices draw with 8-bit Bresenham into the shadow; end() blits Main
- * via woz_lores_blit and (Double) Aux via the SEI-bracketed 80STOREON+
- * TXTPAGE2 row helper.  HUD rows 20..23 use 40-col Main for Lo-Res and
- * interleaved 80-col Aux/Main for Double Lo-Res.
+ * through RAMWRT ($C004/$C005) and Aux Bank 0 through the SEI-bracketed
+ * Main-page-1 bank-0 copy helper (never 80STORE+TXTPAGE2: under Wozix the
+ * process runs in a nonzero RamWorks bank $C073).  HUD rows 20..23 use
+ * 40-col Main for Lo-Res and interleaved 80-col Aux/Main for Double Lo-Res.
  */
 #ifndef MAUX_WOZCUBE_DLORES_H
 #define MAUX_WOZCUBE_DLORES_H

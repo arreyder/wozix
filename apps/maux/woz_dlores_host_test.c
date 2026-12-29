@@ -59,6 +59,18 @@ static void test_colors(void)
           (const uint8_t *)woz_dlores_raw + 800 ==
           (const uint8_t *)woz_dlores_main,
           "raw 1600 B overlays aux + main_fb via in-bounds subobjects");
+    /* The 65C02 Bank-0 helper's top-level asm addresses the union tail at
+     * fixed offsets (+1600 params, +1608/+1648 HUD staging rows); pin them. */
+    CHECK(offsetof(union woz_ascii_lores_shared, bank0.params) == 1600u,
+          "bank0 params offset 1600 (asm +1600)");
+    CHECK(offsetof(union woz_ascii_lores_shared, bank0.row) == 1608u,
+          "bank0 HUD Aux row offset 1608");
+    CHECK(offsetof(union woz_ascii_lores_shared, bank0.row_main) == 1648u,
+          "bank0 HUD Main row offset 1648");
+    CHECK(offsetof(union woz_ascii_lores_shared, bank0.row_main) +
+          sizeof(((union woz_ascii_lores_shared *)0)->bank0.row_main) <=
+          sizeof(woz_ascii_lores_shared),
+          "bank0 staging fits inside 1944 B union tail (0 extra BSS)");
 }
 
 static void test_softswitches(void)

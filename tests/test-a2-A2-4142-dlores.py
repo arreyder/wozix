@@ -2,20 +2,20 @@
 """A2-4142: 65C02 guest proof + cycle counts for Double Lo-Res (80x40 + HUD).
 
 Builds tests/guest/test-a2-A2-4142-dlores.c with sdk/maux/bin/mos-maux-clang
--Oz (NOT mos-apple2-clang) and runs it in a2emu65:
-  * BANKS op renders cube into the 1600-B union shadow, writes Aux physical
-    RAM via a pure-register RAMWRT=1 ($C005) copy of the 1024-B screen image
-    (this a2emu65 models RAMWRT but NOT 80STORE/TXTPAGE1/TXTPAGE2) and Main
-    through the real woz_lores_blit(); dumps both banks and verifies:
-      - rows 0..19 in Main/Aux match the rendered Main/Aux shadows,
-      - rows 20..23 untouched in both banks,
+-Oz (NOT mos-apple2-clang) and runs it in a2emu65 as a RamWorks bank-3 user
+process ($C073=3, ALTZP=1, RAMRD=RAMWRT=1, BANK_ID $FF2E=3):
+  * The guest starts in main RAM and a Main-page-1 trampoline enters aux3.
+  * BANKS renders the cube into the 1600-B shadow and calls the real shipped
+    wozcube_color_end() (woz_dlores_blit_aux + woz_dlores_blit_main) and
+    wozcube_color_set_hud() (woz_dlores_hud_row) with no test-only copies.
+  * Physical main:$0400-$07FF and aux0:$0400-$07FF are pre-seeded with
+    sentinels (0xAA Main, 0x55 Aux, 0x5A holes) and dumped after BANKS:
+      - rows 0..19 in Main/Aux match the rendered Main/Aux shadows exactly,
+      - rows 20..23 match the 80-column HUD interleave (high-bit, 0xA0 pad),
       - 0/64 screen holes preserved in BOTH banks.
-    The real 80STORE/TXTPAGE enter/blit/HUD switch sequences are covered by
-    woz_dlores_host_test bus/sequence assertions and the timed ops below
-    execute the real functions.
   * Measures exact 65C02 cycles with repeats=1/2 (NOP delta subtracted) for
-    begin, HUD4/set_hud, end (Aux+Main blit), and mesh drawing for
-    cube/icosa/torus32/mesh64, and checks 0/64 Main screen holes on every op.
+    begin, HUD4/set_hud, end (Aux0+Main blit), and mesh drawing for
+    cube/icosa/torus32/mesh64.
 """
 import argparse
 import json
@@ -34,6 +34,12 @@ ROW_OFF = [0x000,0x080,0x100,0x180,0x200,0x280,0x300,0x380,
            0x028,0x0A8,0x128,0x1A8,0x228,0x2A8,0x328,0x3A8,
            0x050,0x0D0,0x150,0x1D0,0x250,0x2D0,0x350,0x3D0]
 HOLE_OFFS = [0x78 + b * 0x80 + j for b in range(8) for j in range(8)]
+HUD_LINES = [
+    "WOZCUBE DLORES SHADOW",
+    "FPS:60.0 SPEEDUP:1.00x F:1",
+    "WPU:OK IN:12 OUT:32",
+    "80x40 AUX+MAIN 16-COLOR",
+]
 
 
 def run(cmd, **kw):
@@ -42,7 +48,7 @@ def run(cmd, **kw):
     if r.returncode != 0:
         sys.exit("A2-4142: command failed rc=%d: %s\n%s\n%s" %
                  (r.returncode, " ".join(str(c) for c in cmd),
-                  r.stdout[-2000:], r.stderr[-2000:]))
+                  r.stdout[-3000:], r.stderr[-3000:]))
     return r.stdout
 
 
@@ -64,10 +70,37 @@ def build_guest(td, nm):
     if bss_end >= 0x4000:
         sys.exit("A2-4142: guest BSS $%04X overlaps param block $4000" % bss_end)
     for need in ("woz_dlores_blit_aux", "woz_dlores_hud_row",
-                 "woz_lores_blit"):
+                 "woz_dlores_aux0_copy_row", "woz_dlores_aux0_row"):
         if need not in syms:
             sys.exit("A2-4142: guest ELF missing %s symbol" % need)
     return guest, bss_end, guest.stat().st_size
+
+
+def make_assets(td):
+    assets = td / "assets"
+    assets.mkdir()
+    # main:0x0800 jmp $0180 ; page1 runs from Main until ALTZP on, then the
+    # identical aux3:0x0180 tail performs the jmp $0800 into the guest.
+    # (main:0x0400-0x07FF is the seeded display page.)
+    (assets / "enter.bin").write_bytes(bytes.fromhex("4C 80 01"))
+    page1 = bytes.fromhex(
+        "A9 03"          # lda #3
+        "8D 73 C0"       # sta $C073 (RamWorks bank 3)
+        "8D 03 C0"       # sta $C003 (RAMRD aux)
+        "8D 05 C0"       # sta $C005 (RAMWRT aux)
+        "8D 09 C0"       # sta $C009 (ALTZP on -> page1 now aux3)
+        "4C 00 08")      # jmp $0800 (fetched from aux3 page1)
+    (assets / "page1_main.bin").write_bytes(page1)
+    (assets / "page1_aux3.bin").write_bytes(page1)
+    (assets / "bank3.bin").write_bytes(b"\x03")
+    seed_main = bytearray([0xAA] * 1024)
+    seed_aux = bytearray([0x55] * 1024)
+    for off in HOLE_OFFS:
+        seed_main[off] = 0x5A
+        seed_aux[off] = 0x5A
+    (assets / "seed_main.bin").write_bytes(seed_main)
+    (assets / "seed_aux.bin").write_bytes(seed_aux)
+    return assets
 
 
 def parse_dumps(out):
@@ -81,40 +114,57 @@ def parse_dumps(out):
     return d
 
 
-def emu_run(emu, guest, par_file, op, reps, dumps=()):
+def emu_run(emu, guest, par_file, op, reps, assets, dumps=()):
     par_file.write_bytes(bytes([op, reps]))
     cmd = [emu,
-           "--load", "main:0x800:%s" % guest,
-           "--load", "main:0x4000:%s" % par_file,
-           "--pc", "0x800", "--halt-pc", "0x780",
+           "--load", "main:0x0800:%s" % (assets / "enter.bin"),
+           "--load", "main:0x0180:%s" % (assets / "page1_main.bin"),
+           "--load", "aux3:0x0180:%s" % (assets / "page1_aux3.bin"),
+           "--load", "aux3:0x0800:%s" % guest,
+           "--load", "aux3:0x4000:%s" % par_file,
+           "--load", "rom:0xFF2E:%s" % (assets / "bank3.bin"),
+           "--load", "main:0x0400:%s" % (assets / "seed_main.bin"),
+           "--load", "aux0:0x0400:%s" % (assets / "seed_aux.bin"),
+           "--pc", "0x0800", "--halt-pc", "0x0780",
            "--max-cycles", "200000000",
-           "--dump", "main:0x4040:6"]
+           "--dump", "aux3:0x4040:6"]
     for spec in dumps:
         cmd += ["--dump", spec]
     out = run(cmd)
     m = re.search(r"HALT=HALT_PC cycles=(\d+)", out)
     if not m:
-        sys.exit("A2-4142: a2emu65 did not halt\n%s" % out[-2000:])
-    rb = re.search(r"main:\$4040: ((?:[0-9A-F]{2} ?)+)", out)
+        sys.exit("A2-4142: a2emu65 did not halt\n%s" % out[-3000:])
+    rb = re.search(r"aux3:\$4040: ((?:[0-9A-F]{2} ?)+)", out)
     result = bytes.fromhex(" ".join(rb.group(1).split())) if rb else b""
     return int(m.group(1)), result, parse_dumps(out)
 
 
-def verify_banks(emu, guest, par_file):
+def expected_hud_row(line):
+    text = line.encode("ascii")[:80]
+    aux = bytearray(40)
+    main = bytearray(40)
+    for i in range(40):
+        j = 2 * i
+        aux[i] = (text[j] | 0x80) if j < len(text) else 0xA0
+        main[i] = (text[j + 1] | 0x80) if j + 1 < len(text) else 0xA0
+    return bytes(aux), bytes(main)
+
+
+def verify_banks(emu, guest, par_file, assets):
     cyc, res, d = emu_run(
-        emu, guest, par_file, 8, 1,
+        emu, guest, par_file, 8, 1, assets,
         ("main:0x400:0x400", "aux0:0x400:0x400",
-         "main:0x5000:800", "main:0x5400:800"))
+         "aux3:0x5000:800", "aux3:0x5400:800"))
     if len(res) < 6 or res[0] != 8 or res[1] != 1 or res[2] != 0 or res[5] != 12:
         sys.exit("A2-4142: BANKS result mismatch %r" % res)
     main_pg = d.get(("main", 0x400))
     aux_pg = d.get(("aux0", 0x400))
-    sa = d.get(("main", 0x5000))
-    sm = d.get(("main", 0x5400))
+    sa = d.get(("aux3", 0x5000))
+    sm = d.get(("aux3", 0x5400))
     if not main_pg or not aux_pg or len(main_pg) != 1024 or \
             len(aux_pg) != 1024 or len(sa or b"") != 800 or len(sm or b"") != 800:
         sys.exit("A2-4142: BANKS dump sizes wrong")
-    for bank, pg, sh in (("Main", main_pg, sm), ("Aux", aux_pg, sa)):
+    for bank, pg, sh in (("Main", main_pg, sm), ("Aux0", aux_pg, sa)):
         for r in range(20):
             off = ROW_OFF[r]
             got = pg[off:off + 40]
@@ -123,22 +173,23 @@ def verify_banks(emu, guest, par_file):
                 sys.exit("A2-4142: BANKS %s row %d != shadow" % (bank, r))
         if len(set(sh)) < 2:
             sys.exit("A2-4142: BANKS %s shadow empty" % bank)
-        if any(sh[i] == 0 for i in range(len(sh))):
-            pass  # black pixels are legal; distinct colors checked below
-        fill = 0xAA if bank == "Main" else 0x55
-        for r in range(20, 24):
-            off = ROW_OFF[r]
-            if pg[off:off + 40] != bytes([fill]) * 40:
-                sys.exit("A2-4142: BANKS %s touched HUD row %d" % (bank, r))
+        for r, line in enumerate(HUD_LINES):
+            off = ROW_OFF[20 + r]
+            exp_aux, exp_main = expected_hud_row(line)
+            want = exp_aux if bank == "Aux0" else exp_main
+            if pg[off:off + 40] != want:
+                sys.exit("A2-4142: BANKS %s HUD row %d mismatch" % (bank, r))
         for off in HOLE_OFFS:
             if pg[off] != 0x5A:
                 sys.exit("A2-4142: BANKS %s modified screen hole $%03X" %
                          (bank, off))
-    # Shadow banks must differ (Aux carries rotated nibbles/even cols).
     if sa == sm:
         sys.exit("A2-4142: BANKS Aux and Main shadows are identical")
-    print("BANKS: Main+Aux rows 0..19 == shadows, rows 20..23 untouched, "
-          "0/64 holes in both banks (cycles=%d)" % cyc)
+    if cyc <= 0:
+        sys.exit("A2-4142: BANKS non-positive cycles")
+    print("BANKS: bank3 ($C073=3) shipped blit+HUD -> Main+Aux0 rows 0..19 == "
+          "shadows, HUD rows 20..23 exact, 0/64 holes in both banks "
+          "(cycles=%d)" % cyc)
 
 
 def main():
@@ -158,18 +209,19 @@ def main():
         guest, bss_end, guest_size = build_guest(td, nm)
         print("guest: %d B, __bss_end=$%04X (< $4000)" %
               (guest_size, bss_end))
+        assets = make_assets(td)
         par = td / "par.bin"
-        verify_banks(emu, guest, par)
+        verify_banks(emu, guest, par, assets)
         raw = {}
         for name, op in OPS:
-            c1, r1, _ = emu_run(emu, guest, par, op, 1)
-            c2, r2, _ = emu_run(emu, guest, par, op, 2)
+            c1, r1, _ = emu_run(emu, guest, par, op, 1, assets)
+            c2, r2, _ = emu_run(emu, guest, par, op, 2, assets)
             if len(r1) < 6 or len(r2) < 6:
                 sys.exit("A2-4142: short result block for %s" % name)
             if r1[0] != op or r2[0] != op or r1[1] != 1 or r2[1] != 2:
                 sys.exit("A2-4142: result op/reps mismatch for %s" % name)
             if r1[2] != 0 or r2[2] != 0:
-                sys.exit("A2-4142: %s modified Main screen holes (%d/%d)" %
+                sys.exit("A2-4142: %s result fields wrong (%d/%d)" %
                          (name, r1[2], r2[2]))
             if name in MESH_EDGES and r1[5] != MESH_EDGES[name]:
                 sys.exit("A2-4142: %s edges=%d want %d" %
@@ -182,8 +234,8 @@ def main():
         for name in ("BEGIN", "HUD4", "BLIT", "CUBE", "ICOSA", "TORUS32", "MESH64"):
             if cycles[name] <= 0:
                 sys.exit("A2-4142: bad cycle count %s=%d" % (name, cycles[name]))
-        c1b, _, _ = emu_run(emu, guest, par, 3, 1)
-        c2b, _, _ = emu_run(emu, guest, par, 3, 2)
+        c1b, _, _ = emu_run(emu, guest, par, 3, 1, assets)
+        c2b, _, _ = emu_run(emu, guest, par, 3, 2, assets)
         if (c2b - c1b) != raw["BLIT"][2]:
             sys.exit("A2-4142: nondeterministic blit cycles")
         print("components: begin=%d hud4=%d blit=%d" %
@@ -196,17 +248,19 @@ def main():
                          "draw_cycles": draw, "raster_cycles": raster})
             print("%-7s edges=%3d draw=%6d raster=%6d" %
                   (name, MESH_EDGES[name], draw, raster))
-        print("screen holes modified: 0/64 Main (all ops) and 0/64 Main+Aux (BANKS)")
+        print("screen holes modified: 0/64 Main+Aux0 (BANKS shipped path)")
         doc = {
             "task": "A2-4142", "guest_bytes": guest_size,
             "guest_bss_end": bss_end,
+            "guest_process_bank": 3,
             "components": {k: cycles[k] for k in ("BEGIN", "HUD4", "BLIT")},
             "rows": rows,
             "raw_cycle_runs": {k: {"c1": v[0], "c2": v[1], "delta": v[2]}
                                for k, v in raw.items()},
-            "emulator": "a2emu65 (no 80STORE/TXTPAGE emulation; BANKS uses "
-                        "RAMWRT=1 copy for Aux, real woz_lores_blit for Main; "
-                        "HOST bus tests cover 80STORE/TXTPAGE sequences)",
+            "emulator": "a2emu65 bank-3 process ($C073=3, ALTZP=1, "
+                        "RAMRD=RAMWRT=1, BANK_ID=$FF2E=3); shipped Aux0 "
+                        "Main-page-1 helper + RAMWRT Main; physical "
+                        "main/aux0 pages verified",
             "screen_holes_modified": 0,
         }
         if args.json:

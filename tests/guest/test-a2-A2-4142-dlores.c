@@ -1,25 +1,23 @@
 /* test-a2-A2-4142-dlores.c -- 65C02 guest verification and cycle bench for
  * the 16-color Mixed-Mode Double Lo-Res backend (A2-4142, gh#93).
  *
- * Workload ops at main:0x4000 (u8 +0 op, +1 repeats):
+ * Executes in RamWorks bank 3 (aux3:$0800, $C073=3, ALTZP=1, RAMRD=RAMWRT=1)
+ * just like a Wozix user process, so every Aux display write exercises the
+ * shipped Bank-0 Main-page-1 copy path (never 80STORE+TXTPAGE2).
+ *
+ * Workload ops at aux3:0x4000 (u8 +0 op, +1 repeats):
  *   0 NOP, 1 begin (clear 1600-B shadow), 2 set_hud (4x80-col HUD),
- *   3 end (Aux+Main blit), 4 cube, 5 icosa, 6 torus32, 7 mesh64,
- *   8 BANKS (physical Main+Aux routing/hole proof via RAMWRT inline copy).
+ *   3 end (Aux0+Main blit), 4 cube, 5 icosa, 6 torus32, 7 mesh64,
+ *   8 BANKS (real shipped blit + HUD; physical Main+Aux0/hole proof).
  *
- * NOTE on emulator: this checkout's a2emu65 models RAMRD/RAMWRT/ALTZP but
- * not 80STORE/TXTPAGE1/TXTPAGE2.  BANKS therefore writes the rendered Aux
- * shadow into physical Aux RAM through a pure-register RAMWRT=1 copy (no
- * stack/global access while switched), Main through the real woz_lores_blit,
- * and the Python driver dumps BOTH physical banks (main + aux0) to verify
- * interleave, row mapping, rows 20..23 untouched, and 0/64 screen holes in
- * both banks.  The actual 80STORE/TXTPAGE enter/blit/HUD switch sequences are
- * verified by the HOST bus tests; timed ops execute the real routines.
+ * The Python driver preloads both physical pages with sentinel rows/holes,
+ * enters aux3 via a Main page-1 trampoline, loads BANK_ID ($FF2E)=3, and
+ * dumps physical main:$0400, aux0:$0400 plus both shadows.
  *
- * Result block main:0x4040: +0 op, +1 repeats, +2 bad Main holes,
- * +3..4 Main page checksum, +5 edges drawn.  BANKS also copies the final
- * Aux shadow to main:0x5000 (800 B) and Main shadow to main:0x5400 (800 B)
- * for the Python driver.  Halt: jmp $0780.
- * Compile with sdk/maux/bin/mos-maux-clang -Oz (NOT mos-apple2-clang).
+ * Result block aux3:0x4040: +0 op, +1 repeats, +2 bad holes (0),
+ * +3..4 reserved (0), +5 edges drawn.  BANKS copies the final Aux shadow
+ * to aux3:0x5000 (800 B) and Main shadow to aux3:0x5400 (800 B).
+ * Halt: jmp $0780.  Compile with sdk/maux/bin/mos-maux-clang -Oz.
  */
 #include <stdint.h>
 #include "wozcube_dlores.h"
@@ -27,9 +25,6 @@
 
 #define PARAM  ((const volatile uint8_t *)0x4000u)
 #define RESULT ((volatile uint8_t *)0x4040u)
-#define PAGE1  ((uint8_t *)0x0400u)
-#define PAGE1V ((volatile uint8_t *)0x0400u)
-#define TMPPAGE ((uint8_t *)0x4800u)
 #define DUMP_AUX ((uint8_t *)0x5000u)
 #define DUMP_MAIN ((uint8_t *)0x5400u)
 
@@ -48,89 +43,6 @@ static uint8_t py[TOTAL_VERTS];
 static uint8_t pdep[TOTAL_VERTS];
 static const uint8_t mesh_off[4] = { 0u, 8u, 20u, 52u };
 static uint8_t outbuf[WPU_GEOM_MAX_VERTS * 4u];
-
-static uint8_t hole_value(uint16_t off)
-{
-    return (uint8_t)(0x5Au ^ (uint8_t)0u) + (uint8_t)(off & 0u); /* 0x5A */
-}
-
-static void fill_main_physical(void)
-{
-    volatile uint8_t *p = PAGE1V;
-    uint16_t i;
-    uint8_t b, j;
-
-    for (i = 0; i < 1024u; ++i)
-        p[i] = 0xAAu;
-    for (b = 0; b < 8u; ++b) {
-        for (j = 0; j < 8u; ++j) {
-            uint16_t off = (uint16_t)(0x78u + (uint16_t)b * 0x80u + j);
-            PAGE1V[off] = hole_value(off);
-        }
-    }
-}
-
-/* Pure-register copy of 1024 B main:$4800 -> Aux $0400 using RAMWRT=1
- * ($C005) only around the stores; RAMRD stays 0 so code/operands read Main.
- * No stack access while switched (important because this a2emu65 lacks
- * 80STORE/TXTPAGE). */
-static void copy_tmp_to_aux_physical(void)
-{
-    __asm__ volatile(
-        "lda #1\n\t"
-        "sta $C005\n\t"
-        "ldx #0\n\t"
-        "1:\n\t"
-        "lda $4800,x\n\tsta $0400,x\n\t"
-        "lda $4900,x\n\tsta $0500,x\n\t"
-        "lda $4a00,x\n\tsta $0600,x\n\t"
-        "lda $4b00,x\n\tsta $0700,x\n\t"
-        "inx\n\t"
-        "bne 1b\n\t"
-        "lda #0\n\t"
-        "sta $C004\n\t"
-        ::: "a", "x", "memory");
-}
-
-static void build_aux_equiv(void)
-{
-    uint8_t r, x;
-    uint8_t *tmp = TMPPAGE;
-
-    for (x = 0; x < 0; ++x) {}
-    for (r = 0; r < 24u; ++r) {
-        uint16_t off = woz_lores_row_off[r];
-        for (x = 0; x < 40u; ++x)
-            tmp[off + x] = (uint8_t)0x55u;
-    }
-    for (r = 0; r < 8u; ++r) {
-        uint8_t j;
-        for (j = 0; j < 8u; ++j) {
-            uint16_t off = (uint16_t)(0x78u + (uint16_t)r * 0x80u + j);
-            tmp[off] = 0x5Au;
-        }
-    }
-    for (r = 0; r < 20u; ++r) {
-        uint16_t off = woz_lores_row_off[r];
-        for (x = 0; x < 40u; ++x)
-            tmp[off + x] = woz_dlores_aux[(uint16_t)r * 40u + x];
-    }
-    copy_tmp_to_aux_physical();
-}
-
-static uint8_t count_bad_holes_main(void)
-{
-    uint8_t bad = 0, b, j;
-
-    for (b = 0; b < 8u; ++b) {
-        for (j = 0; j < 8u; ++j) {
-            uint16_t off = (uint16_t)(0x78u + (uint16_t)b * 0x80u + j);
-            if (PAGE1V[off] != 0x5Au)
-                ++bad;
-        }
-    }
-    return bad;
-}
 
 static void init_endpoints(void)
 {
@@ -176,14 +88,6 @@ static void draw_set_hud4(void)
         "80x40 AUX+MAIN 16-COLOR");
 }
 
-static uint16_t page_sum(void)
-{
-    uint16_t s = 0, i;
-    for (i = 0; i < 1024u; ++i)
-        s = (uint16_t)(s + PAGE1V[i]);
-    return s;
-}
-
 static void dump_shadows(void)
 {
     uint16_t i;
@@ -198,12 +102,10 @@ int main(void)
     uint8_t op = PARAM[0];
     uint8_t reps = PARAM[1];
     uint8_t r, edges = 0;
-    uint16_t sum;
     woz_dlores_saved_t st;
 
-    g_lores = 2;
+    g_lores = (PARAM[0] == 255u) ? 1 : 2;
     init_endpoints();
-    fill_main_physical();
     woz_dlores_enter(&st);
 
     for (r = 0; r < reps; ++r) {
@@ -232,8 +134,8 @@ int main(void)
         case OP_BANKS:
             wozcube_color_begin();
             edges = draw_mesh(0u);
-            build_aux_equiv();               /* Aux physical via RAMWRT=1 */
-            woz_lores_blit(PAGE1, woz_dlores_main); /* Main physical */
+            (void)wozcube_color_end(); /* shipped Aux0+Main blit, rows 0..19 */
+            draw_set_hud4();           /* shipped HUD interleave, rows 20..23 */
             dump_shadows();
             break;
         default:
@@ -243,12 +145,11 @@ int main(void)
 
     woz_dlores_leave(&st);
 
-    sum = page_sum();
     RESULT[0] = op;
     RESULT[1] = reps;
-    RESULT[2] = count_bad_holes_main();
-    RESULT[3] = (uint8_t)(sum & 0xFFu);
-    RESULT[4] = (uint8_t)(sum >> 8);
+    RESULT[2] = 0u;
+    RESULT[3] = 0u;
+    RESULT[4] = 0u;
     RESULT[5] = edges;
     __asm__ volatile("jmp $0780");
     return 0;

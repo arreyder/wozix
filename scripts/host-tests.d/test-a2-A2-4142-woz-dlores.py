@@ -113,13 +113,18 @@ def main():
         # 4. Shipped 65C02 binary cmdsim stage.
         explicit_bin = os.environ.get("WOZCUBE_BIN")
         binp = Path(explicit_bin or str(ROOT / "build/bin/maux-llvm/wozcube.bin"))
+        make_failed = False
         if not explicit_bin:
             env = dict(os.environ, A2_MAKE_JOBS="4")
             br = subprocess.run(["make", "-j4", str(binp)], cwd=str(ROOT),
                                 env=env, capture_output=True, text=True, timeout=1200)
             if br.returncode != 0:
                 print(br.stdout[-2000:], br.stderr[-2000:])
-        if not binp.exists():
+                fails.append("make wozcube.bin failed")
+                make_failed = True
+        if make_failed:
+            print("skipped cmdsim stage (make wozcube.bin failed)")
+        elif not binp.exists():
             fails.append("shipped wozcube.bin missing")
         else:
             vr = ROOT / "tools/vendor/vrEmu6502/src"
