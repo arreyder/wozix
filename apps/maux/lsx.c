@@ -153,10 +153,11 @@ static void lx_str(const char *s)
         lx_ch(*s++);
 }
 
-static void lx_u(unsigned long v)
+/* A2-4194: one decimal conversion, shared by lx_u() and the fixed-width
+ * long-format helpers so print_right()/print_owner() never divide twice. */
+LSX_LC static unsigned lx_udec(unsigned long v, char *d)
 {
-    char d[20];
-    int nd = 0;
+    unsigned nd = 0;
     if (v == 0) {
         d[nd++] = '0';
     } else {
@@ -175,6 +176,13 @@ static void lx_u(unsigned long v)
             d[nd++] = (char)('0' + (int)v);
         }
     }
+    return nd;
+}
+
+static void lx_u(unsigned long v)
+{
+    char d[20];
+    unsigned nd = lx_udec(v, d);
     while (nd > 0)
         lx_ch(d[--nd]);
 }
@@ -259,7 +267,7 @@ static __attribute__((always_inline)) inline unsigned lx_digits(unsigned long v)
     return n;
 }
 
-__attribute__((noinline)) static void print_owner(unsigned long id, int is_group)
+__attribute__((noinline)) static unsigned print_owner(unsigned long id, int is_group)
 {
     if (!opts.numeric) {
         struct lsx_idtab *t = is_group ? &gr_tab : &pw_tab;
@@ -276,11 +284,17 @@ __attribute__((noinline)) static void print_owner(unsigned long id, int is_group
             const char *nm = lsx_idtab_get(t, id);
             if (nm) {
                 lx_str(nm);
-                return;
+                return (unsigned)strlen(nm);
             }
         }
     }
-    lx_u(id);
+    {
+        char d[20];
+        unsigned nd = lx_udec(id, d), n = nd;
+        while (nd > 0)
+            lx_ch(d[--nd]);
+        return n;
+    }
 }
 
 /* A2-4194: read the current UTC epoch once per run.  On the target use
@@ -295,8 +309,8 @@ LSX_LC static long lx_now_secs(void)
     parm[0] = c;
     if (maux_syscall(7, parm) != 0)
         return 0;
-    return (long)maux_prodos_time((unsigned)(c[0] | (c[1] << 8)),
-                                  (unsigned)(c[2] | (c[3] << 8)));
+    return (long)maux_prodos_time((unsigned)c[0] | ((unsigned)c[1] << 8),
+                                  (unsigned)c[2] | ((unsigned)c[3] << 8));
 #else
     return (long)time((time_t *)0);
 #endif
@@ -305,26 +319,21 @@ LSX_LC static long lx_now_secs(void)
 /* A2-4194: right-align a number to a fixed minimum width. */
 LSX_LC static void print_right(unsigned long v, unsigned minw)
 {
-    unsigned n = lx_digits(v);
+    char d[20];
+    unsigned nd = lx_udec(v, d);
+    unsigned n = nd;
     while (n < minw) {
         lx_ch(' ');
         n++;
     }
-    lx_u(v);
+    while (nd > 0)
+        lx_ch(d[--nd]);
 }
 
 /* A2-4194: print owner/group then pad left-aligned to min width 4. */
 LSX_LC static void print_owner_pad(unsigned long id, int is_group)
 {
-    unsigned n;
-    print_owner(id, is_group);
-    if (opts.numeric) {
-        n = lx_digits(id);
-    } else {
-        const struct lsx_idtab *t = is_group ? &gr_tab : &pw_tab;
-        const char *nm = lsx_idtab_get(t, id);
-        n = nm ? (unsigned)strlen(nm) : lx_digits(id);
-    }
+    unsigned n = print_owner(id, is_group);
     while (n < 4) {
         lx_ch(' ');
         n++;

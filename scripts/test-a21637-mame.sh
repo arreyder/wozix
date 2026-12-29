@@ -169,8 +169,8 @@ check() {
     l1=$(grep -E '^[-rwx].* Jun 15 [0-9]{2}:[0-9]{2} /root/tzfile$' "$log" | sed -n 1p)
     l2=$(grep -E '^[-rwx].* Jun 15 [0-9]{2}:[0-9]{2} /root/tzfile$' "$log" | sed -n 2p)
     if [ -n "$l1" ] && [ -n "$l2" ]; then
-        t1=$(date -d "2026 $(printf '%s\n' "$l1" | grep -oE 'Jun 15 [0-9]{2}:[0-9]{2}')" +%s)
-        t2=$(date -d "2026 $(printf '%s\n' "$l2" | grep -oE 'Jun 15 [0-9]{2}:[0-9]{2}')" +%s)
+        t1=$(date -u -d "$(printf '%s\n' "$l1" | grep -oE 'Jun 15 [0-9]{2}:[0-9]{2}') 2026" +%s)
+        t2=$(date -u -d "$(printf '%s\n' "$l2" | grep -oE 'Jun 15 [0-9]{2}:[0-9]{2}') 2026" +%s)
         if [ $((t2 - t1)) -eq 25200 ]; then
             mklog "ls -l stamp shifts by 7 h between CST and +02:00 ($l1 / $l2)"
         else

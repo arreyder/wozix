@@ -7,7 +7,8 @@
 # as /root/a22085.msh, boots it once (MAME, or the sim.c harness with
 # --sim: HOST, 0 MAME boots), then scores the guest log:
 #   * every ROW has a `time -p` real/user/sys triple;
-#   * head and base stdout files are byte-identical for every row;
+#   * non-long stdout is byte-identical; long fields match and the head's
+#     12-char date is checked against base's full YYYY-MM-DD HH:MM date/TZ;
 #   * prints the before/after table.
 #
 # usage: test-a22085-ls-mame.sh --card HEAD.hdv --base BASE.hdv [--sim]
@@ -99,21 +100,53 @@ def check(ok, what):
     fails += 0 if ok else 1
 check('A22085-DONE' in log, 'guest script reached A22085-DONE')
 
-def normalize_ls(text):
-    rows = []
-    pat = re.compile(
-        r'^(?:(\d+|\?)\s+)?([-dlbcps][rwxsStT-]{9})\s+(\d+)\s+(\S+)\s+(\S+)\s+(\d+)\s+'
-        r'((?:[A-Z][a-z]{2} [ 0-9]\d (?:[0-9]{2}:[0-9]{2}| \d{4}))|'
-        r'(?:\d{4}-\d{2}-\d{2} \d{2}:\d{2})|-{16}|-{12})\s+(.*)$')
-    for line in text.splitlines():
-        m = pat.match(line)
-        if m:
-            ino, mode, nlink, user, group, size, date, name = m.groups()
-            kind = '<NO_DATE>' if set(date.replace(' ', '')) == {'-'} else '<DATE>'
-            rows.append((ino or '', mode, nlink, user, group, size, kind, name))
-        else:
-            rows.append(line)
-    return rows
+MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun",
+          "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+pat = re.compile(
+    r'^(?:(\d+|\?)\s+)?([-dlbcps][rwxsStT-]{9})\s+(\d+)\s+(\S+)\s+(\S+)\s+(\d+)\s+'
+    r'((?:[A-Z][a-z]{2} [ 0-9]\d (?:[0-9]{2}:[0-9]{2}| \d{4}))|'
+    r'(?:\d{4}-\d{2}-\d{2} \d{2}:\d{2})|-{16}|-{12})\s+(.*)$')
+
+def dates_match(base_date, head_date):
+    if set(base_date.replace(' ', '')) == {'-'}:
+        return set(head_date.replace(' ', '')) == {'-'}
+    bm = re.fullmatch(r'(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2})',
+                      base_date)
+    if not bm:
+        return False
+    by, bmo, bd, bhh, bmm = bm.groups()
+    bmon = MONTHS[int(bmo) - 1]
+    hm = re.fullmatch(r'([A-Z][a-z]{2}) ([ 0-9]\d) (\d{2}):(\d{2})',
+                      head_date)
+    if hm:
+        return (hm.group(1) == bmon and int(hm.group(2)) == int(bd) and
+                hm.group(3) == bhh and hm.group(4) == bmm)
+    hy = re.fullmatch(r'([A-Z][a-z]{2}) ([ 0-9]\d)  (\d{4})', head_date)
+    if hy:
+        return (hy.group(1) == bmon and int(hy.group(2)) == int(bd) and
+                hy.group(3) == by)
+    return False
+
+def long_listing_matches(base_text, head_text):
+    brows = base_text.splitlines()
+    hrows = head_text.splitlines()
+    if len(brows) != len(hrows):
+        return False
+    for bline, hline in zip(brows, hrows):
+        bm = pat.match(bline)
+        hm = pat.match(hline)
+        if bm is None or hm is None:
+            if bline != hline:
+                return False
+            continue
+        bino, bmode, bnl, buser, bgrp, bsz, bdate, bname = bm.groups()
+        hino, hmode, hnl, huser, hgrp, hsz, hdate, hname = hm.groups()
+        if ((bino or '', bmode, bnl, buser, bgrp, bsz, bname) !=
+                (hino or '', hmode, hnl, huser, hgrp, hsz, hname)):
+            return False
+        if not dates_match(bdate, hdate):
+            return False
+    return True
 
 rows = {}
 for m in re.finditer(r'ROW (\S+)\n(.*?)(?=ROW |A22085-DONE)', log, re.S):
@@ -134,8 +167,8 @@ for key, label in pairs:
     check(all(k in b and k in h for k in ('real', 'user', 'sys')), 'timed both: ' + label)
     ob, oh = txt('o-base-' + files[key]), txt('o-head-' + files[key])
     if key in long_keys:
-        check(normalize_ls(ob) == normalize_ls(oh) and (ob != '' or key in ('ld', 'ops')),
-              'stdout same long fields base vs head (A2-4194 format): %s (%d B)' % (label, len(oh)))
+        check(long_listing_matches(ob, oh) and (ob != '' or key in ('ld', 'ops')),
+              'stdout same long fields + exact date/TZ base vs head (A2-4194 format): %s (%d B)' % (label, len(oh)))
     else:
         check(ob == oh and (ob != '' or key in ('ld', 'ops')),
               'stdout byte-identical base vs head: %s (%d B)' % (label, len(oh)))

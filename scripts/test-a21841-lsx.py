@@ -386,8 +386,12 @@ def main():
     for k in range(11):
         os.link(os.path.join(fmt_dir, "mid"),
                 os.path.join(links_dir, "hl%02d" % k))
+    # Capture the clock AFTER all fixture/link writes so the parent FIX
+    # (listed as `..` in fmt_dir) has st_mtime <= cur and can never look
+    # like a future timestamp across a 1-second boundary.
+    cur = int(time.time())
     # Keep the directory itself a recent fixed timestamp.
-    os.utime(fmt_dir, (now - 7200, now - 7200))
+    os.utime(fmt_dir, (cur - 7200, cur - 7200))
 
     def expected_date(t, cur):
         if t == 0:
@@ -409,13 +413,13 @@ def main():
     for nm, size, kind, nlinks in specs:
         path = os.path.join(fmt_dir, nm)
         st = os.lstat(path)
-        exp = expected_long_line(st, nm, now)
+        exp = expected_long_line(st, nm, cur)
         r = run([head, "-ln", nm], env=env_utc, cwd=fmt_dir)
         got = r.stdout.decode("latin1")
         check(r.returncode == 0 and got == exp + "\n",
               "A2-4194 single-file -ln exact aligned line: %s" % nm,
               "exp=%r got=%r rc=%d" % (exp, got, r.returncode))
-        date_field = expected_date(int(st.st_mtime), now)
+        date_field = expected_date(int(st.st_mtime), cur)
         check(len(date_field) == 12 and date_field in got,
               "A2-4194 12-char date field: %s (%r)" % (nm, date_field),
               "got=%r" % got)
@@ -427,8 +431,8 @@ def main():
         path = os.path.join(fmt_dir, "." if nm == "." else
                             (".." if nm == ".." else nm))
         st = os.lstat(path)
-        exp_lines.append(expected_long_line(st, nm, now))
-        dates[nm] = expected_date(int(st.st_mtime), now)
+        exp_lines.append(expected_long_line(st, nm, cur))
+        dates[nm] = expected_date(int(st.st_mtime), cur)
     expected_out = "\n".join(exp_lines) + "\n"
     r = run([head, "-lan", fmt_dir], env=env_utc)
     got = r.stdout.decode("latin1")

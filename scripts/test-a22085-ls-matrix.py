@@ -9,9 +9,10 @@ and base, then:
     (with a fixed pipe stdout, TERM unset, NO_COLOR unset, COLUMNS=80, and
     four TZ settings) and requires head == base byte-for-byte on stdout,
     stderr and the exit code for all non-long modes; -l/-al/-n/-an long
-    output is compared field-for-field (A2-4194 deliberately changes its
-    date/alignment format); when -n is present without -l (-n, -an), the
-    old base is invoked with -l added because POSIX ls -n implies -l;
+    output is compared field-for-field, and the head's A2-4194 12-char date
+    is checked against base's full YYYY-MM-DD HH:MM (exact date/TZ parity);
+    when -n is present without -l (-n, -an), the old base is invoked with
+    -l added because POSIX ls -n implies -l;
   * checks a handful of absolute expectations (no regressions hidden by a
     shared bug): -1 order is bytewise, missing operands exit 1 with the
     'cannot access' diagnostic, -d lists a directory itself, symlinks are
@@ -168,20 +169,56 @@ def has_long(opt):
     return False
 
 
-def normalize_long(text):
-    """Compare long-listing semantics across the old 16-char and new
-    12-char A2-4194 formats: ignore field padding and date rendering, but
-    keep mode/nlink/owner/group/size/name and dated-vs-unset distinction."""
-    rows = []
-    for line in text.splitlines():
-        m = LONG_LINE_RE.match(line)
-        if m:
-            ino, mode, nlink, user, group, size, date, name = m.groups()
-            kind = '<NO_DATE>' if set(date.replace(' ', '')) == {'-'} else '<DATE>'
-            rows.append((ino or '', mode, nlink, user, group, size, kind, name))
-        else:
-            rows.append(line)
-    return rows
+MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun",
+          "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+
+def long_dates_match(base_date, head_date):
+    """Check the A2-4194 date rewrite preserves the base's exact date/TZ
+    value: base YYYY-MM-DD HH:MM must map to head Mon DD HH:MM (recent) or
+    Mon DD  YYYY (old/future), with both zero dates as dashes."""
+    if set(base_date.replace(' ', '')) == {'-'}:
+        return set(head_date.replace(' ', '')) == {'-'}
+    bm = re.fullmatch(r'(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2})',
+                      base_date)
+    if not bm:
+        return False
+    by, bmo, bd, bhh, bmm = bm.groups()
+    bmon = MONTHS[int(bmo) - 1]
+    hm = re.fullmatch(r'([A-Z][a-z]{2}) ([ 0-9]\d) (\d{2}):(\d{2})',
+                      head_date)
+    if hm:
+        return (hm.group(1) == bmon and int(hm.group(2)) == int(bd) and
+                hm.group(3) == bhh and hm.group(4) == bmm)
+    hy = re.fullmatch(r'([A-Z][a-z]{2}) ([ 0-9]\d)  (\d{4})', head_date)
+    if hy:
+        return (hy.group(1) == bmon and int(hy.group(2)) == int(bd) and
+                hy.group(3) == by)
+    return False
+
+
+def long_listing_matches(base_text, head_text):
+    """Compare long listings field-for-field while verifying the full
+    base date/TZ value against the new 12-char head rendering."""
+    brows = base_text.splitlines()
+    hrows = head_text.splitlines()
+    if len(brows) != len(hrows):
+        return False
+    for bline, hline in zip(brows, hrows):
+        bm = LONG_LINE_RE.match(bline)
+        hm = LONG_LINE_RE.match(hline)
+        if bm is None or hm is None:
+            if bline != hline:
+                return False
+            continue
+        bino, bmode, bnl, buser, bgrp, bsz, bdate, bname = bm.groups()
+        hino, hmode, hnl, huser, hgrp, hsz, hdate, hname = hm.groups()
+        if ((bino or '', bmode, bnl, buser, bgrp, bsz, bname) !=
+                (hino or '', hmode, hnl, huser, hgrp, hsz, hname)):
+            return False
+        if not long_dates_match(bdate, hdate):
+            return False
+    return True
 
 
 def base_opt_for(opt):
@@ -233,8 +270,9 @@ def main():
             check(rb.returncode == rh.returncode, what + ": rc",
                   f"{rb.returncode} vs {rh.returncode}")
             if has_long(opt):
-                same_out = (normalize_long(rb.stdout.decode("latin-1")) ==
-                            normalize_long(rh.stdout.decode("latin-1")))
+                same_out = long_listing_matches(
+                    rb.stdout.decode("latin-1"),
+                    rh.stdout.decode("latin-1"))
             else:
                 same_out = rb.stdout == rh.stdout
             check(same_out, what + ": stdout",
