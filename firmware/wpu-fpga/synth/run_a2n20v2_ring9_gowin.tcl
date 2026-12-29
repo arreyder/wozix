@@ -1,5 +1,8 @@
-# A2-4176/A2-4196 full-card a2n20v2 gw_sh synthesis/P&R/timing harness.
-# Deterministic temp tree; NEVER modifies upstream-cache/a2fpga_core.
+# A2-4176/A2-4196/A2-4210 full-card a2n20v2 gw_sh synthesis/P&R/timing
+# harness.  Deterministic temp tree; NEVER modifies upstream-cache/a2fpga_core.
+# The shim defaults to A2-4210 Config 2 (280x192 1-bpp, 36-byte stride, 4x
+# 2,048 B banks/buffer = 8 SDPB BSRAMs, RING_AW=10), overlaid 2x2 onto the
+# exact 560x384 Apple window; legacy 128x120 stays available via RTL params.
 #
 # Environment parameters (all validated fail-closed; exported by the .sh):
 #   A2_MB4_PROFILE   0 = stock upstream (default); 1 = stripped MB4 profile
@@ -98,13 +101,16 @@ if {[catch {exec patch -p0 -d $boarddir -i [file join $fwdir synth a2n20v2_top_r
 # A2-4196: normalize the two parameter hooks introduced by the patch.
 set top_path [file join $boarddir hdl top.sv]
 set tfh [open $top_path r]; set ttxt [read $tfh]; close $tfh
-set rmarker "localparam integer COPROC_RING_AW = 9;"
+set rmarker "localparam integer COPROC_RING_AW = 10;"
 set emarker "localparam COPROC_ENABLE_RASTER = 1'b1;"
 if {[string first $rmarker $ttxt] < 0 || [string first $rmarker $ttxt] != [string last $rmarker $ttxt]} {
     error "top.sv COPROC_RING_AW marker missing or ambiguous"
 }
 if {[string first $emarker $ttxt] < 0 || [string first $emarker $ttxt] != [string last $emarker $ttxt]} {
     error "top.sv COPROC_ENABLE_RASTER marker missing or ambiguous"
+}
+if {[string first ".SRC_W(280)," $ttxt] < 0 || [string first ".SRC_H(192)" $ttxt] < 0} {
+    error "A2-4210 Config 2 top.sv shim geometry markers .SRC_W(280)/.SRC_H(192) missing"
 }
 set ttxt [string map [list \
     $rmarker "localparam integer COPROC_RING_AW = $ring_aw;" \
@@ -157,9 +163,9 @@ if {![file exists $pnr] || ![file exists $tr] || ![file exists $synr]} {
 }
 set checker [file join $fwdir synth check_a2n20v2_gowin_report.py]
 set outjson [file join $work report-check.json]
-if {[catch {exec python3 -I -B $checker --pnr-report $pnr --timing-report $tr --hierarchy-report $synr --out $outjson} chk]} {
+if {[catch {exec python3 -I -B $checker --pnr-report $pnr --timing-report $tr --hierarchy-report $synr --ring-aw $ring_aw --raster-enabled $raster --out $outjson} chk]} {
     puts $chk
-    error "A2-4196 full-card report checker FAILED closed"
+    error "A2-4210 full-card report checker FAILED closed"
 }
 puts $chk
-puts "a2n20v2-fullcard-synth: PASS (NON-DEPLOYABLE-PROBE harness; MB4=$mb4 RING_AW=$ring_aw RASTER=$raster; vendor Gowin EDA reports checked; owner flashing approval still required)"
+puts "a2n20v2-fullcard-synth: PASS (NON-DEPLOYABLE-PROBE harness; MB4=$mb4 RING_AW=$ring_aw RASTER=$raster Config2=280x192; vendor Gowin EDA reports checked; owner flashing approval still required)"

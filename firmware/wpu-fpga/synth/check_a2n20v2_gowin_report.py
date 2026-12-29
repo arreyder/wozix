@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Fail-closed parser for full-card a2n20v2 gw_sh synthesis/P&R/timing
-reports (A2-4176/A2-4196).  NON-DEPLOYABLE-PROBE harness.  This never
-fabricates a PASS: missing/unparseable resource, timing, TNS, or hierarchy
-evidence exits 1.
+reports (A2-4176/A2-4196/A2-4210).  NON-DEPLOYABLE-PROBE harness.  This
+never fabricates a PASS: missing/unparseable resource, timing, TNS, or
+hierarchy evidence exits 1.
 
 Supports:
   - Real Gowin EDA 1.9.11.03 timing HTML:
@@ -15,7 +15,12 @@ Supports:
     and `clock | N MHz`) for backward compatibility.
   - Real Gowin hierarchy resource HTML (`a2n20v2_syn_resource.html`):
     fail-closed preservation assertions for u_coproc_shim, u_tap BSRAM
-    >= 2, and u_pro REG > 0 (catches the A2-4191 phi0-gating prune).
+    >= 4 with RING_AW=10 (>= 2 with legacy RING_AW=9), u_pro REG > 0,
+    and u_raster BSRAM >= 8 for A2-4210 Config 2 (280x192 1-bpp, 4 x
+    2,048 B banks/buffer = 8 SDPB BSRAMs) when ENABLE_RASTER=1; bypass
+    builds (ENABLE_RASTER=0) must have u_raster absent or BSRAM == 0.
+    This catches the A2-4191 phi0-gating prune and any silent Gowin
+    raster-framebuffer block pruning.
 """
 import argparse, html, json, os, re, sys
 
@@ -192,23 +197,33 @@ def component_matches(name, leaf):
             name.endswith("/" + leaf))
 
 
-def check_hierarchy(rows):
-    """Fail-closed A2-4191 prune guard.  Returns (hits, failures)."""
+def check_hierarchy(rows, ring_aw=10, raster_enabled=1):
+    """Fail-closed A2-4191/A2-4210 prune guard.  Returns (hits, failures)."""
     fails = []
     if not rows:
         return {}, ["hierarchy resource table empty/missing"]
     shim_rows = [r for r in rows if component_matches(r["name"], "u_coproc_shim")]
     tap_rows = [r for r in rows if component_matches(r["name"], "u_tap")]
     pro_rows = [r for r in rows if component_matches(r["name"], "u_pro")]
+    raster_rows = [r for r in rows if component_matches(r["name"], "u_raster")]
+    tap_min = 4 if ring_aw >= 10 else 2
+    raster_bsram = max((r["bsram"] for r in raster_rows), default=0)
     hit = {
         "rows_parsed": len(rows),
+        "ring_aw": ring_aw,
+        "raster_enabled": raster_enabled,
         "u_coproc_shim_found": bool(shim_rows),
         "u_coproc_shim_reg": max((r["reg"] for r in shim_rows), default=0),
         "u_coproc_shim_lut": max((r["lut"] for r in shim_rows), default=0),
         "u_tap_rows": len(tap_rows),
         "u_tap_bsram_max": max((r["bsram"] for r in tap_rows), default=0),
+        "u_tap_bsram_min_required": tap_min,
         "u_pro_rows": len(pro_rows),
         "u_pro_reg_max": max((r["reg"] for r in pro_rows), default=0),
+        "u_raster_rows": len(raster_rows),
+        "u_raster_bsram_max": raster_bsram,
+        "u_raster_reg_max": max((r["reg"] for r in raster_rows), default=0),
+        "u_raster_lut_max": max((r["lut"] for r in raster_rows), default=0),
     }
     if not shim_rows:
         fails.append("hierarchy missing u_coproc_shim (synthesis pruned shim)")
@@ -216,14 +231,24 @@ def check_hierarchy(rows):
         fails.append("hierarchy u_coproc_shim has no retained REG/LUT")
     if not tap_rows:
         fails.append("hierarchy missing u_tap")
-    elif hit["u_tap_bsram_max"] < 2:
-        fails.append("hierarchy u_tap BSRAM %d < 2 (tap pruned)"
-                     % hit["u_tap_bsram_max"])
+    elif hit["u_tap_bsram_max"] < tap_min:
+        fails.append("hierarchy u_tap BSRAM %d < %d (tap pruned or RING_AW mismatch)"
+                     % (hit["u_tap_bsram_max"], tap_min))
     if not pro_rows:
         fails.append("hierarchy missing u_pro")
     elif hit["u_pro_reg_max"] <= 0:
         fails.append("hierarchy u_pro REG %d <= 0 (proactive pruned)"
                      % hit["u_pro_reg_max"])
+    if raster_enabled:
+        if not raster_rows:
+            fails.append("hierarchy missing u_raster (Config 2 rasterizer pruned)")
+        elif raster_bsram < 8:
+            fails.append("hierarchy u_raster BSRAM %d < 8 (Config 2 4 bank/buf x2 "
+                         "framebuffer must map to 8 SDPB BSRAMs)" % raster_bsram)
+    else:
+        if raster_bsram > 0:
+            fails.append("hierarchy u_raster BSRAM %d > 0 in ENABLE_RASTER=0 "
+                         "bypass (raster not compiled out)" % raster_bsram)
     return hit, fails
 
 
@@ -241,7 +266,8 @@ def discover_hierarchy(pnr_path):
     return candidates[0]
 
 
-def run(pnr, tr, limits, out_path=None, hierarchy_report=None):
+def run(pnr, tr, limits, out_path=None, hierarchy_report=None,
+        ring_aw=10, raster_enabled=1):
     rt = load(pnr)
     tt = load(tr)
     res = parse_resources(rt)
@@ -325,7 +351,7 @@ def run(pnr, tr, limits, out_path=None, hierarchy_report=None):
         except ValueError as e:
             fails.append("hierarchy parse error: %s" % e)
             hier_rows = []
-        hier_hit, hfails = check_hierarchy(hier_rows)
+        hier_hit, hfails = check_hierarchy(hier_rows, ring_aw, raster_enabled)
         fails.extend(hfails)
 
     result = {
@@ -339,6 +365,8 @@ def run(pnr, tr, limits, out_path=None, hierarchy_report=None):
         "hierarchy": hier_hit,
         "hierarchy_rows": hier_rows,
         "limits": limits,
+        "ring_aw": ring_aw,
+        "raster_enabled": raster_enabled,
         "failures": fails,
         "marker": MARK,
     }
@@ -380,7 +408,15 @@ def selftest():
         "clk_hdmi Hold 0.000 0\n"
     )
     treal.close()
-    # Real Gowin hierarchy module resource fixture (genuine GB10 rows).
+    # Real Gowin hierarchy module resource fixture (genuine GB10 rows plus
+    # the A2-4210 Config 2 rasterizer row with 8 BSRAM).
+    raster_row_snip = (
+        "<td class=\"label\">&nbsp;&nbsp;&nbsp;&nbsp|--u_raster\n"
+        " (/tmp/x/hdl/wpu_coproc/a2fpga_raster.v)</td>"
+        "<td align = \"center\">140</td><td align = \"center\">190</td>"
+        "<td align = \"center\">700</td><td align = \"center\">-</td>"
+        "<td align = \"center\">8</td><td align = \"center\">-</td>"
+        "<td align = \"center\">-</td></tr>\n")
     hgood = tempfile.NamedTemporaryFile("w", suffix=".html", delete=False)
     hgood.write(
         "<html><body><h1>Hierarchy Module Resource</h1><table>\n"
@@ -419,6 +455,7 @@ def selftest():
         "<td align = \"center\">1500</td><td align = \"center\">-</td>"
         "<td align = \"center\">-</td><td align = \"center\">8</td>"
         "<td align = \"center\">-</td></tr>\n"
+        + raster_row_snip +
         "</table></body></html>\n")
     hgood.close()
     # Pruned negative control: shim still present, tap/pro resources gone.
@@ -429,6 +466,24 @@ def selftest():
                         ">-</td><td align = \"center\">-</td>")
                .replace(">870</td>", ">-</td>"))
     hbad.close()
+    # Raster negative/positive fixtures derived from the valid hierarchy.
+    hrasterbad = tempfile.NamedTemporaryFile("w", suffix=".html", delete=False)
+    hrasterbad.write(hgood_text.replace(
+        raster_row_snip,
+        raster_row_snip.replace(">8</td>", ">0</td>")))
+    hrasterbad.close()
+    hnoraster = tempfile.NamedTemporaryFile("w", suffix=".html", delete=False)
+    hnoraster.write(hgood_text.replace(raster_row_snip, ""))
+    hnoraster.close()
+    hring9 = tempfile.NamedTemporaryFile("w", suffix=".html", delete=False)
+    hring9.write(hgood_text.replace(
+        ">4</td><td align = \"center\">-</td>"
+        "<td align = \"center\">-</td></tr>\n"
+        "<td class=\"label\">&nbsp;&nbsp;&nbsp;&nbsp|--u_pro\n",
+        ">2</td><td align = \"center\">-</td>"
+        "<td align = \"center\">-</td></tr>\n"
+        "<td class=\"label\">&nbsp;&nbsp;&nbsp;&nbsp|--u_pro\n"))
+    hring9.close()
     # Legacy format compatibility fixture.
     tlegacy = tempfile.NamedTemporaryFile("w", suffix=".tr.html", delete=False)
     tlegacy.write("Max frequency for clock 'clk_logic': 139.16 MHz\n"
@@ -479,13 +534,40 @@ def selftest():
         ok = ok and tim["clocks_mhz"].get("clk_logic") == 76.625
         ok = ok and tim["clocks_mhz"].get("clk_pixel") == 46.208
         ok = ok and "clk_hdmi" in tim["no_timing_paths_clocks"]
-        ok = ok and len(rows) == 5
+        ok = ok and len(rows) == 6
         # Negative: pruned hierarchy MUST fail closed (real resources and
         # timing still PASS, only hierarchy preservation fails).
         with contextlib.redirect_stdout(io.StringIO()) as buf:
             rc = run(p.name, treal.name, lim, hierarchy_report=hbad.name)
         ok = ok and rc == 1 and "u_tap BSRAM" in buf.getvalue() and \
             "u_pro REG" in buf.getvalue()
+        # Config 2 raster preservation: missing/zero-BSRAM raster fails
+        # when ENABLE_RASTER=1, passes when ENABLE_RASTER=0 (bypass).
+        with contextlib.redirect_stdout(io.StringIO()) as buf:
+            rc = run(p.name, treal.name, lim,
+                     hierarchy_report=hrasterbad.name)
+        ok = ok and rc == 1 and "u_raster BSRAM" in buf.getvalue()
+        with contextlib.redirect_stdout(io.StringIO()) as buf:
+            rc = run(p.name, treal.name, lim,
+                     hierarchy_report=hnoraster.name)
+        ok = ok and rc == 1 and "u_raster" in buf.getvalue()
+        with contextlib.redirect_stdout(io.StringIO()):
+            ok = ok and run(p.name, treal.name, lim,
+                            hierarchy_report=hnoraster.name,
+                            raster_enabled=0) == 0
+        with contextlib.redirect_stdout(io.StringIO()) as buf:
+            rc = run(p.name, treal.name, lim, hierarchy_report=hgood.name,
+                     raster_enabled=0)
+        ok = ok and rc == 1 and "bypass" in buf.getvalue()
+        # RING_AW=10 requires tap BSRAM >=4; the RING_AW=9 fixture
+        # (tap child 2) passes only with ring_aw=9.
+        with contextlib.redirect_stdout(io.StringIO()) as buf:
+            rc = run(p.name, treal.name, lim,
+                     hierarchy_report=hring9.name, ring_aw=10)
+        ok = ok and rc == 1 and "u_tap BSRAM" in buf.getvalue()
+        with contextlib.redirect_stdout(io.StringIO()):
+            ok = ok and run(p.name, treal.name, lim,
+                            hierarchy_report=hring9.name, ring_aw=9) == 0
         # Negative: real-format slow clk_logic and nonzero TNS must fail.
         with contextlib.redirect_stdout(io.StringIO()):
             ok = ok and run(p.name, tslow.name, lim,
@@ -516,6 +598,7 @@ def selftest():
                             hierarchy_report="/nonexistent-hierarchy.html") == 1
     finally:
         for f in (p.name, treal.name, hgood.name, hbad.name,
+                  hrasterbad.name, hnoraster.name, hring9.name,
                   tlegacy.name, tslow.name, ttns.name, badr.name,
                   badl.name, badt.name):
             if f:
@@ -530,6 +613,10 @@ ap.add_argument("--pnr-report")
 ap.add_argument("--timing-report")
 ap.add_argument("--hierarchy-report")
 ap.add_argument("--out")
+ap.add_argument("--ring-aw", type=int, choices=(9, 10), default=10,
+                help="expected Bank-0 tap RING_AW (Config 2 default 10)")
+ap.add_argument("--raster-enabled", type=int, choices=(0, 1), default=1,
+                help="1 expects Config 2 u_raster 8 BSRAM; 0 expects bypass")
 ap.add_argument("--selftest", action="store_true")
 a = ap.parse_args()
 if a.selftest:
@@ -539,4 +626,4 @@ if not a.pnr_report or not a.timing_report:
 sys.exit(run(a.pnr_report, a.timing_report, dict(
     max_lut=20736, max_dff=15750, max_bsram=46, max_dsp=24,
     min_logic=54.0, min_pixel=27.0, min_hdmi=135.0), a.out,
-    a.hierarchy_report))
+    a.hierarchy_report, a.ring_aw, a.raster_enabled))

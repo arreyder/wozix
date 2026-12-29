@@ -39,7 +39,7 @@
 +        // current HDMI pixel.  ENABLE_RASTER=0 is a 0-cycle combinational
 +        // bypass in a2fpga_hdmi_overlay, so the lookahead is disabled there.
 +        localparam COPROC_ENABLE_RASTER = 1'b1;
-+        localparam integer COPROC_RING_AW = 9;
++        localparam integer COPROC_RING_AW = 10;
 +        localparam [9:0] HDMI_FRAME_W_LAST = 10'd857;
 +        localparam [9:0] HDMI_FRAME_H_LAST = 10'd524;
 +        wire [9:0] hdmi_x_lookahead = (hdmi_x == HDMI_FRAME_W_LAST) ?
@@ -79,8 +79,8 @@
 +        a2n20v2_coproc_shim #(
 +            .RING_AW(COPROC_RING_AW),
 +            .ENABLE_RASTER(COPROC_ENABLE_RASTER),
-+            .SRC_W(128),
-+            .SRC_H(120)
++            .SRC_W(280),
++            .SRC_H(192)
 +        ) u_coproc_shim (
 +            .clk_logic_w(clk_logic_w),
 +            .reset_n(system_reset_n_w),

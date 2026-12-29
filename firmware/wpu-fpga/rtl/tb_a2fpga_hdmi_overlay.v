@@ -1,21 +1,21 @@
 /*
- * tb_a2fpga_hdmi_overlay.v — A2-4176 (gh#69 Slice 3) integrated
- * coproc_top (RING_AW=9) + a2fpga_hdmi_overlay testbench.
- * NON-DEPLOYABLE RTL/simulation evidence.
+ * tb_a2fpga_hdmi_overlay.v — A2-4176 (gh#69 Slice 3) / A2-4210
+ * integrated coproc_top (RING_AW=10, Config 2 280x192) +
+ * a2fpga_hdmi_overlay testbench.  NON-DEPLOYABLE RTL/simulation evidence.
  *
  *   +prog=<file>  raster_ref command program (test/raster_ref.c gen)
  *   +dump=<file>  front-buffer dumps sampled through the HDMI overlay
  *
  * Proves all four Slice-3 properties simultaneously:
- *  (1) Exact 3-frame raster_ref wireframe program (15,360 guest pixels
- *      per frame; 46,080 total) sampled through the HDMI overlay and
+ *  (1) Exact 3-frame raster_ref wireframe program (53,760 guest pixels
+ *      per frame; 161,280 total) sampled through the HDMI overlay and
  *      compared bit-exact by `raster_ref cmp`; exact RGB888 Apple II
- *      16-color palette, 4x scaled 128x120 window at x=104..615,
- *      y=0..479, and base-video passthrough outside the window / when
- *      disabled.
- *  (2) Bank 0 passive tap RING_AW=9 (512 records, 2 BSRAM) captures a
- *      600-sample loop with overflow (88 evictions), sticky flag and
- *      wrapped oldest-survivor drainage while the rasterizer runs.
+ *      16-color palette, 2x2 scaled 280x192 window at x=80..639,
+ *      y=48..431 (exact 560x384 Apple active window), and base-video
+ *      passthrough outside the window / when disabled.
+ *  (2) Bank 0 passive tap RING_AW=10 (1,024 records, 4 BSRAM) captures a
+ *      600-sample loop with zero overflow and drains the oldest survivor
+ *      while the rasterizer runs.
  *  (3) Bank 1 proactive predictor independently computes CRC32, hits,
  *      moved, range, clean FIFO on its 33-byte 0x2000 window during
  *      frames, while the tap sees the same events.
@@ -61,8 +61,8 @@ module tb_a2fpga_hdmi_overlay;
     reg        base_active = 1'b1;
     reg  [7:0] base_r = 8'h12, base_g = 8'h34, base_b = 8'h56;
 
-    wire [7:0] ovl_scan_x;
-    wire [6:0] ovl_scan_y;
+    wire [8:0] ovl_scan_x;
+    wire [7:0] ovl_scan_y;
     wire       ovl_scan_vblank;
     wire       dut_ov_active, dut_ov_pixel;
     wire [3:0] dut_ov_color;
@@ -73,15 +73,15 @@ module tb_a2fpga_hdmi_overlay;
 
     wire [31:0] tap_overflow_count;
     wire        tap_overflow_sticky;
-    wire [9:0]  tap_ring_count;       /* RING_AW=9 -> RING_AW+1 bits */
-    wire [8:0]  tap_ring_head;
+    wire [10:0] tap_ring_count;       /* RING_AW=10 -> RING_AW+1 bits */
+    wire [9:0]  tap_ring_head;
     wire [15:0] tap_window_base;
     wire [31:0] pro_crc;
     wire [7:0]  pro_status, pro_errcode;
     wire [31:0] pro_moved, pro_hits, pro_range, pro_drops;
     wire [4:0]  pro_fifo_len;
 
-    a2fpga_coproc_top #(.RING_AW(9), .SLOT(3'd4), .ENABLE_RASTER(1)) dut (
+    a2fpga_coproc_top #(.RING_AW(10), .SLOT(3'd4), .ENABLE_RASTER(1)) dut (
         .clk(clk), .reset_n(reset_n), .sel(sel), .off(off), .we(we),
         .wdata(wdata), .rdata(rdata), .data_oe(data_oe),
         .a2_addr(a2_addr), .a2_data(a2_data), .a2_rw(a2_rw),
@@ -96,14 +96,15 @@ module tb_a2fpga_hdmi_overlay;
         .pro_errcode(pro_errcode), .pro_moved(pro_moved),
         .pro_hits(pro_hits), .pro_range(pro_range),
         .pro_drops(pro_drops), .pro_fifo_len(pro_fifo_len),
-        .scan_x(ovl_scan_x[6:0]), .scan_y(ovl_scan_y),
+        .scan_x(ovl_scan_x), .scan_y(ovl_scan_y),
         .scan_vblank(ovl_scan_vblank),
         .overlay_active(dut_ov_active), .overlay_pixel(dut_ov_pixel),
         .overlay_color(dut_ov_color), .raster_busy(raster_busy),
         .raster_front_buf(raster_front_buf));
 
     a2fpga_hdmi_overlay #(
-        .ENABLE_RASTER(1), .SRC_W(128), .SRC_H(120)
+        .ENABLE_RASTER(1), .SRC_W(280), .SRC_H(192),
+        .SCALE_X(2), .SCALE_Y(2)
     ) ovl (
         .clk(clk), .hdmi_x(hdmi_x), .hdmi_y(hdmi_y),
         .scan_x(ovl_scan_x), .scan_y(ovl_scan_y),
@@ -120,7 +121,8 @@ module tb_a2fpga_hdmi_overlay;
     wire       byp_active;
     wire [7:0] byp_r, byp_g, byp_b;
     a2fpga_hdmi_overlay #(
-        .ENABLE_RASTER(0), .SRC_W(128), .SRC_H(120)
+        .ENABLE_RASTER(0), .SRC_W(280), .SRC_H(192),
+        .SCALE_X(2), .SCALE_Y(2)
     ) ovl_bypass (
         .clk(clk), .hdmi_x(hdmi_x), .hdmi_y(hdmi_y),
         .scan_x(), .scan_y(), .scan_vblank(),
@@ -131,15 +133,16 @@ module tb_a2fpga_hdmi_overlay;
         .video_active_o(byp_active),
         .video_r_o(byp_r), .video_g_o(byp_g), .video_b_o(byp_b));
 
-    /* Brief-mentioned 160x96 profile geometry/palette/bypass instance */
+    /* Legacy 160x96 / 4x4 profile geometry/palette/bypass instance */
     reg  [9:0] hx160 = 10'd0, hy160 = 10'd0;
-    wire [7:0] sx160;
-    wire [6:0] sy160;
+    wire [8:0] sx160;
+    wire [7:0] sy160;
     wire       vb160;
     wire [7:0] r160, g160, b160;
     wire       a160;
     a2fpga_hdmi_overlay #(
-        .ENABLE_RASTER(1), .SRC_W(160), .SRC_H(96)
+        .ENABLE_RASTER(1), .SRC_W(160), .SRC_H(96),
+        .SCALE_X(4), .SCALE_Y(4)
     ) ovl_160 (
         .clk(clk), .hdmi_x(hx160), .hdmi_y(hy160),
         .scan_x(sx160), .scan_y(sy160), .scan_vblank(vb160),
@@ -149,6 +152,27 @@ module tb_a2fpga_hdmi_overlay;
         .video_r_i(8'h01), .video_g_i(8'h02), .video_b_i(8'h03),
         .video_active_o(a160),
         .video_r_o(r160), .video_g_o(g160), .video_b_o(b160));
+
+    /* Future shared-pool modes geometry proof: 140x192 2-bpp 4x2 and
+     * 160x120 4-bpp 4x4 reuse per-axis scanout scaling. */
+    reg  [9:0] hx140 = 10'd0, hy140 = 10'd0;
+    wire [8:0] sx140;
+    wire [7:0] sy140;
+    wire       vb140;
+    wire [7:0] r140, g140, b140;
+    wire       a140;
+    a2fpga_hdmi_overlay #(
+        .ENABLE_RASTER(1), .SRC_W(140), .SRC_H(192),
+        .SCALE_X(4), .SCALE_Y(2)
+    ) ovl_140 (
+        .clk(clk), .hdmi_x(hx140), .hdmi_y(hy140),
+        .scan_x(sx140), .scan_y(sy140), .scan_vblank(vb140),
+        .raster_active(1'b1), .raster_pixel(1'b1),
+        .raster_color(4'hF),
+        .video_active_i(1'b1),
+        .video_r_i(8'h01), .video_g_i(8'h02), .video_b_i(8'h03),
+        .video_active_o(a140),
+        .video_r_o(r140), .video_g_o(g140), .video_b_o(b140));
 
     integer fails = 0;
     integer cyc = 0;
@@ -286,19 +310,23 @@ module tb_a2fpga_hdmi_overlay;
         end
     endtask
 
-    task start_line(input [7:0] x0, input [7:0] y0,
-                    input [7:0] x1, input [7:0] y1,
+    task start_line(input [8:0] x0, input [7:0] y0,
+                    input [8:0] x1, input [7:0] y1,
                     input [7:0] color);
+        reg [7:0] ctrl;
         begin
-            wr(4'h4, x0); wr(4'h5, y0);
-            wr(4'h6, x1); wr(4'h7, y1);
+            wr(4'h4, x0[7:0]); wr(4'h5, y0);
+            wr(4'h6, x1[7:0]); wr(4'h7, y1);
             wr(4'h8, color);
-            wr(4'h0, 8'h0A);            /* DRAW_LINE | keep OVERLAY_ENABLE */
+            ctrl = 8'h0A;               /* DRAW_LINE | keep OVERLAY_ENABLE */
+            if (x0[8]) ctrl = ctrl | 8'h10;
+            if (x1[8]) ctrl = ctrl | 8'h20;
+            wr(4'h0, ctrl);
         end
     endtask
 
-    task line(input [7:0] x0, input [7:0] y0,
-              input [7:0] x1, input [7:0] y1,
+    task line(input [8:0] x0, input [7:0] y0,
+              input [8:0] x1, input [7:0] y1,
               input [7:0] color);
         begin
             start_line(x0, y0, x1, y1, color);
@@ -329,13 +357,14 @@ module tb_a2fpga_hdmi_overlay;
         end
     endtask
 
-    task hdmi_guest_pixel(input [7:0] gx, input [7:0] gy,
+    task hdmi_guest_pixel(input [8:0] gx, input [7:0] gy,
                           output o_active, output o_ov_active,
                           output o_ov_pixel, output [3:0] o_ov_color,
                           output [7:0] o_r, output [7:0] o_g, output [7:0] o_b);
         begin
-            hdmi_sample(10'd104 + {gx, 2'b00},
-                        {1'b0, gy[6:0], 2'b00},
+            /* Config 2: 2x2 at x=80..639, y=48..431 (560x384 exact). */
+            hdmi_sample(10'd80 + ({1'b0, gx} << 1),
+                        10'd48 + ({2'b0, gy} << 1),
                         o_active, o_ov_active, o_ov_pixel, o_ov_color,
                         o_r, o_g, o_b);
         end
@@ -502,7 +531,7 @@ module tb_a2fpga_hdmi_overlay;
     /* ------------------------------------------------------------------ */
     /* Full-HDMI-frame validation of a dumped guest frame                 */
     /* ------------------------------------------------------------------ */
-    reg frame_bits [0:15359];
+    reg frame_bits [0:53759];
 
     task verify_full_hdmi_frame;
         integer hx, hy, gx, gy, inwin;
@@ -514,12 +543,12 @@ module tb_a2fpga_hdmi_overlay;
         begin
             for (hy = 0; hy < 480; hy = hy + 1)
                 for (hx = 0; hx < 720; hx = hx + 1) begin
-                    inwin = (hx >= 104) && (hx < 616) &&
-                            (hy >= 0) && (hy < 480);
+                    inwin = (hx >= 80) && (hx < 640) &&
+                            (hy >= 48) && (hy < 432);
                     if (inwin) begin
-                        gx = (hx - 104) >> 2;
-                        gy = hy >> 2;
-                        exppix = frame_bits[gy * 128 + gx];
+                        gx = (hx - 80) >> 1;
+                        gy = (hy - 48) >> 1;
+                        exppix = frame_bits[gy * 280 + gx];
                         if (exppix) begin
                             er = 8'hF0; eg = 8'hF0; eb = 8'hF0;
                         end else begin
@@ -556,7 +585,7 @@ module tb_a2fpga_hdmi_overlay;
     /* ------------------------------------------------------------------ */
     /* Program / scratch state                                            */
     /* ------------------------------------------------------------------ */
-    reg [47:0] prog [0:2047];
+    reg [63:0] prog [0:2047];
     integer pc, i, x, y, fd, mark_start [0:3], lit, frame_count, lit_total;
     reg [8*256-1:0] progf, dumpf;
     reg [7:0] d, b0, b1, b2, b3, b4, b5, b6, b7;
@@ -582,8 +611,8 @@ module tb_a2fpga_hdmi_overlay;
         if (!$value$plusargs("dump=%s", dumpf)) begin
             $display("TB_HDMI_OVERLAY FAIL missing +dump"); $finish;
         end
-        for (i = 0; i < 2048; i = i + 1) prog[i] = 48'h0;
-        for (i = 0; i < 15360; i = i + 1) frame_bits[i] = 1'b0;
+        for (i = 0; i < 2048; i = i + 1) prog[i] = 64'h0;
+        for (i = 0; i < 53760; i = i + 1) frame_bits[i] = 1'b0;
         for (i = 0; i < 256; i = i + 1) begin
             mb4_reg[i] = 8'h00;
             mb4_exp[i] = 8'h00;
@@ -623,6 +652,19 @@ module tb_a2fpga_hdmi_overlay;
         rd(4'h2, d, oe); check(d == 8'h52 && oe, "raster ID 0x52");
         rd(4'h3, d, oe); check(d == 8'h07 && oe, "raster CAPS 0x07");
         rd(4'h0, d, oe); check(d == 8'h00, "reset CTRL overlay off");
+        rd(4'hB, d, oe); check(d == 8'h02 && oe, "Discovery v2 CAP_ABI=0x02");
+        rd(4'hD, d, oe); check(d == 8'd10 && oe, "Discovery RING_AW=10");
+        wr(4'h9, 8'h02); rd(4'hA, d, oe);
+        check(d == 8'h18 && oe, "Discovery FB_WIDTH_LO=280");
+        wr(4'h9, 8'h03); rd(4'hA, d, oe);
+        check(d == 8'h01 && oe, "Discovery FB_WIDTH_HI=1");
+        wr(4'h9, 8'h04); rd(4'hA, d, oe);
+        check(d == 8'hC0 && oe, "Discovery FB_HEIGHT_LO=192");
+        wr(4'h9, 8'h0D); rd(4'hA, d, oe);
+        check(d == 8'h0F && oe, "Discovery FB_FLAGS=0x0F");
+        wr(4'h9, 8'h0E); rd(4'hA, d, oe);
+        check(d == 8'h24 && oe, "Discovery FB_STRIDE=36");
+        wr(4'h9, 8'h02);
 
         /* ---- runtime overlay disable / enable + all 16 palette colors ----
          * overlay_color is the rasterizer's live palette register, so each
@@ -664,7 +706,7 @@ module tb_a2fpga_hdmi_overlay;
         check(!ovp && rr == base_r, "tear-free: new back pixel invisible");
         wr(4'h0, 8'h0C);                      /* SWAP_ON_VBLANK pending */
         for (i = 0; i < 20; i = i + 1) begin
-            @(negedge clk); hdmi_x = 10'd104 + 10'd160; hdmi_y = 10'd160;
+            @(negedge clk); hdmi_x = 10'd400; hdmi_y = 10'd200;
         end
         hdmi_guest_pixel(8'd40, 8'd40, oa, ova, ovp, ovc, rr, gg, bb);
         check(!ovp && rr == base_r && gg == base_g && bb == base_b,
@@ -673,6 +715,20 @@ module tb_a2fpga_hdmi_overlay;
         hdmi_guest_pixel(8'd40, 8'd40, oa, ova, ovp, ovc, rr, gg, bb);
         check(ovp && rr == 8'hF0 && gg == 8'hF0 && bb == 8'hF0,
               "tear-free: swap at scan_vblank shows new frame");
+
+        /* ---- 9-bit X / 192-high overlay edge through 2x2 HDMI ---- */
+        wr(4'h0, 8'h09); wait_idle;           /* clear back */
+        line(9'd279, 8'd191, 9'd279, 8'd191, 8'hF1);
+        wr(4'h0, 8'h0C); hdmi_vblank_pulse;
+        hdmi_guest_pixel(9'd279, 8'd191, oa, ova, ovp, ovc, rr, gg, bb);
+        check(oa && ova && ovp && rr == 8'hF0 && gg == 8'hF0 && bb == 8'hF0,
+              "HDMI 2x2: corner (279,191) lit at x=638,y=430");
+        hdmi_guest_pixel(9'd278, 8'd191, oa, ova, ovp, ovc, rr, gg, bb);
+        check(oa && ova && !ovp && rr == base_r && gg == base_g && bb == base_b,
+              "HDMI 2x2: neighbor (278,191) dark");
+        hdmi_sample(10'd640, 10'd430, oa, ova, ovp, ovc, rr, gg, bb);
+        check(oa && rr == base_r && gg == base_g && bb == base_b,
+              "HDMI 2x2: x=640 right of window is base passthrough");
 
         /* ---- configure tap Bank 0 + proactive Bank 1 ---- */
         twr(4'h0, 8'h04);                     /* tap RING_RESET */
@@ -695,9 +751,9 @@ module tb_a2fpga_hdmi_overlay;
         pwr(8'h03, 8'h01);                    /* ARM */
         prd(8'h04, d); check(d == 8'h03, "proactive armed");
 
-        /* Interleave 64 raw bus samples while a 128-pixel DRAW_LINE is
+        /* Interleave 64 raw bus samples while a 280-pixel DRAW_LINE is
          * BUSY in the rasterizer (proves simultaneous Bank 0/1/2 + MB4). */
-        start_line(8'd0, 8'd80, 8'd127, 8'd80, 8'hF1);
+        start_line(9'd0, 8'd80, 9'd279, 8'd80, 8'hF1);
         check(raster_busy, "long line started");
         pump_samples(64);
         check(samples_while_busy >= 50, "raw samples landed while BUSY");
@@ -708,9 +764,9 @@ module tb_a2fpga_hdmi_overlay;
         base_active = 1'b1; base_r = 8'h12; base_g = 8'h34; base_b = 8'h56;
         fd = $fopen(dumpf, "w");
         pc = 0; frame_count = 0; lit_total = 0; prog_ops = 0;
-        while (prog[pc][47:40] != 8'h00 && pc < 2048) begin
+        while (prog[pc][63:56] != 8'h00 && pc < 2048) begin
             prog_ops = prog_ops + 1;
-            case (prog[pc][47:40])
+            case (prog[pc][63:56])
                 8'h01: begin
                     wr(4'h0, 8'h09);
                     pump_samples(1);
@@ -719,9 +775,11 @@ module tb_a2fpga_hdmi_overlay;
                 8'h02: begin
                     /* Preserve reference bit (color[0]) while selecting
                      * palette 0xF (white) so HDMI RGB proves lit pixels. */
-                    start_line(prog[pc][39:32], prog[pc][31:24],
-                               prog[pc][23:16], prog[pc][15:8],
-                               {4'hF, 3'b000, prog[pc][0]});
+                    start_line({prog[pc][8], prog[pc][55:48]},
+                               prog[pc][47:40],
+                               {prog[pc][9], prog[pc][39:32]},
+                               prog[pc][31:24],
+                               {4'hF, 3'b000, prog[pc][16]});
                     pump_samples(1);      /* overlaps BUSY where possible */
                     wait_idle;
                 end
@@ -734,23 +792,23 @@ module tb_a2fpga_hdmi_overlay;
                 end
                 8'h04: begin
                     lit = 0;
-                    for (y = 0; y < 120; y = y + 1) begin
-                        for (x = 0; x < 128; x = x + 1) begin
-                            hdmi_guest_pixel(x[7:0], y[7:0],
+                    for (y = 0; y < 192; y = y + 1) begin
+                        for (x = 0; x < 280; x = x + 1) begin
+                            hdmi_guest_pixel(x[8:0], y[7:0],
                                              oa, ova, ovp, ovc, rr, gg, bb);
                             /* Determine wireframe bit from HDMI output */
                             if (rr == 8'hF0 && gg == 8'hF0 && bb == 8'hF0) begin
-                                frame_bits[y * 128 + x] = 1'b1;
+                                frame_bits[y * 280 + x] = 1'b1;
                                 lit = lit + 1;
                                 check(ovp && ova, "dump: lit pixel overlay bit");
                             end else begin
-                                frame_bits[y * 128 + x] = 1'b0;
+                                frame_bits[y * 280 + x] = 1'b0;
                                 check(rr == base_r && gg == base_g &&
                                       bb == base_b,
                                       "dump: dark pixel base passthrough");
                                 check(!ovp && ova, "dump: dark overlay active/0");
                             end
-                            $fwrite(fd, "%0d", frame_bits[y * 128 + x]);
+                            $fwrite(fd, "%0d", frame_bits[y * 280 + x]);
                         end
                         $fwrite(fd, "\n");
                     end
@@ -760,9 +818,9 @@ module tb_a2fpga_hdmi_overlay;
                     frame_count = frame_count + 1;
                     pump_samples(1);
                 end
-                8'h05: mark_start[prog[pc][39:32]] = busy_cyc;
+                8'h05: mark_start[prog[pc][55:48]] = busy_cyc;
                 8'h06: begin
-                    case (prog[pc][39:32])
+                    case (prog[pc][55:48])
                         8'd0: $display("clear_cycles=%0d",
                                        busy_cyc - mark_start[0]);
                         8'd1: $display("cube_12_edges_cycles=%0d",
@@ -814,23 +872,24 @@ module tb_a2fpga_hdmi_overlay;
         end
         check(mismatch == 0, "MB4 shadow zero corruption");
 
-        /* ---- passive tap 512-record wrap + overflow checks ---- */
-        check(tap_ring_count == 10'd512, "tap ring_count capped at 512");
-        check(tap_overflow_count == 32'd88, "tap overflow_count 88 evictions");
-        check(tap_overflow_sticky == 1'b1, "tap overflow sticky set");
-        check(tap_ring_head == 9'd88, "tap ring_head wrapped to 88");
+        /* ---- passive tap RING_AW=10: 600 records fit, no overflow ---- */
+        check(tap_ring_count == 11'd600, "tap RING_AW=10 ring_count 600/1024");
+        check(tap_overflow_count == 32'd0, "tap overflow_count 0");
+        check(tap_overflow_sticky == 1'b0, "tap overflow sticky 0");
+        check(tap_ring_head == 10'd0, "tap ring_head 0 (no eviction)");
         trd(4'h1, d);
-        check(d[0] && d[1] && d[2] && d[3], "tap STATUS armed/overflow/evicted/full");
-        /* Drain oldest survivor: logical record 0 == sample stream #88 */
-        ta = sample_addr(88);
-        td = sample_data(88);
-        tf = sample_flags(88);
+        check(d[0] && !d[1] && !d[2] && !d[3],
+              "tap STATUS armed, no overflow/eviction, not full");
+        /* Drain oldest survivor: logical record 0 == sample stream #0 */
+        ta = sample_addr(0);
+        td = sample_data(0);
+        tf = sample_flags(0);
         twr(4'hE, 8'h80);                     /* start drain at logical 0 */
         trd(4'hF, b0); trd(4'hF, b1); trd(4'hF, b2); trd(4'hF, b3);
         trd(4'hF, b4); trd(4'hF, b5); trd(4'hF, b6); trd(4'hF, b7);
-        check(b4 == ta[7:0] && b5 == ta[15:8], "tap wrapped oldest addr");
-        check(b6 == td, "tap wrapped oldest data");
-        check(b7 == tf, "tap wrapped oldest flags");
+        check(b4 == ta[7:0] && b5 == ta[15:8], "tap oldest addr");
+        check(b6 == td, "tap oldest data");
+        check(b7 == tf, "tap oldest flags");
 
         /* ---- proactive predictor state during frames ---- */
         check(pro_status == 8'h07, "proactive status clean/valid (0x07)");
@@ -853,10 +912,10 @@ module tb_a2fpga_hdmi_overlay;
 
         /* ---- 160x96 overlay profile geometry / palette / passthrough ---- */
         @(negedge clk); hx160 = 10'd40; hy160 = 10'd48;
-        #1; check(sx160 == 8'd0 && sy160 == 7'd0 && !vb160,
+        #1; check(sx160 == 9'd0 && sy160 == 8'd0 && !vb160,
                   "160x96: window origin map");
         @(negedge clk); hx160 = 10'd679; hy160 = 10'd431;
-        #1; check(sx160 == 8'd159 && sy160 == 7'd95, "160x96: window max map");
+        #1; check(sx160 == 9'd159 && sy160 == 8'd95, "160x96: window max map");
         @(negedge clk); hx160 = 10'd0; hy160 = 10'd480;
         #1; check(vb160 == 1'b1, "160x96: vblank at y=480");
         @(negedge clk); hx160 = 10'd40; hy160 = 10'd48;
@@ -880,9 +939,24 @@ module tb_a2fpga_hdmi_overlay;
         check(r160 == 8'h01 && g160 == 8'h02 && b160 == 8'h03,
               "160x96: bottom border passthrough");
 
+        /* ---- 140x192 / 4x2 future shared-pool mode geometry ---- */
+        @(negedge clk); hx140 = 10'd80; hy140 = 10'd48;
+        #1; check(sx140 == 9'd0 && sy140 == 8'd0 && !vb140,
+                  "140x192 4x2: window origin map");
+        @(negedge clk); hx140 = 10'd639; hy140 = 10'd431;
+        #1; check(sx140 == 9'd139 && sy140 == 8'd191, "140x192 4x2: window max map");
+        @(negedge clk); hx140 = 10'd79; hy140 = 10'd48;
+        @(negedge clk); @(negedge clk);
+        check(r140 == 8'h01 && g140 == 8'h02 && b140 == 8'h03,
+              "140x192 4x2: left border passthrough");
+        @(negedge clk); hx140 = 10'd80; hy140 = 10'd48;
+        @(negedge clk); @(negedge clk);
+        check(a140 && r140 == 8'hF0 && g140 == 8'hF0 && b140 == 8'hF0,
+              "140x192 4x2: lit white inside window");
+
         if (fails == 0)
-            $display("TB_HDMI_OVERLAY PASS ops=%0d pixels=46080 frames=%0d tap_count=%0d tap_overflow=%0d tap_head=%0d pro_hits=%0d pro_range=%0d pro_crc=%08x mb4_writes=%0d busy_samples=%0d",
-                     prog_ops, frame_count, tap_ring_count,
+            $display("TB_HDMI_OVERLAY PASS ops=%0d pixels=161280 frames=%0d tap_count=%0d tap_overflow=%0d tap_head=%0d pro_hits=%0d pro_range=%0d pro_crc=%08x mb4_writes=%0d busy_samples=%0d",
+                     prog_ops, frame_count * 280 * 192, tap_ring_count,
                      tap_overflow_count, tap_ring_head, pro_hits,
                      pro_range, pro_crc, mb4_wr_count,
                      samples_while_busy);

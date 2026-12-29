@@ -31,16 +31,21 @@
  *      offsets 0x0-0xB and 0xF are unmapped and fail closed (read
  *      0x00, no response, writes ignored).
  *
- *   bank 2  `$C0C0-$C0C8` = the A2-4116 rasterizer native map
+ *   bank 2  `$C0C0-$C0CE` = A2-4116 rasterizer + A2-4210 Discovery v2
  *      `$C0C0 CTRL`, `$C0C1 STATUS`, `$C0C2 ID=0x52`, `$C0C3 CAPS=0x07`,
- *      `$C0C4-$C0C7 X0/Y0/X1/Y1`, `$C0C8 COLOR`; offsets 0x9-0xF are
- *      unmapped in the raster page and fail closed (read 0, no response).
- *      Bank 2 is enabled by default (`ENABLE_RASTER=1`) and can be
- *      compiled out (`ENABLE_RASTER=0`) for a 100% inert stock bypass
- *      (bank 2 writes ignored, raster not instantiated, scanout outputs
- *      tied low).  Bank switching never resets or stalls an in-progress
- *      raster line; the raster page is selected only while bank==2 so
- *      Bank 0/1 writes can never leak into it.
+ *      `$C0C4-$C0C7 X0/Y0/X1/Y1` (CTRL[5:4] supply X0/X1 bit 8 on
+ *      DRAW_LINE), `$C0C8 COLOR`, `$C0C9 CAP_SEL`, `$C0CA CAP_DATA` (RO),
+ *      `$C0CB CAP_ABI=0x02`, `$C0CC TARGET_CLASS=0x01`,
+ *      `$C0CD RING_AW`, `$C0CE FB_FORMAT=0x01`; 0xF is the shared bank
+ *      register (unmapped in the raster page).  Default FB params are
+ *      Config 2 280x192 1-bpp 36-byte stride, 4 x 2,048 B banks/buffer
+ *      (8 SDPB BSRAMs double-buffered).  Bank 2 is enabled by default
+ *      (`ENABLE_RASTER=1`) and can be compiled out (`ENABLE_RASTER=0`)
+ *      for a 100% inert stock bypass (bank 2 writes ignored, raster not
+ *      instantiated, scanout outputs tied low).  Bank switching never
+ *      resets or stalls an in-progress raster line; the raster page is
+ *      selected only while bank==2 so Bank 0/1 writes can never leak
+ *      into it.
  *
  * Bank writes: `0x01` selects bank 1, `0x02` selects bank 2 (only when
  * `ENABLE_RASTER`), `0x00` selects bank 0, any other value leaves the
@@ -71,7 +76,12 @@
 module a2fpga_coproc_top #(
     parameter RING_AW = 10,       /* 1024 records = 4 BSRAM blocks (8 KiB) */
     parameter [2:0] SLOT = 3'd4,  /* $C080 + (SLOT << 4) */
-    parameter ENABLE_RASTER = 1   /* 0 = hardware bypass: Bank 2 + raster fully inert */
+    parameter ENABLE_RASTER = 1,  /* 0 = hardware bypass: Bank 2 + raster fully inert */
+    parameter integer FB_W = 280,
+    parameter integer FB_H = 192,
+    parameter integer FB_BPP = 1,
+    parameter integer FB_STRIDE = 36,
+    parameter integer FB_BANKS = 4
 ) (
     input  wire        clk,       /* 54 MHz clk_logic */
     input  wire        reset_n,
@@ -111,11 +121,12 @@ module a2fpga_coproc_top #(
     output wire [31:0] pro_drops,
     output wire [4:0]  pro_fifo_len,
 
-    /* Raster scanout interface (exact a2fpga_raster.v port contract).
-     * Independent of the active bank; all outputs are zero when
-     * ENABLE_RASTER=0 or overlay is disabled/reset. */
-    input  wire [6:0]  scan_x,
-    input  wire [6:0]  scan_y,
+    /* Raster scanout interface (exact a2fpga_raster.v port contract,
+     * widened A2-4210: 9-bit X 0..279 / 8-bit Y 0..191).  Independent of
+     * the active bank; all outputs are zero when ENABLE_RASTER=0 or
+     * overlay is disabled/reset. */
+    input  wire [8:0]  scan_x,
+    input  wire [7:0]  scan_y,
     input  wire        scan_vblank,
     output wire        overlay_active,
     output wire        overlay_pixel,
@@ -260,7 +271,15 @@ module a2fpga_coproc_top #(
     /* ------------------------------------------------------------------ */
     generate
         if (ENABLE_RASTER != 0) begin : g_raster
-            a2fpga_raster u_raster (
+            a2fpga_raster #(
+                .FB_W(FB_W),
+                .FB_H(FB_H),
+                .FB_BPP(FB_BPP),
+                .FB_STRIDE(FB_STRIDE),
+                .FB_BANKS(FB_BANKS),
+                .RING_AW(RING_AW),
+                .TARGET_CLASS(1)
+            ) u_raster (
                 .clk(clk),
                 .reset_n(reset_n),
                 .sel(raster_sel),

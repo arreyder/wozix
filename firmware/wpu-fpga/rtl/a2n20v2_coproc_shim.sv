@@ -26,7 +26,10 @@
  *    captures writes and passive bus snooping (65C02 late-phase data is
  *    valid at phi0 falling edge, not at the start of phi0).  Preserves
  *    Bank 0 passive tap (RING_AW=9, 512 records = 2 BSRAM; RING_AW=10,
- *    1,024 records = 4 BSRAM) and Bank 1 proactive predictor (1 BSRAM).
+ *    1,024 records = 4 BSRAM; A2-4210 shipping default is 10) and Bank 1
+ *    proactive predictor (1 BSRAM).  Bank 2 default is A2-4210 Config 2:
+ *    280x192 1-bpp double-buffered, 36-byte stride, 4 x 2,048 B banks per
+ *    buffer = 8 SDPB BSRAMs, with Discovery v2 (CAP_ABI=0x02).
  *    No Apple bus address/data/R/W drive; only the Slot-4 mapped read
  *    response `rd_en_o` / `rdata_o` is returned to top.sv's existing
  *    data_out mux.
@@ -46,10 +49,12 @@
  *  - Taps the pixel-stream Apple video (base RGB + active) on clk_logic_w
  *    and composites the Bank-2 1-bpp overlay via a2fpga_hdmi_overlay
  *    (HDMI hdmi_x/hdmi_y from top.sv's clk_logic raster counters).  The
- *    overlay's 2-clk_logic (1-clk_pixel) pipeline matches a2fpga_raster
- *    scanout; the top.sv hookup advances hdmi_x/hdmi_y by a 1-pixel
- *    lookahead (2 clk_logic cycles) when ENABLE_RASTER=1 so both base
- *    video and overlay land on the current HDMI pixel, then registers the
+ *    Config-2 default maps 280x192 at exact 2x2 scale onto the 560x384
+ *    Apple active window (x=80..639, y=48..431 on 720x480).  The overlay's
+ *    2-clk_logic (1-clk_pixel) pipeline matches a2fpga_raster scanout; the
+ *    top.sv hookup advances hdmi_x/hdmi_y by a 1-pixel lookahead (2
+ *    clk_logic cycles) when ENABLE_RASTER=1 so both base video and
+ *    overlay land on the current HDMI pixel, then registers the
  *    composited pixel before the existing clk_logic->clk_pixel CDC.
  *  - ENABLE_RASTER=0 is a compile-time hardware bypass: Bank 2 is
  *    unselectable, the rasterizer is removed by generate, the overlay is
@@ -64,12 +69,20 @@
 `default_nettype none
 
 module a2n20v2_coproc_shim #(
-    parameter integer RING_AW = 9,
+    parameter integer RING_AW = 10,
     parameter integer ENABLE_RASTER = 1,
-    /* Slice 1/2 rasterizer is 128x120; a2fpga_hdmi_overlay also supports
-     * the brief's 160x96 profile via SRC_W/SRC_H overrides. */
-    parameter integer SRC_W = 128,
-    parameter integer SRC_H = 120
+    /* A2-4210 Config 2 default: 280x192 1-bpp double-buffered, 36-byte
+     * zero-DSP stride, 4 x 2,048 B banks/buffer (8 SDPB BSRAMs), 2x2 HDMI
+     * onto the 560x384 Apple active window.  Overrides preserve the
+     * 128x120/4x4 legacy parameterization and the future shared-pool
+     * 140x192 2-bpp / 160x120 4-bpp profiles. */
+    parameter integer SRC_W = 280,
+    parameter integer SRC_H = 192,
+    parameter integer FB_BPP = 1,
+    parameter integer FB_STRIDE = 36,
+    parameter integer FB_BANKS = 4,
+    parameter integer SCALE_X = 2,
+    parameter integer SCALE_Y = 2
 ) (
     input  wire       clk_logic_w,
     input  wire       reset_n,
@@ -169,12 +182,8 @@ module a2n20v2_coproc_shim #(
     wire [7:0]  coproc_rdata;
     wire        coproc_data_oe;
     wire        ov_scan_vblank;
-    /* SRC_W=128 uses scan_x[6:0]; coproc_top exposes 7-bit scan_x, so
-     * overlay bit 7 is intentionally unused in this profile. */
-    /* verilator lint_off UNUSEDSIGNAL */
-    wire [7:0]  ov_scan_x;
-    /* verilator lint_on UNUSEDSIGNAL */
-    wire [6:0]  ov_scan_y;
+    wire [8:0]  ov_scan_x;
+    wire [7:0]  ov_scan_y;
     wire        ov_active;
     wire        ov_pixel;
     wire [3:0]  ov_color;
@@ -182,7 +191,12 @@ module a2n20v2_coproc_shim #(
     a2fpga_coproc_top #(
         .RING_AW(RING_AW),
         .SLOT(3'd4),
-        .ENABLE_RASTER(ENABLE_RASTER)
+        .ENABLE_RASTER(ENABLE_RASTER),
+        .FB_W(SRC_W),
+        .FB_H(SRC_H),
+        .FB_BPP(FB_BPP),
+        .FB_STRIDE(FB_STRIDE),
+        .FB_BANKS(FB_BANKS)
     ) u_coproc (
         .clk(clk_logic_w),
         .reset_n(reset_n),
@@ -213,8 +227,8 @@ module a2n20v2_coproc_shim #(
         .pro_range(),
         .pro_drops(),
         .pro_fifo_len(),
-        .scan_x(ov_scan_x[6:0]),
-        .scan_y(ov_scan_y[6:0]),
+        .scan_x(ov_scan_x),
+        .scan_y(ov_scan_y),
         .scan_vblank(ov_scan_vblank),
         .overlay_active(ov_active),
         .overlay_pixel(ov_pixel),
@@ -250,7 +264,9 @@ module a2n20v2_coproc_shim #(
     a2fpga_hdmi_overlay #(
         .ENABLE_RASTER(ENABLE_RASTER),
         .SRC_W(SRC_W),
-        .SRC_H(SRC_H)
+        .SRC_H(SRC_H),
+        .SCALE_X(SCALE_X),
+        .SCALE_Y(SCALE_Y)
     ) u_overlay (
         .clk(clk_logic_w),
         .hdmi_x(hdmi_x),

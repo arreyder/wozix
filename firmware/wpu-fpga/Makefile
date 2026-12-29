@@ -429,10 +429,11 @@ coproc-shim-check: $(COPROC_SHIM_RTL) $(COPROC_SHIM_STUB) $(COPROC_SHIM_SRC) $(C
 	grep -q "TB_COPROC_SHIM PASS" build/shim/sim.log
 	@echo "coproc-shim-check: PASS (Verilator lint + zero-legacy-strobe local-edge MMIO/tap/proactive/raster/overlay, 0-cycle bypass)"
 
-# A2-4176 (GitHub #69 Slice 3) integrated coproc_top + HDMI overlay:
-# exact 3-frame 46,080-pixel HDMI wireframe evidence, tap/proactive/MB4
-# coexistence, palette/bypass/160x96 geometry, Verilator lint and
-# Yosys GW2A synth 0 BSRAM/0 DSP.
+# A2-4176/A2-4210 (GitHub #69 Slice 3 + Config 2) integrated coproc_top +
+# HDMI overlay: exact 3-frame 161,280-pixel Config-2 HDMI wireframe
+# evidence (280x192 1-bpp, 2x2 onto the exact 560x384 Apple window,
+# RING_AW=10 tap + proactive + MB4 coexistence), 9-bit X, palette/bypass/
+# 160x96/140x192 geometry, Verilator lint and Yosys GW2A 0 BSRAM/0 DSP.
 hdmi-overlay-check: $(RASTER_RTL) $(RASTER_REF) rtl/a2fpga_hdmi_overlay.v rtl/tb_a2fpga_hdmi_overlay.v coproc-shim-check
 	@command -v iverilog >/dev/null 2>&1 || { echo "hdmi-overlay-check: iverilog not installed (required)" >&2; exit 2; }
 	@[ -n "$(VERILATOR)" ] || { echo "hdmi-overlay-check: verilator not installed (required)" >&2; exit 2; }
@@ -445,10 +446,11 @@ hdmi-overlay-check: $(RASTER_RTL) $(RASTER_REF) rtl/a2fpga_hdmi_overlay.v rtl/tb
 	grep -q "TB_HDMI_OVERLAY PASS" build/raster/a2-4176_hdmi.log
 	./build/raster/raster_ref cmp build/raster/a2-4176_ref.txt build/raster/a2-4176_hdmi_dump.txt build/raster/a2-4176_hdmi_frame
 	"$(VERILATOR)" --lint-only -Wall rtl/a2fpga_hdmi_overlay.v
-	"$(VERILATOR)" --lint-only -Wall -GSRC_W=160 -GSRC_H=96 rtl/a2fpga_hdmi_overlay.v
+	"$(VERILATOR)" --lint-only -Wall -GSRC_W=160 -GSRC_H=96 -GSCALE_X=4 -GSCALE_Y=4 rtl/a2fpga_hdmi_overlay.v
+	"$(VERILATOR)" --lint-only -Wall -GSRC_W=140 -GSRC_H=192 -GSCALE_X=4 -GSCALE_Y=2 rtl/a2fpga_hdmi_overlay.v
 	yosys -Q -p "read_verilog rtl/a2fpga_hdmi_overlay.v; synth_gowin -family gw2a -top a2fpga_hdmi_overlay; stat" > build/raster/a2-4176_overlay_synth.log 2>&1
-	@b=$$(awk '/^3\. Printing statistics/{f=1} f && $$1 ~ /^(DPB|SDPB|DPX9B|SDPX9B|SP|SPX9)$$/ {n+=$$2} END{print n+0}' build/raster/a2-4176_overlay_synth.log); 	 d=$$(awk '/^3\. Printing statistics/{f=1} f && $$1 ~ /^(MULT|MULTALU|MULTADDALU|ALU54D|PADD)$$/ {n+=$$2} END{print n+0}' build/raster/a2-4176_overlay_synth.log); 	 l=$$(awk '/^3\. Printing statistics/{f=1} f && $$1 ~ /^LUT[1-4]$$/ {n+=$$2} END{print n+0}' build/raster/a2-4176_overlay_synth.log); 	 echo "hdmi-overlay-check: yosys bsram=$$b dsp=$$d lut=$$l"; 	 test "$$l" -gt 0 && test "$$b" -eq 0 && test "$$d" -eq 0
-	@echo "hdmi-overlay-check: PASS (46,080/46,080 HDMI pixels, palette/bypass/160x96, tap+proactive+MB4 coexistence, 0 BSRAM/0 DSP)"
+	@b=$$(awk '/Printing statistics/{f=1} f && $$1 ~ /^(DPB|SDPB|DPX9B|SDPX9B|SP|SPX9)$$/ {n+=$$2} END{print n+0}' build/raster/a2-4176_overlay_synth.log); 	 d=$$(awk '/Printing statistics/{f=1} f && $$1 ~ /^(MULT|MULTALU|MULTADDALU|ALU54D|PADD)$$/ {n+=$$2} END{print n+0}' build/raster/a2-4176_overlay_synth.log); 	 l=$$(awk '/Printing statistics/{f=1} f && $$1 ~ /^LUT[1-4]$$/ {n+=$$2} END{print n+0}' build/raster/a2-4176_overlay_synth.log); 	 echo "hdmi-overlay-check: yosys bsram=$$b dsp=$$d lut=$$l"; 	 test "$$l" -gt 0 && test "$$b" -eq 0 && test "$$d" -eq 0
+	@echo "hdmi-overlay-check: PASS (161,280/161,280 HDMI pixels Config 2 280x192, 2x2 exact 560x384 window, palette/bypass/160x96/140x192, RING_AW=10 tap+proactive+MB4 coexistence, 0 BSRAM/0 DSP)"
 
 # A2-4176 (gh#69 Slice 3) RING_AW=9 integrated coproc_top + HDMI
 # overlay 8-seed nextpnr probe gate.  Owner-approved Option 1 (GH #69
@@ -1277,10 +1279,11 @@ build/test_flight_recorder_asan: $(FLIGHT_SRC) $(FLIGHT_HDR) $(TAP_SRC) \
 clean:
 	rm -rf build
 
-# A2-4116 (GitHub #69) Slot-4 wireframe rasterizer Slice 1 (NON-DEPLOYABLE,
-# simulation first): C reference (plain + ASan/UBSan) generates the command
-# program + golden frames, iverilog runs rtl/tb_a2fpga_raster.v, and every
-# pixel of every dumped frame is compared; verilator lint; PPM + SHA-256.
+# A2-4116/A2-4210 (GitHub #69) Slot-4 wireframe rasterizer Config 2
+# (NON-DEPLOYABLE, simulation first): C reference (plain + ASan/UBSan)
+# generates the command program + 280x192 golden frames, iverilog runs
+# rtl/tb_a2fpga_raster.v (Config 2 default + legacy 128x120 parameter check),
+# and every pixel of every dumped frame is compared; verilator lint; PPM.
 RASTER_RTL := rtl/a2fpga_raster.v
 RASTER_TB  := rtl/tb_a2fpga_raster.v
 RASTER_REF := test/raster_ref.c
@@ -1301,24 +1304,35 @@ raster-check: $(RASTER_RTL) $(RASTER_TB) $(RASTER_REF)
 	@if command -v verilator >/dev/null 2>&1; then \
 	  verilator --lint-only -Wall $(RASTER_RTL) && echo "raster-check: verilator lint OK"; \
 	else echo "raster-check: optional verilator lint not run (verilator absent)"; fi
-	@echo "raster-check: PASS"
+	@echo "raster-check: PASS (Config 2 280x192 1-bpp 161,280/161,280 pixels + legacy 128x120 param check)"
 
-# Standalone Yosys GW2A stat gate: <= 2 BSRAM, 0 DSP.  Standalone counts do
-# NOT prove an integrated HDMI + MB4 + tap + rasterizer fit (Slice 2 gate).
+# Standalone Yosys GW2A stat gate (A2-4210): Config 2 default (280x192,
+# 36-byte stride, 4x2,048 B bank split) must infer exactly 8 BSRAM / 0 DSP;
+# the legacy parameter override (128x120, stride 16, 1 bank/buffer,
+# RING_AW=9) must infer exactly 2 BSRAM / 0 DSP.  Standalone counts do NOT
+# prove an integrated HDMI + MB4 + tap + rasterizer fit unless combined
+# with full-card gw_sh synthesis | timing.
 raster-synth: $(RASTER_RTL)
 	@command -v yosys >/dev/null 2>&1 || { echo "raster-synth: yosys not installed -- skipped"; exit 0; }
 	mkdir -p build/raster
 	yosys -p "read_verilog $(RASTER_RTL); synth_gowin -top a2fpga_raster -family gw2a; stat" > build/raster/yosys.log 2>&1
-	@awk '/^3\. Printing statistics/{f=1} f' build/raster/yosys.log | grep -E "^ +(Number of cells|ALU|DFF|LUT|MUX2|DPB|SDPB|DPX9B|SDPX9B|MULT|DSP)"
-	@b=$$(awk '/^3\. Printing statistics/{f=1} f && $$1 ~ /^(DPB|SDPB|DPX9B|SDPX9B|SP|SPX9)$$/ {n+=$$2} END{print n+0}' build/raster/yosys.log); \
-	 d=$$(awk '/^3\. Printing statistics/{f=1} f && $$1 ~ /^(MULT|MULTALU|MULTADDALU|ALU54D|PADD)/ {n+=$$2} END{print n+0}' build/raster/yosys.log); \
-	 echo "raster-synth: bsram=$$b dsp=$$d (standalone; not an integrated-fit proof)"; \
-	 test $$b -le 2 && test $$d -eq 0
+	yosys -p "read_verilog $(RASTER_RTL); chparam -set FB_W 128 -set FB_H 120 -set FB_STRIDE 16 -set FB_BANKS 1 -set RING_AW 9 a2fpga_raster; synth_gowin -top a2fpga_raster -family gw2a; stat" > build/raster/yosys-legacy.log 2>&1
+	@echo "raster-synth: Config 2 (280x192, stride 36, 4 banks/buf):"
+	@awk '/Printing statistics/{f=1} f' build/raster/yosys.log | grep -E "^ +(Number of cells|ALU|DFF|LUT|MUX2|DPB|SDPB|DPX9B|SDPX9B|MULT|DSP)"
+	@echo "raster-synth: legacy params (128x120, stride 16, 1 bank/buf, RING_AW=9):"
+	@awk '/Printing statistics/{f=1} f' build/raster/yosys-legacy.log | grep -E "^ +(Number of cells|ALU|DFF|LUT|MUX2|DPB|SDPB|DPX9B|SDPX9B|MULT|DSP)"
+	@b=$$(awk '/Printing statistics/{f=1} f && $$1 ~ /^(DPB|SDPB|DPX9B|SDPX9B|SP|SPX9)$$/ {n+=$$2} END{print n+0}' build/raster/yosys.log); \
+	 d=$$(awk '/Printing statistics/{f=1} f && $$1 ~ /^(MULT|MULTALU|MULTADDALU|ALU54D|PADD)/ {n+=$$2} END{print n+0}' build/raster/yosys.log); \
+	 lb=$$(awk '/Printing statistics/{f=1} f && $$1 ~ /^(DPB|SDPB|DPX9B|SDPX9B|SP|SPX9)$$/ {n+=$$2} END{print n+0}' build/raster/yosys-legacy.log); \
+	 ld=$$(awk '/Printing statistics/{f=1} f && $$1 ~ /^(MULT|MULTALU|MULTADDALU|ALU54D|PADD)/ {n+=$$2} END{print n+0}' build/raster/yosys-legacy.log); \
+	 echo "raster-synth: config2 bsram=$$b dsp=$$d legacy bsram=$$lb dsp=$$ld (standalone; not an integrated-fit proof)"; \
+	 test "$$b" -eq 8 && test "$$d" -eq 0 && test "$$lb" -eq 2 && test "$$ld" -eq 0
 
-# A2-4138 (GitHub #69 Slice 2) integrated Bank-2 rasterizer testbench:
-# runs the exact A2-4116 raster_ref 3-frame / 46,080-pixel program through
-# the unified coproc top via bank-select writes (0xCF <- 0x02), verifying
-# bank-2 decode + scanout are bit-exact in the integrated wrapper.
+# A2-4138/A2-4210 (GitHub #69 Slice 2) integrated Bank-2 rasterizer
+# testbench: runs the exact raster_ref 3-frame / 161,280-pixel Config 2
+# (280x192) program through the unified coproc top via bank-select writes
+# (0xCF <- 0x02), verifying Bank-2 decode, Discovery v2, 9-bit X and
+# scanout are bit-exact in the integrated wrapper.
 coproc-bank2-check: $(RASTER_RTL) $(RASTER_REF) rtl/a2fpga_coproc_top.v rtl/tb_a2fpga_coproc_bank2.v
 	@command -v iverilog >/dev/null 2>&1 || { echo "coproc-bank2-check: iverilog not installed (required)" >&2; exit 2; }
 	mkdir -p build/raster
@@ -1328,4 +1342,4 @@ coproc-bank2-check: $(RASTER_RTL) $(RASTER_REF) rtl/a2fpga_coproc_top.v rtl/tb_a
 	vvp -n build/raster/coproc_bank2.vvp +prog=build/raster/coproc_prog.hex +dump=build/raster/coproc_rtl.txt | tee build/raster/coproc_bank2.log | grep -v WARNING
 	grep -q "TB_COPROC_BANK2 PASS" build/raster/coproc_bank2.log
 	./build/raster/raster_ref cmp build/raster/coproc_ref.txt build/raster/coproc_rtl.txt build/raster/coproc_frame
-	@echo "coproc-bank2-check: PASS (integrated Bank-2 46,080/46,080 pixels bit-exact)"
+	@echo "coproc-bank2-check: PASS (integrated Bank-2 Config 2 280x192 161,280/161,280 pixels bit-exact)"

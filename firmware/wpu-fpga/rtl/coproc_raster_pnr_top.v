@@ -39,8 +39,8 @@ module coproc_raster_pnr_top #(
     wire        a2_irq  = lfsr[27];
     wire        a2_res  = lfsr[28];
     wire        a2_smp  = lfsr[29];
-    wire [6:0]  scan_x  = lfsr[6:0] ^ lfsr[15:9];
-    wire [6:0]  scan_y  = lfsr[22:16] ^ lfsr[30:24];
+    wire [8:0]  scan_x  = {2'b00, (lfsr[6:0] ^ lfsr[15:9])};
+    wire [7:0]  scan_y  = {1'b0, (lfsr[22:16] ^ lfsr[30:24])};
     wire        scan_vblank = lfsr[4];
 
     wire [7:0]  rdata;
@@ -61,7 +61,13 @@ module coproc_raster_pnr_top #(
     a2fpga_coproc_top #(
         .RING_AW(RING_AW),
         .SLOT(3'd4),
-        .ENABLE_RASTER(ENABLE_RASTER)
+        .ENABLE_RASTER(ENABLE_RASTER),
+        /* Preserve the A2-4138 128x120/2-BSRAM legacy standalone probe
+         * baseline; Config 2 is qualified by the full-card harness. */
+        .FB_W(128),
+        .FB_H(120),
+        .FB_STRIDE(16),
+        .FB_BANKS(1)
     ) u_top (
         .clk(clk), .reset_n(reset_n),
         .sel(sel), .off(sel_off), .we(we), .wdata(wdata), .rdata(rdata),

@@ -10,8 +10,10 @@
  *  - Slot-4 MMIO reads launch on the local phi0 falling/rising edge and
  *    hold through the high phase, and writes latch on the local falling
  *    edge with late-phase data (never stale phase-1 data).
- *  - Passive tap sampling (.a2_sample), proactive prediction (Bank 1),
- *    and the Bank-2 rasterizer + HDMI overlay all remain functional.
+ *  - Passive tap sampling (.a2_sample, RING_AW=10), proactive prediction
+ *    (Bank 1), and the Bank-2 A2-4210 Config 2 rasterizer (280x192 1-bpp,
+ *    Discovery v2 CAP_ABI=0x02, 9-bit X via CTRL[5:4]) + 2x2 HDMI overlay
+ *    onto the 560x384 Apple window all remain functional.
  *  - a2fpga_hdmi_overlay ENABLE_RASTER=0 remains a 0-cycle combinational
  *    bypass.
  *
@@ -47,10 +49,15 @@ module tb_a2n20v2_coproc_shim;
     wire       mb_irq_n_o;
 
     a2n20v2_coproc_shim #(
-        .RING_AW(9),
+        .RING_AW(10),
         .ENABLE_RASTER(1),
-        .SRC_W(128),
-        .SRC_H(120)
+        .SRC_W(280),
+        .SRC_H(192),
+        .FB_BPP(1),
+        .FB_STRIDE(36),
+        .FB_BANKS(4),
+        .SCALE_X(2),
+        .SCALE_Y(2)
     ) dut (
         .clk_logic_w(clk),
         .reset_n(reset_n),
@@ -84,8 +91,10 @@ module tb_a2n20v2_coproc_shim;
 
     a2fpga_hdmi_overlay #(
         .ENABLE_RASTER(0),
-        .SRC_W(128),
-        .SRC_H(120)
+        .SRC_W(280),
+        .SRC_H(192),
+        .SCALE_X(2),
+        .SCALE_Y(2)
     ) u_bypass (
         .clk(clk),
         .hdmi_x(hdmi_x),
@@ -413,17 +422,41 @@ module tb_a2n20v2_coproc_shim;
         check(oe === 1'b1 && d === 8'h52, "bank2 raster ID via local edges");
         bus_read(16'hC0C3, d, oe);
         check(oe === 1'b1 && d === 8'h07, "bank2 raster CAPS via local edges");
+        bus_read(16'hC0CB, d, oe);
+        check(oe === 1'b1 && d === 8'h02, "bank2 Discovery CAP_ABI=0x02");
+        bus_read(16'hC0CD, d, oe);
+        check(oe === 1'b1 && d === 8'd10, "bank2 Discovery RING_AW=10");
+        bus_read(16'hC0CE, d, oe);
+        check(oe === 1'b1 && d === 8'h01, "bank2 Discovery FB_FORMAT=1bpp");
+        bus_write(16'hC0C9, 8'h00, 8'h02);      /* CAP_SEL = FB_WIDTH_LO */
+        bus_read(16'hC0CA, d, oe);
+        check(oe === 1'b1 && d === 8'h18, "bank2 Discovery FB_W_LO=280 (0x118)");
+        bus_write(16'hC0C9, 8'h00, 8'h03);      /* CAP_SEL = FB_WIDTH_HI */
+        bus_read(16'hC0CA, d, oe);
+        check(oe === 1'b1 && d === 8'h01, "bank2 Discovery FB_W_HI=1");
+        bus_write(16'hC0C9, 8'h00, 8'h04);      /* CAP_SEL = FB_HEIGHT_LO */
+        bus_read(16'hC0CA, d, oe);
+        check(oe === 1'b1 && d === 8'hC0, "bank2 Discovery FB_H_LO=192");
+        bus_write(16'hC0C9, 8'h00, 8'h0E);      /* CAP_SEL = FB_STRIDE_LO */
+        bus_read(16'hC0CA, d, oe);
+        check(oe === 1'b1 && d === 8'h24, "bank2 Discovery FB_STRIDE=36");
+        bus_write(16'hC0C9, 8'h00, 8'h0D);      /* CAP_SEL = FB_FLAGS */
+        bus_read(16'hC0CA, d, oe);
+        check(oe === 1'b1 && d === 8'h0F, "bank2 Discovery FB_FLAGS=0x0F");
+        bus_write(16'hC0C9, 8'h00, 8'h00);
 
         /* Clear back buffer with OVERLAY_ENABLE=1, then wait for IDLE. */
         bus_write(16'hC0C0, 8'h00, 8'h09);
-        repeat (2500) @(posedge clk);
+        repeat (7000) @(posedge clk);
         bus_read(16'hC0C1, st, oe);
         check(oe === 1'b1, "raster STATUS read must answer");
         check(st[0] === 1'b0, "raster CLEAR must complete to IDLE");
         check(st[4] === 1'b1, "raster OVERLAY_ON must be set");
         check(st[5] === 1'b0, "raster CLEAR must not set ERR");
 
-        /* Draw a single lit pixel at guest (40,40), palette F (white). */
+        /* Draw two lit pixels in the back buffer, palette F (white):
+         * (40,40) and the 9-bit-X/8-bit-Y corner (279,191), exercising
+         * CTRL[4]=X0[8] and CTRL[5]=X1[8]. */
         bus_write(16'hC0C4, 8'h00, 8'h28);
         bus_write(16'hC0C5, 8'h00, 8'h28);
         bus_write(16'hC0C6, 8'h00, 8'h28);
@@ -434,30 +467,60 @@ module tb_a2n20v2_coproc_shim;
         bus_read(16'hC0C1, st, oe);
         check(st[0] === 1'b0 && st[5] === 1'b0,
               "raster 1-pixel DRAW_LINE accepted and idle");
+        bus_write(16'hC0C4, 8'h00, 8'h17);      /* X0 low(279)=0x17 */
+        bus_write(16'hC0C5, 8'h00, 8'hBF);      /* Y0=191 */
+        bus_write(16'hC0C6, 8'h00, 8'h17);      /* X1 low(279) */
+        bus_write(16'hC0C7, 8'h00, 8'hBF);      /* Y1=191 */
+        bus_write(16'hC0C8, 8'h00, 8'hF1);
+        bus_write(16'hC0C0, 8'h00, 8'h3A);      /* DRAW|X0[8]|X1[8]|overlay */
+        repeat (32) @(posedge clk);
+        bus_read(16'hC0C1, st, oe);
+        check(st[0] === 1'b0 && st[5] === 1'b0,
+              "raster 9-bit-X corner DRAW_LINE accepted and idle");
+        /* Out-of-bounds x=280 (high bit) rejected with ERR, no draw. */
+        bus_write(16'hC0C4, 8'h00, 8'h18);
+        bus_write(16'hC0C5, 8'h00, 8'h20);
+        bus_write(16'hC0C6, 8'h00, 8'h20);
+        bus_write(16'hC0C7, 8'h00, 8'h20);
+        bus_write(16'hC0C0, 8'h00, 8'h1A);      /* X0[8]=1 -> x=280 */
+        bus_read(16'hC0C1, st, oe);
+        check(st[5] === 1'b1 && st[0] === 1'b0, "x=280 rejected with ERR");
         /* Request tear-free swap at the next vblank rising edge. */
         bus_write(16'hC0C0, 8'h00, 8'h0C);      /* SWAP_ON_VBLANK | OVERLAY */
         bus_read(16'hC0C1, st, oe);
         check(st[3] === 1'b1, "raster SWAP_PENDING after request");
 
         /* Pulse HDMI vblank (scan_vblank = hdmi_y >= 480), then hold the
-         * guest (40,40) pixel position and wait for raster+overlay pipes. */
+         * guest (40,40) pixel position: Config 2 2x2 window x=80..639,
+         * y=48..431 -> x=80+40*2=160, y=48+40*2=128. */
         @(negedge clk); hdmi_x = 10'd0; hdmi_y = 10'd0;
         repeat (3) @(negedge clk);
         hdmi_y = 10'd480;
         repeat (4) @(negedge clk);
-        hdmi_x = 10'd264; hdmi_y = 10'd160;     /* 104 + 40*4, 40*4 */
+        hdmi_x = 10'd160; hdmi_y = 10'd128;
         repeat (10) @(negedge clk);
         check(video_active_o === 1'b1 &&
               video_r_o === 8'hF0 && video_g_o === 8'hF0 &&
               video_b_o === 8'hF0,
               "raster/overlay composited white pixel at guest (40,40)");
-        /* Outside the 128x120 centered window: delayed base video. */
+        @(negedge clk); hdmi_x = 10'd638; hdmi_y = 10'd430;
+        repeat (10) @(negedge clk);
+        check(video_active_o === 1'b1 &&
+              video_r_o === 8'hF0 && video_g_o === 8'hF0 &&
+              video_b_o === 8'hF0,
+              "Config 2 9-bit-X corner (279,191) at HDMI (638,430)");
+        /* Outside the 560x384 Apple window: delayed base video. */
         @(negedge clk); hdmi_x = 10'd10; hdmi_y = 10'd10;
         repeat (5) @(negedge clk);
         check(video_active_o === video_active_i &&
               video_r_o === video_r_i && video_g_o === video_g_i &&
               video_b_o === video_b_i,
               "raster/overlay passthrough outside guest window");
+        @(negedge clk); hdmi_x = 10'd640; hdmi_y = 10'd430;
+        repeat (5) @(negedge clk);
+        check(video_r_o === video_r_i && video_g_o === video_g_i &&
+              video_b_o === video_b_i,
+              "Config 2 x=640 right border passthrough");
         check_legacy_strobes_zero("end of regression");
 
         /* IRQ pass-through must be unmodified. */

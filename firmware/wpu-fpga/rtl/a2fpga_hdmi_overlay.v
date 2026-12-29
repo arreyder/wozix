@@ -1,6 +1,6 @@
 /*
- * a2fpga_hdmi_overlay.v — A2-4176 (GitHub #69 Slice 3) pure
- * Verilog-2005 HDMI scanout mapper + RGB888 overlay compositor.
+ * a2fpga_hdmi_overlay.v — A2-4176/A2-4210 pure Verilog-2005 HDMI
+ * scanout mapper + RGB888 overlay compositor.
  *
  * ************************************************************************
  * NON-DEPLOYABLE-PROBE.  Design-under-test for the A2N20v2 full-card integration
@@ -9,19 +9,19 @@
  * and separate explicit owner approval.
  * ************************************************************************
  *
- * Maps the 720x480 a2n20v2 HDMI raster coordinates (hdmi_x/hdmi_y in the
- * 54 MHz clk_logic domain) to the coprocessor rasterizer's guest pixel
- * grid, using integer 4x scaling centered in the active window:
+ * Default geometry is A2-4210 Config 2:
+ *   SRC_W x SRC_H = 280 x 192, SCALE_X=2, SCALE_Y=2, DST=720x480
+ *     -> 560 x 384 at x=[80,639], y=[48,431]: exact Apple //e 560x384
+ *        active HDMI window (2x2 integer scale, 0 fractional scaling).
+ *   Previous 128x120 / 4x4 -> 512x480 at x=[104,615], y=[0,479] and
+ *   160x96 / 4x4 -> 640x384 at x=[40,679], y=[48,431] remain available
+ *   through SRC_W/SRC_H/SCALE_X/SCALE_Y parameter overrides.
  *
- *   SRC_W x SRC_H = 128 x 120 (Slice 1/2 rasterizer default)
- *     -> 512 x 480 at x=[104,615], y=[0,479]
- *   SRC_W x SRC_H = 160 x 96 (parameterized profile called out in the
- *     Slice 3 brief)
- *     -> 640 x 384 at x=[40,679], y=[48,431]
- *
- * scan_x[7:0]/scan_y[6:0] are combinational from hdmi_x/hdmi_y (the
- * rasterizer registers them internally: 2 clk latency to
- * overlay_active/overlay_pixel/overlay_color).  With ENABLE_RASTER != 0
+ * Per-axis integer scaling (SCALE_X/SCALE_Y powers of two: 1/2/4/8) is
+ * factored for the shared-pool future 140x192 2-bpp (4x2) and 160x120
+ * 4-bpp (4x4) modes.  scan_x[8:0]/scan_y[7:0] are combinational from
+ * hdmi_x/hdmi_y (the rasterizer registers them internally: 2 clk latency
+ * to overlay_active/overlay_pixel/overlay_color).  With ENABLE_RASTER != 0
  * the base video RGB, active flag and in-window flag are delayed through a
  * matching 2-stage pipeline so the composited output is pixel-aligned with
  * the input:
@@ -51,19 +51,20 @@
 
 module a2fpga_hdmi_overlay #(
     parameter integer ENABLE_RASTER = 1,
-    parameter integer SRC_W = 128,   /* guest raster width  (<= 256) */
-    parameter integer SRC_H = 120,   /* guest raster height (<= 128) */
+    parameter integer SRC_W = 280,   /* guest raster width  (<= 512) */
+    parameter integer SRC_H = 192,   /* guest raster height (<= 256) */
     parameter integer DST_W = 720,   /* HDMI active width */
     parameter integer DST_H = 480,   /* HDMI active height */
-    parameter integer SCALE = 4      /* fixed integer 4x scale */
+    parameter integer SCALE_X = 2,   /* integer X scale (1/2/4/8) */
+    parameter integer SCALE_Y = 2    /* integer Y scale (1/2/4/8) */
 ) (
     input  wire       clk,           /* 54 MHz clk_logic */
 
     input  wire [9:0] hdmi_x,        /* 0..719 active, 720..857 blank */
     input  wire [9:0] hdmi_y,        /* 0..479 active, 480..524 vblank */
 
-    output wire [7:0] scan_x,        /* guest X, 0..SRC_W-1 */
-    output wire [6:0] scan_y,        /* guest Y, 0..SRC_H-1 */
+    output wire [8:0] scan_x,        /* guest X, 0..SRC_W-1 (Config2 0..279) */
+    output wire [7:0] scan_y,        /* guest Y, 0..SRC_H-1 (Config2 0..191) */
     output wire       scan_vblank,   /* active-frame vertical blank */
 
     input  wire       raster_active, /* registered raster overlay_active */
@@ -81,8 +82,8 @@ module a2fpga_hdmi_overlay #(
     output wire [7:0] video_b_o
 );
 
-    localparam integer WIN_W = SRC_W * SCALE;
-    localparam integer WIN_H = SRC_H * SCALE;
+    localparam integer WIN_W = SRC_W * SCALE_X;
+    localparam integer WIN_H = SRC_H * SCALE_Y;
     localparam integer WIN_X0 = (DST_W - WIN_W) / 2;
     localparam integer WIN_Y0 = (DST_H - WIN_H) / 2;
     localparam integer WIN_X1 = WIN_X0 + WIN_W;
@@ -93,9 +94,15 @@ module a2fpga_hdmi_overlay #(
     localparam [9:0] WIN_X1_W = WIN_X1[9:0];
     localparam [9:0] WIN_Y1_W = WIN_Y1[9:0];
     localparam [9:0] DST_H_W  = DST_H[9:0];
+    localparam integer X_SHIFT = (SCALE_X == 8) ? 3 :
+                                 (SCALE_X == 4) ? 2 :
+                                 (SCALE_X == 2) ? 1 : 0;
+    localparam integer Y_SHIFT = (SCALE_Y == 8) ? 3 :
+                                 (SCALE_Y == 4) ? 2 :
+                                 (SCALE_Y == 2) ? 1 : 0;
 
     /* ------------------------------------------------------------------ */
-    /* HDMI -> guest raster scan coordinate mapping (4x integer scale)    */
+    /* HDMI -> guest raster scan coordinate mapping (per-axis integer)    */
     /* ------------------------------------------------------------------ */
     wire win_x = (hdmi_x >= WIN_X0_W) && (hdmi_x < WIN_X1_W);
     wire win_y;
@@ -106,15 +113,17 @@ module a2fpga_hdmi_overlay #(
             assign win_y = (hdmi_y >= WIN_Y0_W) && (hdmi_y < WIN_Y1_W);
         end
     endgenerate
-    /* Only bits [9:2] (or [8:2]) are used after the 4x downscale; the
-     * sub-pixel remainder bits are intentionally discarded by the shift. */
     /* verilator lint_off UNUSEDSIGNAL */
     wire [9:0] rel_x = hdmi_x - WIN_X0_W;
     wire [9:0] rel_y = hdmi_y - WIN_Y0_W;
     /* verilator lint_on UNUSEDSIGNAL */
+    /* verilator lint_off UNUSEDSIGNAL */
+    wire [9:0] scan_x_wide = rel_x >> X_SHIFT;
+    wire [9:0] scan_y_wide = rel_y >> Y_SHIFT;
+    /* verilator lint_on UNUSEDSIGNAL */
 
-    assign scan_x = win_x ? {rel_x[9:2]} : 8'd0;
-    assign scan_y = win_y ? {rel_y[8:2]} : 7'd0;
+    assign scan_x = win_x ? scan_x_wide[8:0] : 9'd0;
+    assign scan_y = win_y ? scan_y_wide[7:0] : 8'd0;
 
     /* Vertical blank for the 720x480 active frame.  HDMI lines 480..524
      * are blanking, so the rising edge of scan_vblank is the tear-free
@@ -156,7 +165,8 @@ module a2fpga_hdmi_overlay #(
             /* verilator lint_off UNUSEDSIGNAL */
             wire unused_bypass_inputs = &{1'b0, clk, raster_active,
                                            raster_pixel, raster_color,
-                                           win_x, win_y, rel_x, rel_y};
+                                           win_x, win_y, rel_x, rel_y,
+                                           scan_x_wide, scan_y_wide};
             /* verilator lint_on UNUSEDSIGNAL */
             assign video_active_o = video_active_i;
             assign video_r_o      = video_r_i;

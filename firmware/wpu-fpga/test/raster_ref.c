@@ -1,5 +1,5 @@
-/* raster_ref.c -- A2-4116 (gh#69) independent C reference for the
- * a2fpga_raster.v Slice-1 wireframe rasterizer.
+/* raster_ref.c -- A2-4116 / A2-4210 independent C reference for the
+ * a2fpga_raster.v Config 2 280x192 1-bpp double-buffered rasterizer.
  *
  *   raster_ref gen PROG.hex REF.txt   write the testbench command program
  *                                     and the reference front-buffer dumps
@@ -8,17 +8,19 @@
  *                                     frame, write OUTPREFIX<N>.ppm, print
  *                                     lit-pixel counts; exit 1 on mismatch
  *
- * Frames: (0) canonical wozcube cube pose projected to 128x120 with
- * apps/maux/wozcube_geom.h, (1) multi-octant / H / V / single-pixel /
- * erase / rejected-out-of-bounds stress, (2) mesh64 (64v/128e) projected
- * with firmware/wpu-runtime wpu_geom_ref.h.  The reference keeps its own
- * framebuffer model (two 128x120 1-bit buffers, back-buffer drawing,
- * swap) and an all-octant integer Bresenham written from the textbook
- * definition, independent of the RTL source.
+ * Frames: (0) canonical wozcube cube pose projected to 280x192 with
+ * apps/maux/wozcube_geom.h, (1) multi-octant / H / V / full-width x=0..279
+ * / full-height y=0..191 / single-pixel / erase / rejected-out-of-bounds
+ * stress (x>=280, y>=192 including CTRL[5:4] 9th-X-bit cases), (2) mesh64
+ * (64v/128e) projected with firmware/wpu-runtime wpu_geom_ref.h.  The
+ * reference keeps its own framebuffer model (two 280x192 1-bit buffers,
+ * back-buffer drawing, swap) and an all-octant integer Bresenham written
+ * from the textbook definition, independent of the RTL source.
  *
- * Program format (one op per line, 6 hex bytes "op a b c d e"):
- *   01 CLEAR   02 LINE x0 y0 x1 y1 color   03 SWAP (wait vblank edge)
- *   04 DUMP front buffer through the scanout port
+ * Program format (one op per line, 8 hex bytes "op a b c d e f g"):
+ *   01 CLEAR   02 LINE9 x0_lo y0 x1_lo y1 color xhi   (xhi b0=X0[8],
+ *              b1=X1[8])   03 SWAP (wait vblank edge)  04 DUMP front
+ *              buffer through the scanout port
  *   05 MARK_BEGIN id   06 MARK_END id      07 EXPECT_ERR   00 END
  */
 #include <stdint.h>
@@ -29,8 +31,8 @@
 #include "../../../apps/maux/wozcube_geom.h"
 #include "../../wpu-runtime/include/wpu_geom_ref.h"
 
-#define W 128
-#define H 120
+#define W 280
+#define H 192
 
 static uint8_t fb[2][H][W];
 static int front;
@@ -38,7 +40,15 @@ static FILE *prog, *ref;
 
 static void op(int o, int a, int b, int c, int d, int e)
 {
-    fprintf(prog, "%02x%02x%02x%02x%02x%02x\n", o, a, b, c, d, e);
+    fprintf(prog, "%02x%02x%02x%02x%02x%02x%02x%02x\n",
+            o, a, b, c, d, e, 0, 0);
+}
+
+static void op_line(int x0, int y0, int x1, int y1, int color)
+{
+    int xhi = ((x0 >> 8) & 1) | (((x1 >> 8) & 1) << 1);
+    fprintf(prog, "%02x%02x%02x%02x%02x%02x%02x%02x\n",
+            2, x0 & 0xFF, y0, x1 & 0xFF, y1, color, xhi, 0);
 }
 
 /* Textbook all-octant integer Bresenham. Returns 0 if rejected. */
@@ -64,7 +74,7 @@ static int line(int x0, int y0, int x1, int y1, int color)
 }
 static void do_line(int x0, int y0, int x1, int y1, int c)
 {
-    op(2, x0, y0, x1, y1, c);
+    op_line(x0, y0, x1, y1, c);
     if (!line(x0, y0, x1, y1, c)) op(7, 0, 0, 0, 0, 0);
 }
 static void do_clear(void) { op(1, 0, 0, 0, 0, 0); memset(fb[!front], 0, sizeof fb[0]); }
@@ -101,30 +111,33 @@ static int gen(const char *pp, const char *rp)
     do_swap(); do_dump();
 
     /* Frame 1: stress -- 8 octants from the centre, H/V/single pixel,
-     * corners, erase, and rejected out-of-bounds lines. */
+     * corners, erase, full-width 9-bit-X lines, and rejected out-of-bounds
+     * lines (including x=280..511 and y=192..255). */
     do_clear();
     {
-        static const int pts[][2] = {{120, 70}, {74, 110}, {54, 110}, {8, 70},
-                                     {8, 50}, {54, 5}, {74, 5}, {120, 50}};
-        for (i = 0; i < 8; i++) do_line(64, 60, pts[i][0], pts[i][1], 1);
-        for (i = 0; i < 8; i++) do_line(pts[i][0], pts[i][1], 64, 60, 1); /* reversed */
+        static const int pts[][2] = {{274, 140}, {174, 184}, {104, 184},
+                                     {8, 140}, {8, 50}, {104, 8},
+                                     {174, 8}, {274, 50}};
+        for (i = 0; i < 8; i++) do_line(140, 96, pts[i][0], pts[i][1], 1);
+        for (i = 0; i < 8; i++) do_line(pts[i][0], pts[i][1], 140, 96, 1);
     }
-    do_line(0, 0, 127, 0, 1);        /* horizontal, full width */
-    do_line(127, 119, 0, 119, 1);    /* horizontal reversed, last row */
-    do_line(0, 0, 0, 119, 1);        /* vertical */
-    do_line(127, 119, 127, 0, 1);    /* vertical reversed */
+    do_line(0, 0, 279, 0, 1);        /* horizontal full width (9-bit X) */
+    do_line(279, 191, 0, 191, 1);    /* horizontal reversed, last row */
+    do_line(0, 0, 0, 191, 1);        /* vertical full height */
+    do_line(279, 191, 279, 0, 1);    /* vertical reversed, x=279 (bit8 set) */
+    do_line(128, 40, 279, 40, 1);    /* high-bit X span x=128..279 */
     do_line(5, 7, 5, 7, 1);          /* single pixel */
-    do_line(0, 119, 127, 0, 1);      /* full diagonal */
-    do_line(10, 60, 118, 60, 0);     /* erase across the star */
-    do_line(3, 120, 40, 40, 1);      /* rejected: y0 = 120 */
-    do_line(3, 40, 40, 127, 1);      /* rejected: y1 = 127 */
-    do_line(128, 40, 40, 40, 1);     /* rejected: x0 = 128 (bit 7, no alias) */
-    do_line(40, 40, 200, 40, 1);     /* rejected: x1 = 200 (bit 7, no alias) */
-    do_line(40, 128, 40, 40, 1);     /* rejected: y0 = 128 (bit 7, no alias) */
-    do_line(40, 40, 40, 246, 1);     /* rejected: y1 = 246 (-10, no alias) */
+    do_line(0, 191, 279, 0, 1);      /* full diagonal */
+    do_line(10, 96, 270, 96, 0);     /* erase across the star */
+    do_line(3, 192, 40, 40, 1);      /* rejected: y0 = 192 */
+    do_line(3, 40, 40, 255, 1);      /* rejected: y1 = 255 */
+    do_line(280, 40, 40, 40, 1);     /* rejected: x0 = 280 (9-bit) */
+    do_line(40, 40, 511, 40, 1);     /* rejected: x1 = 511 (9-bit) */
+    do_line(40, 128, 40, 40, 1);     /* accepted: y0=128 < 192 */
+    do_line(40, 40, 40, 246, 1);     /* rejected: y1 = 246 */
     do_swap(); do_dump();
 
-    /* Frame 2: mesh64 (64 v / 128 e) at 128x120, ax=40 ay=90 az=25. */
+    /* Frame 2: mesh64 (64 v / 128 e) at 280x192, ax=40 ay=90 az=25. */
     wpu_geom_ref_project(wpu_geom_meshes[3].v, 64, 40, 90, 25, W, H, 1, 1, out);
     do_clear();
     op(5, 2, 0, 0, 0, 0);
@@ -143,7 +156,7 @@ static int gen(const char *pp, const char *rp)
 static int cmp(const char *rp, const char *tp, const char *pre)
 {
     FILE *a = fopen(rp, "r"), *b = fopen(tp, "r");
-    char la[256], lb[256];
+    char la[1024], lb[1024];
     int frame = 0, row = 0, bad = 0, lit = 0;
     FILE *ppm = NULL;
     char name[512];

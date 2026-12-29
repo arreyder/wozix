@@ -1,5 +1,6 @@
 #!/bin/sh
-# A2-4176/A2-4196 full-card a2n20v2 gw_sh synthesis/P&R/timing harness wrapper.
+# A2-4176/A2-4196/A2-4210 full-card a2n20v2 gw_sh synthesis/P&R/timing
+# harness wrapper (Config 2 280x192 + RING_AW=10 default for MB4=1).
 set -u
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 FW=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
@@ -19,7 +20,7 @@ if [ -z "${A2FPGA_CORE_DIR:-}" ]; then
 fi
 export A2FPGA_WPU_FPGA_DIR="$FW"
 export A2FPGA_CORE_DIR
-export A2N20V2_GOWIN_WORK=${A2N20V2_GOWIN_WORK:-"$FW/build/a2n20v2-fullcard-ring9"}
+export A2N20V2_GOWIN_WORK=${A2N20V2_GOWIN_WORK:-"$FW/build/a2n20v2-fullcard-cfg2"}
 
 # A2-4196 parameter defaults/validation (Tcl validates independently too).
 A2_MB4_PROFILE=${A2_MB4_PROFILE:-0}

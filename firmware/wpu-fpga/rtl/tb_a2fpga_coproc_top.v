@@ -75,7 +75,8 @@ module tb_a2fpga_coproc_top;
     wire [7:0]  pro_status, pro_errcode;
     wire [31:0] pro_moved, pro_hits, pro_range, pro_drops;
     wire [4:0]  pro_fifo_len;
-    reg  [6:0]  scan_x = 7'd0, scan_y = 7'd0;
+    reg  [8:0]  scan_x = 9'd0;
+    reg  [7:0]  scan_y = 8'd0;
     reg         scan_vblank = 1'b0;
     wire        overlay_active, overlay_pixel;
     wire [3:0]  overlay_color;
@@ -119,7 +120,7 @@ module tb_a2fpga_coproc_top;
         .a2_addr(16'h0000), .a2_data(8'h00), .a2_rw(1'b1),
         .a2_ioselect(1'b0), .a2_devsel(1'b0), .a2_irq(1'b0),
         .a2_res(1'b0), .a2_sample(1'b0),
-        .scan_x(7'd0), .scan_y(7'd0), .scan_vblank(1'b0),
+        .scan_x(9'd0), .scan_y(8'd0), .scan_vblank(1'b0),
         .overlay_active(byp_active), .overlay_pixel(byp_pixel),
         .overlay_color(byp_color), .raster_busy(byp_busy),
         .raster_front_buf(byp_front)
@@ -137,8 +138,8 @@ module tb_a2fpga_coproc_top;
     reg [10:0] snap_ring;
     reg [31:0] snap_ovf;
 
-    /* Slice 2 bank-2 / scanout reference model and helpers */
-    reg [127:0] ref_rows [0:119];
+    /* Slice 2 bank-2 / scanout reference model and helpers (Config 2) */
+    reg [279:0] ref_rows [0:191];
     integer rf_x, rf_y, rf_dx, rf_dy, rf_sx, rf_sy, rf_err, rf_e2;
     integer rf_mism, rf_color_mism, busy_seen;
     reg scan_act, scan_pix;
@@ -218,13 +219,17 @@ module tb_a2fpga_coproc_top;
      * textbook Bresenham reference framebuffer ---- */
     task ref_clear;
         begin
-            for (rf_y = 0; rf_y < 120; rf_y = rf_y + 1)
-                ref_rows[rf_y] = 128'h0;
+            for (rf_y = 0; rf_y < 192; rf_y = rf_y + 1)
+                ref_rows[rf_y] = 280'h0;
         end
     endtask
 
     task ref_draw_line;
-        input [7:0] ax0, ay0, ax1, ay1, acolor;
+        input [8:0] ax0;
+        input [7:0] ay0;
+        input [8:0] ax1;
+        input [7:0] ay1;
+        input [7:0] acolor;
         begin
             rf_dx = (ax1 >= ax0) ? (ax1 - ax0) : (ax0 - ax1);
             rf_dy = (ay1 >= ay0) ? (ay1 - ay0) : (ay0 - ay1);
@@ -270,12 +275,20 @@ module tb_a2fpga_coproc_top;
     endtask
 
     task raster_line_issue;
-        input [7:0] lx0, ly0, lx1, ly1, lcolor;
+        input [8:0] lx0;
+        input [7:0] ly0;
+        input [8:0] lx1;
+        input [7:0] ly1;
+        input [7:0] lcolor;
+        reg [7:0] ctrl;
         begin
-            rwr(4'h4, lx0); rwr(4'h5, ly0);
-            rwr(4'h6, lx1); rwr(4'h7, ly1);
+            rwr(4'h4, lx0[7:0]); rwr(4'h5, ly0);
+            rwr(4'h6, lx1[7:0]); rwr(4'h7, ly1);
             rwr(4'h8, lcolor);
-            rwr(4'h0, 8'h0A);   /* DRAW_LINE | OVERLAY_ENABLE */
+            ctrl = 8'h0A;       /* DRAW_LINE | OVERLAY_ENABLE */
+            if (lx0[8]) ctrl = ctrl | 8'h10;
+            if (lx1[8]) ctrl = ctrl | 8'h20;
+            rwr(4'h0, ctrl);
         end
     endtask
 
@@ -289,7 +302,8 @@ module tb_a2fpga_coproc_top;
     endtask
 
     task scan_pixel;
-        input [6:0] sx, sy;
+        input [8:0] sx;
+        input [7:0] sy;
         output act, pix;
         begin
             @(negedge clk); scan_x = sx; scan_y = sy;
@@ -300,7 +314,8 @@ module tb_a2fpga_coproc_top;
     endtask
 
     task scan_pixel_stable;
-        input [6:0] sx, sy;
+        input [8:0] sx;
+        input [7:0] sy;
         output act, pix;
         begin
             @(negedge clk); scan_x = sx; scan_y = sy;
@@ -494,14 +509,34 @@ module tb_a2fpga_coproc_top;
         card_rd(8'hC2, got); chk(got, 8'h52, 2, "bank 2 selects raster ID");
         chk_oe(1'b1, 2, "bank 2 raster ID read answers");
         card_rd(8'hC3, got); chk(got, 8'h07, 2, "bank 2 raster CAPS");
-        for (i = 9; i < 16; i = i + 1) begin
-            card_rd(8'hC0 + i[7:0], got);
-            if (got !== 8'h00 || last_oe !== 1'b0) begin
-                fails = fails + 1;
-                $display("FAIL: INV2: bank2 unmapped 0x%02x answered (rdata=%02x oe=%b)",
-                         8'hC0 + i, got, last_oe);
-            end
+        /* A2-4210 Bank-2 Discovery v2: 0x9..0xE mapped, 0xF fail-closed */
+        card_rd(8'hCB, got); chk(got, 8'h02, 2, "bank2 CAP_ABI=0x02");
+        chk_oe(1'b1, 2, "bank2 CAP_ABI read answers");
+        card_rd(8'hCC, got); chk(got, 8'h01, 2, "bank2 TARGET_CLASS=0x01");
+        card_rd(8'hCD, got); chk(got, 8'd10, 2, "bank2 RING_AW=10");
+        card_rd(8'hCE, got); chk(got, 8'h01, 2, "bank2 FB_FORMAT=1bpp");
+        card_rd(8'hCF, got);
+        if (got !== 8'h00 || last_oe !== 1'b0) begin
+            fails = fails + 1;
+            $display("FAIL: INV2: bank2 0xF answered (rdata=%02x oe=%b)", got, last_oe);
         end
+        card_rd(8'hC9, got); chk(got, 8'h00, 2, "bank2 CAP_SEL reset 0");
+        card_rd(8'hCA, got); chk(got, 8'h02, 2, "bank2 CAP_DATA[0]=ABI");
+        card_wr(8'hC9, 8'h02); card_rd(8'hCA, got);
+        chk(got, 8'h18, 2, "bank2 FB_WIDTH_LO=280");
+        card_wr(8'hC9, 8'h03); card_rd(8'hCA, got);
+        chk(got, 8'h01, 2, "bank2 FB_WIDTH_HI=1");
+        card_wr(8'hC9, 8'h04); card_rd(8'hCA, got);
+        chk(got, 8'hC0, 2, "bank2 FB_HEIGHT_LO=192");
+        card_wr(8'hC9, 8'h0E); card_rd(8'hCA, got);
+        chk(got, 8'h24, 2, "bank2 FB_STRIDE=36");
+        card_wr(8'hC9, 8'h0D); card_rd(8'hCA, got);
+        chk(got, 8'h0F, 2, "bank2 FB_FLAGS=0x0F");
+        card_wr(8'hCA, 8'hAA); card_rd(8'hCA, got);
+        chk(got, 8'h0F, 2, "bank2 CAP_DATA RO");
+        card_wr(8'hC9, 8'hFF); card_rd(8'hC9, got);
+        chk(got, 8'h0D, 2, "bank2 CAP_SEL out-of-range ignored");
+        card_wr(8'hC9, 8'h00);
         card_wr(8'hCF, 8'h03);
         card_rd(8'hC2, got); chk(got, 8'h52, 2, "invalid bank 0x03 keeps bank 2");
         card_wr(8'hCF, 8'h00);
@@ -775,13 +810,13 @@ module tb_a2fpga_coproc_top;
         rwr(4'h0, 8'h09);                /* CLEAR | OVERLAY_ENABLE */
         raster_wait_idle();
 
-        /* Diagonal line: switch 0->2->0->1->2 mid-DRAW_LINE exactly as an
-         * MB4 audio IRQ / scheduler context switch would. */
-        ref_draw_line(8'd0, 8'd0, 8'd127, 8'd119, 8'hF1);
+        /* Full-width 9-bit-X diagonal: switch 0->2->0->1->2 mid-DRAW_LINE
+         * exactly as an MB4 audio IRQ / scheduler context switch would. */
+        ref_draw_line(9'd0, 8'd0, 9'd279, 8'd191, 8'hF1);
         rwr(4'h4, 8'd0); rwr(4'h5, 8'd0);
-        rwr(4'h6, 8'd127); rwr(4'h7, 8'd119);
+        rwr(4'h6, 8'd23); rwr(4'h7, 8'd191); /* X1=279 -> low 0x17 */
         rwr(4'h8, 8'hF1);
-        rwr(4'h0, 8'h0A);                /* DRAW_LINE into back buffer */
+        rwr(4'h0, 8'h2A);                /* DRAW_LINE | X1[8] | overlay */
         check(raster_busy, "bank2 diagonal draw starts BUSY");
         busy_seen = 0;
         for (i = 0; i < 8; i = i + 1) begin
@@ -819,37 +854,47 @@ module tb_a2fpga_coproc_top;
         prd(8'h0B, got); chk(got, 8'h05, 2, "bank1 IDTAG write preserved");
         rrd(4'h4, got); chk(got, 8'h00, 2, "bank2 X0 latched");
         rrd(4'h5, got); chk(got, 8'h00, 2, "bank2 Y0 latched");
-        rrd(4'h6, got); chk(got, 8'h7F, 2, "bank2 X1 latched");
-        rrd(4'h7, got); chk(got, 8'h77, 2, "bank2 Y1 latched");
+        rrd(4'h6, got); chk(got, 8'h17, 2, "bank2 X1 low latched (279)");
+        rrd(4'h7, got); chk(got, 8'hBF, 2, "bank2 Y1 latched (191)");
         rrd(4'h8, got); chk(got, 8'hF0, 2, "bank2 COLOR readback");
 
-        /* Draw remaining reference lines into back buffer. */
-        ref_draw_line(8'd127, 8'd0, 8'd0, 8'd119, 8'hF1);
-        raster_line_issue(8'd127, 8'd0, 8'd0, 8'd119, 8'hF1);
+        /* Draw remaining reference lines into back buffer (full width and
+         * height, high-bit X, erase, single pixel). */
+        ref_draw_line(9'd279, 8'd0, 9'd0, 8'd191, 8'hF1);
+        raster_line_issue(9'd279, 8'd0, 9'd0, 8'd191, 8'hF1);
         raster_wait_idle();
-        ref_draw_line(8'd64, 8'd60, 8'd120, 8'd70, 8'hF1);
-        raster_line_issue(8'd64, 8'd60, 8'd120, 8'd70, 8'hF1);
+        ref_draw_line(9'd140, 8'd96, 9'd274, 8'd60, 8'hF1);
+        raster_line_issue(9'd140, 8'd96, 9'd274, 8'd60, 8'hF1);
         raster_wait_idle();
-        ref_draw_line(8'd64, 8'd60, 8'd8, 8'd50, 8'hF1);
-        raster_line_issue(8'd64, 8'd60, 8'd8, 8'd50, 8'hF1);
+        ref_draw_line(9'd140, 8'd96, 9'd174, 8'd8, 8'hF1);
+        raster_line_issue(9'd140, 8'd96, 9'd174, 8'd8, 8'hF1);
         raster_wait_idle();
-        ref_draw_line(8'd64, 8'd60, 8'd8, 8'd70, 8'hF1);
-        raster_line_issue(8'd64, 8'd60, 8'd8, 8'd70, 8'hF1);
+        ref_draw_line(9'd140, 8'd96, 9'd8, 8'd50, 8'hF1);
+        raster_line_issue(9'd140, 8'd96, 9'd8, 8'd50, 8'hF1);
         raster_wait_idle();
-        ref_draw_line(8'd64, 8'd60, 8'd54, 8'd5, 8'hF1);
-        raster_line_issue(8'd64, 8'd60, 8'd54, 8'd5, 8'hF1);
+        ref_draw_line(9'd140, 8'd96, 9'd8, 8'd142, 8'hF1);
+        raster_line_issue(9'd140, 8'd96, 9'd8, 8'd142, 8'hF1);
         raster_wait_idle();
-        ref_draw_line(8'd5, 8'd7, 8'd5, 8'd7, 8'hF1);
-        raster_line_issue(8'd5, 8'd7, 8'd5, 8'd7, 8'hF1);
+        ref_draw_line(9'd140, 8'd96, 9'd128, 8'd7, 8'hF1);
+        raster_line_issue(9'd140, 8'd96, 9'd128, 8'd7, 8'hF1);
         raster_wait_idle();
-        ref_draw_line(8'd10, 8'd60, 8'd118, 8'd60, 8'hF0);
-        raster_line_issue(8'd10, 8'd60, 8'd118, 8'd60, 8'hF0);
+        ref_draw_line(9'd279, 8'd191, 9'd279, 8'd191, 8'hF1);
+        raster_line_issue(9'd279, 8'd191, 9'd279, 8'd191, 8'hF1);
         raster_wait_idle();
-        ref_draw_line(8'd0, 8'd0, 8'd127, 8'd0, 8'hF1);
-        raster_line_issue(8'd0, 8'd0, 8'd127, 8'd0, 8'hF1);
+        ref_draw_line(9'd10, 8'd96, 9'd270, 8'd96, 8'hF0);
+        raster_line_issue(9'd10, 8'd96, 9'd270, 8'd96, 8'hF0);
         raster_wait_idle();
+        ref_draw_line(9'd0, 8'd0, 9'd279, 8'd0, 8'hF1);
+        raster_line_issue(9'd0, 8'd0, 9'd279, 8'd0, 8'hF1);
+        raster_wait_idle();
+        /* out-of-bounds rejection: x=280 (high bit), y=192 */
+        rwr(4'h4, 8'h18); rwr(4'h5, 8'd40); rwr(4'h6, 8'd40); rwr(4'h7, 8'd40);
+        rwr(4'h8, 8'hF1); rwr(4'h0, 8'h1A);
+        rrd(4'h1, got); chk(got & 8'h20, 8'h20, 2, "x0=280 rejected (ERR)");
+        rwr(4'h4, 8'd40); rwr(4'h5, 8'd192); rwr(4'h0, 8'h0A);
+        rrd(4'h1, got); chk(got & 8'h20, 8'h20, 2, "y0=192 rejected (ERR)");
 
-        /* Tear-free swap then scan all 15,360 pixels of the frame through
+        /* Tear-free swap then scan all 53,760 pixels of the frame through
          * the top-level scanout contract; every pixel must match the
          * independent reference exactly. */
         rwr(4'h0, 8'h0C);                /* SWAP_ON_VBLANK | OVERLAY_ENABLE */
@@ -857,9 +902,9 @@ module tb_a2fpga_coproc_top;
         check(raster_front_buf == 1'b1, "bank2 swap flips front buffer");
         rf_mism = 0;
         rf_color_mism = 0;
-        for (rf_y = 0; rf_y < 120; rf_y = rf_y + 1) begin
-            for (rf_x = 0; rf_x < 128; rf_x = rf_x + 1) begin
-                scan_pixel(rf_x[6:0], rf_y[6:0], scan_act, scan_pix);
+        for (rf_y = 0; rf_y < 192; rf_y = rf_y + 1) begin
+            for (rf_x = 0; rf_x < 280; rf_x = rf_x + 1) begin
+                scan_pixel(rf_x[8:0], rf_y[7:0], scan_act, scan_pix);
                 if (!scan_act || scan_pix !== ref_rows[rf_y][rf_x]) begin
                     if (rf_mism < 4)
                         $display("FAIL: INV2: scanned pixel mismatch x=%0d y=%0d act=%b pix=%b want=%b",
@@ -875,7 +920,7 @@ module tb_a2fpga_coproc_top;
             $display("FAIL: INV2: bank2 scanout mismatches=%0d color_mismatches=%0d",
                      rf_mism, rf_color_mism);
         end else begin
-            $display("bank2: scanout coherent 15360/15360 pixels bit-exact, color=0xF");
+            $display("bank2: scanout coherent 53760/53760 pixels bit-exact (Config 2 280x192), color=0xF");
         end
 
         /* Concurrent scanout of the front buffer while a back-buffer
@@ -884,15 +929,15 @@ module tb_a2fpga_coproc_top;
         rwr(4'h0, 8'h09);                /* CLEAR back (front unchanged) */
         raster_wait_idle();
         rwr(4'h4, 8'd0); rwr(4'h5, 8'd0);
-        rwr(4'h6, 8'd127); rwr(4'h7, 8'd119);
+        rwr(4'h6, 8'd23); rwr(4'h7, 8'd191);
         rwr(4'h8, 8'hF1);
-        rwr(4'h0, 8'h0A);                /* start back draw while front visible */
+        rwr(4'h0, 8'h2A);                /* start back draw while front visible */
         check(raster_busy, "concurrent back draw BUSY");
         busy_seen = 0;
         for (k = 0; k < 10; k = k + 1) begin
-            rf_x = k * 11;
-            rf_y = k * 9;
-            scan_pixel_stable(rf_x[6:0], rf_y[6:0], scan_act, scan_pix);
+            rf_x = k * 27;
+            rf_y = k * 18;
+            scan_pixel_stable(rf_x[8:0], rf_y[7:0], scan_act, scan_pix);
             if (!scan_act || scan_pix !== ref_rows[rf_y][rf_x]) begin
                 fails = fails + 1;
                 $display("FAIL: INV2: concurrent scan x=%0d y=%0d act=%b pix=%b want=%b",
@@ -916,9 +961,9 @@ module tb_a2fpga_coproc_top;
         raster_wait_idle();
         /* Front frame still bit-exact after concurrent traffic (no swap). */
         rf_mism = 0;
-        for (rf_y = 0; rf_y < 120; rf_y = rf_y + 1) begin
-            for (rf_x = 0; rf_x < 128; rf_x = rf_x + 1) begin
-                scan_pixel(rf_x[6:0], rf_y[6:0], scan_act, scan_pix);
+        for (rf_y = 0; rf_y < 192; rf_y = rf_y + 1) begin
+            for (rf_x = 0; rf_x < 280; rf_x = rf_x + 1) begin
+                scan_pixel(rf_x[8:0], rf_y[7:0], scan_act, scan_pix);
                 if (!scan_act || scan_pix !== ref_rows[rf_y][rf_x])
                     rf_mism = rf_mism + 1;
             end
@@ -927,7 +972,7 @@ module tb_a2fpga_coproc_top;
             fails = fails + 1;
             $display("FAIL: INV2: post-concurrent front frame mismatches=%0d", rf_mism);
         end else begin
-            $display("bank2: concurrent scanout front frame 15360/15360 bit-exact");
+            $display("bank2: concurrent scanout front frame 53760/53760 bit-exact");
         end
 
         /* Bank 0 stock bypass: reset-like bank 0 write sweep must not
@@ -937,7 +982,7 @@ module tb_a2fpga_coproc_top;
         tap_page();
         for (i = 0; i < 9; i = i + 1)
             card_wr(8'hC0 + i[7:0], 8'hFF);
-        scan_x = 7'd0; scan_y = 7'd0; repeat (4) @(posedge clk);
+        scan_x = 9'd0; scan_y = 8'd0; repeat (4) @(posedge clk);
         if (raster_busy !== 1'b0 || raster_front_buf !== 1'b0 ||
             overlay_active !== 1'b0 || overlay_pixel !== 1'b0 ||
             overlay_color !== 4'h0) begin

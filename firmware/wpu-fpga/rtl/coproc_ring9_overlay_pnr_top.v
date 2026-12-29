@@ -78,8 +78,8 @@ module coproc_ring9_overlay_pnr_top #(
     wire [3:0]  overlay_color;
     wire        raster_busy, raster_front_buf;
 
-    wire [7:0]  scan_x;
-    wire [6:0]  scan_y;
+    wire [8:0]  scan_x;
+    wire [7:0]  scan_y;
     wire        scan_vblank;
 
     wire [7:0]  ov_r, ov_g, ov_b;
@@ -88,7 +88,13 @@ module coproc_ring9_overlay_pnr_top #(
     a2fpga_coproc_top #(
         .RING_AW(RING_AW),
         .SLOT(3'd4),
-        .ENABLE_RASTER(ENABLE_RASTER)
+        .ENABLE_RASTER(ENABLE_RASTER),
+        /* Preserve the A2-4176 RING_AW=9/128x120 5-BSRAM legacy standalone
+         * probe baseline; Config 2 is qualified by the full-card harness. */
+        .FB_W(128),
+        .FB_H(120),
+        .FB_STRIDE(16),
+        .FB_BANKS(1)
     ) u_top (
         .clk(clk), .reset_n(reset_n),
         .sel(sel), .off(sel_off), .we(we), .wdata(wdata), .rdata(rdata),
@@ -105,7 +111,7 @@ module coproc_ring9_overlay_pnr_top #(
         .pro_errcode(pro_errcode), .pro_moved(pro_moved),
         .pro_hits(pro_hits), .pro_range(pro_range),
         .pro_drops(pro_drops), .pro_fifo_len(pro_fifo_len),
-        .scan_x(scan_x[6:0]), .scan_y(scan_y), .scan_vblank(scan_vblank),
+        .scan_x(scan_x), .scan_y(scan_y), .scan_vblank(scan_vblank),
         .overlay_active(overlay_active), .overlay_pixel(overlay_pixel),
         .overlay_color(overlay_color),
         .raster_busy(raster_busy), .raster_front_buf(raster_front_buf)
@@ -114,7 +120,9 @@ module coproc_ring9_overlay_pnr_top #(
     a2fpga_hdmi_overlay #(
         .ENABLE_RASTER(ENABLE_RASTER),
         .SRC_W(128),
-        .SRC_H(120)
+        .SRC_H(120),
+        .SCALE_X(4),
+        .SCALE_Y(4)
     ) u_overlay (
         .clk(clk),
         .hdmi_x(hdmi_x),
