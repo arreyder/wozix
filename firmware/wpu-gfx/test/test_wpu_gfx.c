@@ -3,6 +3,8 @@
  * A2-4279 adds: per-destination-page (N-2) HGR shadows + explicit resync,
  * right-edge HGR boundary checks, occlusion/stale-trail proofs, and the
  * 0..6 B gap / whole-row 65C02 span sweep using the A2-4249 a2emu65 fits.
+ * A2-4286 adds negative controls for view-at--Z Z ordering/backface culling,
+ * HAL BUSY/ERR shadow integrity, and span/geometry boundary rejection.
  * Modeled FPS ceilings use stated budgets only (never claimed as measured HW). */
 #include <stdio.h>
 #include <string.h>
@@ -18,12 +20,19 @@ static wpu_gfx_ctx_t ctx;
 static uint8_t spans[1u << 18], spans2[1u << 18], dst[WPU_GFX_HGR_BYTES];
 static uint8_t hgr_a[WPU_GFX_HGR_BYTES], hgr_b[WPU_GFX_HGR_BYTES];
 static uint8_t cap_spans[1u << 18]; static size_t cap_len; static uint32_t cap_seq; static int cap_calls;
+static wpu_gfx_submit_status_t mock_status = WPU_GFX_SUBMIT_OK;
+static int mock_attempts;
 static wpu_gfx_submit_status_t mock_submit(wpu_gfx_hal_t *h, const uint8_t *s, size_t n, uint32_t seq) {
-    (void)h; if (n > sizeof cap_spans) return WPU_GFX_SUBMIT_ERR;
+    (void)h; mock_attempts++;
+    if (mock_status != WPU_GFX_SUBMIT_OK) return mock_status;
+    if (n > sizeof cap_spans) return WPU_GFX_SUBMIT_ERR;
     memcpy(cap_spans, s, n); cap_len = n; cap_seq = seq; cap_calls++; return WPU_GFX_SUBMIT_OK;
 }
 static wpu_gfx_poll_status_t mock_poll(wpu_gfx_hal_t *h, uint32_t seq) { (void)h; return seq == cap_seq ? WPU_GFX_POLL_DONE : WPU_GFX_POLL_PENDING; }
 static void mock_cancel(wpu_gfx_hal_t *h, uint32_t seq) { (void)h; (void)seq; cap_len = 0; }
+static void mock_reset(wpu_gfx_submit_status_t st) {
+    mock_status = st; mock_attempts = 0; cap_len = 0; cap_seq = 0; cap_calls = 0;
+}
 
 static uint64_t fnv(const uint8_t *p, size_t n) { uint64_t h = 1469598103934665603ULL; size_t i; for (i = 0; i < n; i++) { h ^= p[i]; h *= 1099511628211ULL; } return h; }
 static int count_nonzero_fb(void) {
@@ -33,15 +42,14 @@ static int count_nonzero_fb(void) {
     return count;
 }
 
-/* custom 2-quad occlusion mesh: far quad z=-20 (indices 0..3), near z=+20 (4..7) */
-static const int8_t occ_v[8][3] = {{-30,-30,-20},{30,-30,-20},{30,30,-20},{-30,30,-20},
-                                   {-20,-20,20},{20,-20,20},{20,20,20},{-20,20,20}};
-static const uint8_t occ_edges[4][2] = {{0,1},{4,5},{2,3},{6,7}};
-static const uint8_t occ_tris_far_first[12] = {0,1,2, 0,2,3, 4,5,6, 4,6,7};
-static const uint8_t occ_tris_near_first[12] = {4,5,6, 4,6,7, 0,1,2, 0,2,3};
-static const int8_t far_v[4][3] = {{-30,-30,-20},{30,-30,-20},{30,30,-20},{-30,30,-20}};
-static const int8_t near_v[4][3] = {{-20,-20,20},{20,-20,20},{20,20,20},{-20,20,20}};
-static const uint8_t quad_tris[6] = {0,1,2, 0,2,3};
+/* Viewer at z=-180 (wpu_gfx_project depth = 180+z): smaller depth is nearer
+ * and projects larger. Near quad z=-20 => depth 160, larger projected span;
+ * far quad z=+20 => depth 200, smaller projected span. Both use outward CCW
+ * winding (normal -Z toward viewer at -Z). */
+static const int8_t near_v[4][3] = {{-30,-30,-20},{30,-30,-20},{30,30,-20},{-30,30,-20}};
+static const int8_t far_v[4][3] = {{-20,-20,20},{20,-20,20},{20,20,20},{-20,20,20}};
+static const uint8_t quad_tris[6] = {0,2,1, 0,3,2};
+static const uint8_t quad_tris_back[6] = {0,1,2, 0,2,3}; /* normal +Z: culled */
 
 typedef struct { const char *name; size_t total_span_bytes; size_t max_frame; double avg_ratio_hgr; } bench_t;
 static void bench_add(bench_t *b, size_t span_bytes) {
@@ -217,6 +225,57 @@ static void test_span_modes(void) {
           "restore default span mode");
 }
 
+/* Span wire geometry bounds: row_bytes 1..256, row count <=65535. */
+static void test_span_bounds(void) {
+    static uint8_t a[120], b[120], d[120];
+    size_t need, n;
+    memset(a, 0, sizeof a); memset(b, 0, sizeof b); b[0] = 1;
+    need = 999;
+    n = wpu_gfx_diff_spans_gap(a, b, sizeof a, 0, 4, 0, spans, sizeof spans, &need);
+    CHECK(n == 0 && need == 0, "row_bytes=0 rejected n=%zu need=%zu", n, need);
+    need = 999;
+    n = wpu_gfx_diff_spans_gap(a, b, sizeof a, 257, 4, 0, spans, sizeof spans, &need);
+    CHECK(n == 0 && need == 0, "row_bytes=257 rejected n=%zu need=%zu", n, need);
+    need = 0;
+    n = wpu_gfx_diff_spans_gap(a, b, sizeof a, 256, 4, 0, spans, sizeof spans, &need);
+    CHECK(n > 0 && n == need, "row_bytes=256 accepted n=%zu need=%zu", n, need);
+    memset(d, 0, sizeof d);
+    CHECK(wpu_gfx_apply_spans(d, sizeof a, 256, spans, n) == 0 && memcmp(d, a, sizeof a) == 0,
+          "row_bytes=256 round-trip");
+    need = 999;
+    n = wpu_gfx_diff_spans_gap(a, b, 65536u, 1, 4, 0, spans, sizeof spans, &need);
+    CHECK(n == 0 && need == 0, "row count >65535 rejected n=%zu need=%zu", n, need);
+    CHECK(wpu_gfx_apply_spans(d, sizeof d, 0, spans, 0) == -1, "apply row_bytes=0 rejected");
+    CHECK(wpu_gfx_apply_spans(d, sizeof d, 257, spans, 0) == -1, "apply row_bytes=257 rejected");
+    CHECK(wpu_gfx_apply_spans(d, 65536u, 1, spans, 0) == -1, "apply row count >65535 rejected");
+}
+
+/* Handle generation wraps within 20 bits and never becomes invalid zero. */
+static void test_gen_wrap(void) {
+    uint32_t h1, h2, h3, slot;
+    CHECK(wpu_gfx_builtin_mesh(&ctx, 11, 0, &h1) == WPU_GFX_OK, "gen wrap create");
+    slot = WPU_GFX_HANDLE_SLOT(h1);
+    ctx.slots[slot].gen = 0xFFFFFu;
+    {
+        uint32_t h_old = ((uint32_t)WPU_GFX_KIND_MESH << 28) | (0xFFFFFu << 8) | slot;
+        CHECK(wpu_gfx_mesh_destroy(&ctx, 11, h_old) == WPU_GFX_OK, "gen wrap destroy");
+    }
+    CHECK(ctx.slots[slot].gen == 1u, "destroy gen wraps to 1 (got %u)", ctx.slots[slot].gen);
+    CHECK(wpu_gfx_builtin_mesh(&ctx, 11, 0, &h2) == WPU_GFX_OK, "gen wrap recreate");
+    CHECK(WPU_GFX_HANDLE_GEN(h2) == 1u &&
+          wpu_gfx_validate(&ctx, 11, h2, WPU_GFX_KIND_MESH) == WPU_GFX_OK,
+          "post-destroy wrap handle gen=%u h=%08x", WPU_GFX_HANDLE_GEN(h2), h2);
+    slot = WPU_GFX_HANDLE_SLOT(h2);
+    ctx.slots[slot].gen = 0xFFFFFu;
+    wpu_gfx_owner_exit(&ctx, 11);
+    CHECK(ctx.slots[slot].gen == 1u, "owner_exit gen wraps to 1 (got %u)", ctx.slots[slot].gen);
+    CHECK(wpu_gfx_builtin_mesh(&ctx, 11, 0, &h3) == WPU_GFX_OK &&
+          WPU_GFX_HANDLE_GEN(h3) == 1u &&
+          wpu_gfx_validate(&ctx, 11, h3, WPU_GFX_KIND_MESH) == WPU_GFX_OK,
+          "post-owner_exit wrap handle gen=%u h=%08x", WPU_GFX_HANDLE_GEN(h3), h3);
+    CHECK(wpu_gfx_mesh_destroy(&ctx, 11, h3) == WPU_GFX_OK, "gen wrap cleanup");
+}
+
 /* Both destination pages bit-exact against full HGR redraw over 40
  * alternating Page-1/Page-2 frames (N-2 destination diffing). */
 static void run_dual_page_scene(const char *name, int scene, uint32_t torus, uint32_t cube) {
@@ -245,17 +304,55 @@ static void run_dual_page_scene(const char *name, int scene, uint32_t torus, uin
     printf("DUAL_PAGE scene=%s frames=40 page1_bit_exact=1 page2_bit_exact=1\n", name);
 }
 
-/* Z-buffered solid far/near quads: uncover (near off) and recover (near on)
- * background pixels, alternating both pages bit-exact. */
-static void test_occlusion_dual_page(void) {
-    uint32_t far_h, near_h;
+/* Z-order/projection/culling negative controls (distinct colors, both draw
+ * orders, near-larger projection, front/back culling) plus 40 alternating-page
+ * far/near frames: uncover (near off) and recover (near on) background pixels. */
+static void test_occlusion_dual_page(uint32_t torus, uint32_t cube) {
+    uint32_t near_h, far_h, back_h;
     static uint8_t screen[WPU_GFX_HGR_PAGES][WPU_GFX_HGR_BYTES];
-    uint8_t far_center = 0, near_center = 0;
+    uint8_t near_center, far_center, near_outer, far_outer;
     int f, reveal = 0, recover = 0;
     uint8_t prev_center[2] = {0, 0};
     uint8_t have_prev[2] = {0, 0};
-    CHECK(wpu_gfx_mesh_create(&ctx, 7, far_v, 4, NULL, 0, quad_tris, 2, &far_h) == WPU_GFX_OK, "occlusion far mesh");
     CHECK(wpu_gfx_mesh_create(&ctx, 7, near_v, 4, NULL, 0, quad_tris, 2, &near_h) == WPU_GFX_OK, "occlusion near mesh");
+    CHECK(wpu_gfx_mesh_create(&ctx, 7, far_v, 4, NULL, 0, quad_tris, 2, &far_h) == WPU_GFX_OK, "occlusion far mesh");
+    CHECK(wpu_gfx_mesh_create(&ctx, 7, near_v, 4, NULL, 0, quad_tris_back, 2, &back_h) == WPU_GFX_OK, "occlusion back mesh");
+    /* distinct colors + projection: near z=-20 (depth 160) is nearer, bigger */
+    wpu_gfx_clear(&ctx, 0); wpu_gfx_draw_solid(&ctx, 7, near_h, 0, 0, 0, 3, 0);
+    near_center = wpu_gfx_peek(&ctx, 140, 96);
+    near_outer = wpu_gfx_peek(&ctx, 175, 96);
+    wpu_gfx_clear(&ctx, 0); wpu_gfx_draw_solid(&ctx, 7, far_h, 0, 0, 0, 15, 0);
+    far_center = wpu_gfx_peek(&ctx, 140, 96);
+    far_outer = wpu_gfx_peek(&ctx, 175, 96);
+    CHECK(near_center != 0 && far_center != 0 && near_center != far_center,
+          "Z distinct colors near=%u far=%u", near_center, far_center);
+    CHECK(near_outer == near_center && far_outer == 0,
+          "projection near larger span outer near=%u far=%u center near=%u far=%u",
+          near_outer, far_outer, near_center, far_center);
+    /* far-first and near-first: nearer color must win at center and near outer */
+    wpu_gfx_clear(&ctx, 0); wpu_gfx_draw_solid(&ctx, 7, far_h, 0, 0, 0, 15, 0);
+    wpu_gfx_draw_solid(&ctx, 7, near_h, 0, 0, 0, 3, 0);
+    CHECK(wpu_gfx_peek(&ctx, 140, 96) == near_center && wpu_gfx_peek(&ctx, 175, 96) == near_outer,
+          "far-first Z order center=%u outer=%u want near %u/%u",
+          wpu_gfx_peek(&ctx, 140, 96), wpu_gfx_peek(&ctx, 175, 96), near_center, near_outer);
+    wpu_gfx_clear(&ctx, 0); wpu_gfx_draw_solid(&ctx, 7, near_h, 0, 0, 0, 3, 0);
+    wpu_gfx_draw_solid(&ctx, 7, far_h, 0, 0, 0, 15, 0);
+    CHECK(wpu_gfx_peek(&ctx, 140, 96) == near_center && wpu_gfx_peek(&ctx, 175, 96) == near_outer,
+          "near-first Z order center=%u outer=%u want near %u/%u",
+          wpu_gfx_peek(&ctx, 140, 96), wpu_gfx_peek(&ctx, 175, 96), near_center, near_outer);
+    /* negative control: +Z-facing reversed quad must be culled, front paints */
+    wpu_gfx_clear(&ctx, 0); wpu_gfx_draw_solid(&ctx, 7, back_h, 0, 0, 0, 15, 0);
+    CHECK(count_nonzero_fb() == 0, "back-facing quad culled (%d px)", count_nonzero_fb());
+    wpu_gfx_clear(&ctx, 0); wpu_gfx_draw_solid(&ctx, 7, near_h, 0, 0, 0, 3, 0);
+    CHECK(count_nonzero_fb() > 0, "front-facing quad paints");
+    /* cube front face at identity (outward normal -Z): visible/full bright */
+    wpu_gfx_clear(&ctx, 0); wpu_gfx_draw_solid(&ctx, 7, cube, 0, 0, 0, 15, 0);
+    CHECK(wpu_gfx_peek(&ctx, 140, 96) != 0 && count_nonzero_fb() > 0,
+          "cube identity front face visible center=%u", wpu_gfx_peek(&ctx, 140, 96));
+    /* torus identity still renders solid with corrected outward winding */
+    wpu_gfx_clear(&ctx, 0); wpu_gfx_draw_solid(&ctx, 7, torus, 0, 0, 0, 15, 1);
+    CHECK(count_nonzero_fb() > 0, "solid torus identity renders nonzero");
+    /* 40-frame alternating pages: far drawn first, near overlays on even toggles */
     memset(screen, 0, sizeof screen);
     wpu_gfx_invalidate_all(&ctx);
     for (f = 0; f < 40; f++) {
@@ -267,12 +364,13 @@ static void test_occlusion_dual_page(void) {
         wpu_gfx_draw_solid(&ctx, 7, far_h, 0, 0, 0, 15, 0);
         if (near_on) wpu_gfx_draw_solid(&ctx, 7, near_h, 0, 0, 0, 3, 0);
         center = wpu_gfx_peek(&ctx, 140, 96);
-        if (!near_on) far_center = center;
-        if (near_on) near_center = center;
-        if (near_on && far_center) CHECK(center == near_center && center != far_center,
-                                         "occlusion center near=%u far=%u", center, far_center);
-        if (!near_on && near_center) CHECK(center == far_center && center != near_center,
-                                           "occlusion reveal center=%u near=%u", center, near_center);
+        if (!near_on) {
+            CHECK(center == far_center && center != near_center,
+                  "occlusion far frame %d center=%u far=%u near=%u", f, center, far_center, near_center);
+        } else {
+            CHECK(center == near_center && center != far_center,
+                  "occlusion near frame %d center=%u near=%u far=%u", f, center, near_center, far_center);
+        }
         wpu_gfx_encode_hgr(&ctx, hgr_a);
         n = wpu_gfx_flush_page(&ctx, NULL, (uint8_t)page, spans, sizeof spans, &need);
         CHECK(n == need && n > 0, "occlusion frame %d n=%zu need=%zu", f, n, need);
@@ -287,6 +385,9 @@ static void test_occlusion_dual_page(void) {
     CHECK(far_center != 0 && near_center != 0 && far_center != near_center,
           "occlusion colors far=%u near=%u", far_center, near_center);
     CHECK(reveal > 0 && recover > 0, "occlusion transitions reveal=%d recover=%d", reveal, recover);
+    CHECK(wpu_gfx_mesh_destroy(&ctx, 7, near_h) == WPU_GFX_OK &&
+          wpu_gfx_mesh_destroy(&ctx, 7, far_h) == WPU_GFX_OK &&
+          wpu_gfx_mesh_destroy(&ctx, 7, back_h) == WPU_GFX_OK, "occlusion mesh cleanup");
     printf("OCCLUSION frames=40 reveal=%d recover=%d far_pix=%u near_pix=%u bit_exact=1\n",
            reveal, recover, far_center, near_center);
 }
@@ -457,9 +558,115 @@ static void run_span_sweep(uint32_t torus, uint32_t cube) {
     }
 }
 
+static void test_hal_submit_integrity(uint32_t torus) {
+    wpu_gfx_hal_t hal;
+    static uint8_t saved_shadow[WPU_GFX_HGR_BYTES];
+    static uint8_t dst_hgr[WPU_GFX_HGR_BYTES];
+    size_t n, need;
+    uint32_t seq0, frames0;
+    uint8_t page0, page_before;
+    memset(&hal, 0, sizeof hal); hal.board = WPU_GFX_BOARD_HOST_NULL;
+    hal.caps = WPU_GFX_HAL_CAP_ASYNC_SUBMIT | WPU_GFX_HAL_CAP_POLL | WPU_GFX_HAL_CAP_BURST_FIFO;
+    hal.max_burst_bytes = 4096; hal.submit = mock_submit; hal.poll = mock_poll; hal.cancel = mock_cancel;
+    wpu_gfx_clear(&ctx, 0);
+    wpu_gfx_draw_wireframe(&ctx, 7, torus, 24, 8, 0, 15);
+    wpu_gfx_invalidate_all(&ctx);
+    page0 = ctx.hgr_dst_page;
+    seq0 = ctx.seq; frames0 = ctx.frames;
+    memcpy(saved_shadow, ctx.hgr_shadow[page0], WPU_GFX_HGR_BYTES);
+    /* cold/invalid page: BUSY and ERR preserve shadow/valid/page/seq/frames */
+    mock_reset(WPU_GFX_SUBMIT_BUSY);
+    n = wpu_gfx_flush(&ctx, &hal, spans, sizeof spans, &need);
+    CHECK(n == 0 && need == 9012, "HAL BUSY cold n=%zu need=%zu", n, need);
+    CHECK(mock_attempts == 1 && cap_calls == 0, "HAL BUSY cold attempts=%d ok=%d", mock_attempts, cap_calls);
+    CHECK(ctx.hgr_shadow_valid[page0] == 0 && ctx.hgr_dst_page == page0 &&
+          ctx.seq == seq0 && ctx.frames == frames0 &&
+          memcmp(ctx.hgr_shadow[page0], saved_shadow, WPU_GFX_HGR_BYTES) == 0,
+          "HAL BUSY cold preserves shadow/valid/page/seq/frames");
+    mock_reset(WPU_GFX_SUBMIT_ERR);
+    n = wpu_gfx_flush(&ctx, &hal, spans, sizeof spans, &need);
+    CHECK(n == 0 && need == 9012, "HAL ERR cold n=%zu need=%zu", n, need);
+    CHECK(mock_attempts == 1 && cap_calls == 0 &&
+          ctx.hgr_shadow_valid[page0] == 0 && ctx.hgr_dst_page == page0 &&
+          ctx.seq == seq0 && ctx.frames == frames0 &&
+          memcmp(ctx.hgr_shadow[page0], saved_shadow, WPU_GFX_HGR_BYTES) == 0,
+          "HAL ERR cold preserves shadow/valid/page/seq/frames");
+    /* retry OK emits full resync and commits */
+    mock_reset(WPU_GFX_SUBMIT_OK);
+    n = wpu_gfx_flush(&ctx, &hal, spans, sizeof spans, &need);
+    CHECK(n == need && n == 9012, "HAL cold retry n=%zu need=%zu", n, need);
+    CHECK(mock_attempts == 1 && cap_calls == 1 && cap_len == n &&
+          memcmp(cap_spans, spans, n) == 0 && hal.poll(&hal, cap_seq) == WPU_GFX_POLL_DONE,
+          "HAL cold retry payload/poll");
+    CHECK(ctx.hgr_shadow_valid[page0] == 1 &&
+          memcmp(ctx.hgr_shadow[page0], ctx.hgr_cur, WPU_GFX_HGR_BYTES) == 0 &&
+          ctx.hgr_dst_page == (uint8_t)(page0 ^ 1u) &&
+          ctx.seq == seq0 + 1u && ctx.frames == frames0 + 1u,
+          "HAL cold retry commits shadow/valid/page/seq/frames");
+    /* valid-page diff: BUSY/ERR preserve old shadow; retry diffs cleanly */
+    memcpy(saved_shadow, ctx.hgr_shadow[page0], WPU_GFX_HGR_BYTES);
+    seq0 = ctx.seq; frames0 = ctx.frames;
+    wpu_gfx_clear(&ctx, 0);
+    wpu_gfx_draw_wireframe(&ctx, 7, torus, 16, 8, 0, 15);
+    mock_reset(WPU_GFX_SUBMIT_BUSY);
+    n = wpu_gfx_flush_page(&ctx, &hal, page0, spans, sizeof spans, &need);
+    CHECK(n == 0 && need > 0, "HAL BUSY valid diff n=%zu need=%zu", n, need);
+    CHECK(mock_attempts == 1 && cap_calls == 0 &&
+          ctx.hgr_shadow_valid[page0] == 1 &&
+          memcmp(ctx.hgr_shadow[page0], saved_shadow, WPU_GFX_HGR_BYTES) == 0 &&
+          ctx.hgr_dst_page == (uint8_t)(page0 ^ 1u) &&
+          ctx.seq == seq0 && ctx.frames == frames0,
+          "HAL BUSY valid diff preserves shadow/page/seq/frames");
+    mock_reset(WPU_GFX_SUBMIT_ERR);
+    {
+        size_t need2 = 0;
+        n = wpu_gfx_flush_page(&ctx, &hal, page0, spans, sizeof spans, &need2);
+        CHECK(n == 0 && need2 > 0 && mock_attempts == 1 && cap_calls == 0 &&
+              ctx.hgr_shadow_valid[page0] == 1 &&
+              memcmp(ctx.hgr_shadow[page0], saved_shadow, WPU_GFX_HGR_BYTES) == 0 &&
+              ctx.hgr_dst_page == (uint8_t)(page0 ^ 1u) &&
+              ctx.seq == seq0 && ctx.frames == frames0,
+              "HAL ERR valid diff preserves shadow/page/seq/frames");
+        need = need2;
+    }
+    mock_reset(WPU_GFX_SUBMIT_OK);
+    n = wpu_gfx_flush_page(&ctx, &hal, page0, spans, sizeof spans, &need);
+    CHECK(n > 0 && n == need, "HAL retry diff n=%zu need=%zu", n, need);
+    CHECK(mock_attempts == 1 && cap_calls == 1 && cap_len == n &&
+          memcmp(cap_spans, spans, n) == 0, "HAL retry diff payload");
+    CHECK(ctx.hgr_shadow_valid[page0] == 1 &&
+          memcmp(ctx.hgr_shadow[page0], ctx.hgr_cur, WPU_GFX_HGR_BYTES) == 0 &&
+          ctx.seq == seq0 + 1u && ctx.frames == frames0 + 1u,
+          "HAL retry diff commits shadow/seq/frames");
+    memcpy(dst_hgr, saved_shadow, WPU_GFX_HGR_BYTES);
+    CHECK(wpu_gfx_apply_spans(dst_hgr, WPU_GFX_HGR_BYTES, 40, spans, n) == 0 &&
+          memcmp(dst_hgr, ctx.hgr_cur, WPU_GFX_HGR_BYTES) == 0,
+          "HAL retry diff applies cleanly");
+    /* wpu_gfx_flush(needed=NULL) overflow must not flip page or submit */
+    page_before = ctx.hgr_dst_page;
+    seq0 = ctx.seq; frames0 = ctx.frames;
+    {
+        uint8_t target = (uint8_t)(page_before & 1u);
+        memcpy(saved_shadow, ctx.hgr_shadow[target], WPU_GFX_HGR_BYTES);
+        wpu_gfx_clear(&ctx, 0);
+        wpu_gfx_draw_wireframe(&ctx, 7, torus, 40, 8, 0, 15);
+        mock_reset(WPU_GFX_SUBMIT_OK);
+        n = wpu_gfx_flush(&ctx, &hal, spans, 8, NULL);
+        CHECK(n == 0, "HAL needed=NULL tiny cap n=%zu", n);
+        CHECK(mock_attempts == 0 && ctx.hgr_dst_page == page_before &&
+              ctx.seq == seq0 && ctx.frames == frames0 &&
+              memcmp(ctx.hgr_shadow[target], saved_shadow, WPU_GFX_HGR_BYTES) == 0,
+              "HAL needed=NULL tiny cap preserves shadow/page/seq/frames/no-submit");
+        n = wpu_gfx_flush(&ctx, &hal, spans, sizeof spans, &need);
+        CHECK(n > 0 && n == need && ctx.hgr_dst_page == (uint8_t)(page_before ^ 1u) &&
+              ctx.seq == seq0 + 1u && ctx.frames == frames0 + 1u,
+              "HAL tiny-cap retry succeeds/flips n=%zu need=%zu", n, need);
+    }
+}
+
 int main(void) {
-    uint32_t cube, torus, occ_h, tex_h; wpu_gfx_v3_t rot[64]; wpu_gfx_pv_t pv[64];
-    wpu_gfx_hal_t hal; bench_t b_wire = {0}, b_solid = {0}, b_cube = {0}, b_maze = {0};
+    uint32_t cube, torus, tex_h; wpu_gfx_v3_t rot[64]; wpu_gfx_pv_t pv[64];
+    bench_t b_wire = {0}, b_solid = {0}, b_cube = {0}, b_maze = {0};
     /* ctx bytes budget */
     printf("CTX_BYTES %zu (RP2350 SRAM 532480)\n", wpu_gfx_ctx_bytes());
     CHECK(wpu_gfx_ctx_bytes() <= 240000u, "ctx exceeds 240000 B compact target: %zu", wpu_gfx_ctx_bytes());
@@ -476,7 +683,7 @@ int main(void) {
     wpu_gfx_transform(wpu_geom_torus32_v, 32, 0, 0, 0, rot);
     CHECK(rot[0].x > 35 && rot[0].x <= 40 && rot[0].y == 0 && rot[0].z == 0, "identity transform v0 (%d,%d,%d) (sin256[64]=127, not 128)", rot[0].x, rot[0].y, rot[0].z);
     wpu_gfx_project(rot, 32, pv);
-    CHECK(pv[0].sx == 140 + pv[0].sx - 140 && pv[0].sy == 96 && pv[0].sx > 185 && pv[0].sx < 200, "project v0 (%d,%d)", pv[0].sx, pv[0].sy);
+    CHECK(pv[0].sy == 96 && pv[0].sx > 185 && pv[0].sx < 200, "project v0 (%d,%d)", pv[0].sx, pv[0].sy);
     /* transform parity vs geom_ref rotation arithmetic at angles 16,32,48 */
     {
         static const int8_t tv[1][3] = {{20, 10, -5}}; wpu_gfx_v3_t r1[1];
@@ -504,24 +711,7 @@ int main(void) {
       CHECK(wpu_gfx_texture_create(&ctx, 9, tx, 2, 2, &tex_h) == WPU_GFX_OK, "tex create");
       wpu_gfx_owner_exit(&ctx, 9);
       CHECK(wpu_gfx_validate(&ctx, 9, tex_h, WPU_GFX_KIND_TEXTURE) == WPU_GFX_ERR_STALE, "owner_exit invalidates"); }
-    /* Z-buffer occlusion + negative control */
-    CHECK(wpu_gfx_mesh_create(&ctx, 7, occ_v, 8, &occ_edges[0][0], 4, occ_tris_far_first, 4, &occ_h) == WPU_GFX_OK, "occ mesh");
-    wpu_gfx_clear(&ctx, 0); wpu_gfx_draw_solid(&ctx, 7, occ_h, 0, 0, 0, 15, 0);
-    { uint8_t c_farfirst = wpu_gfx_peek(&ctx, 140, 96);
-      uint32_t occ2;
-      CHECK(wpu_gfx_mesh_create(&ctx, 7, occ_v, 8, &occ_edges[0][0], 4, occ_tris_near_first, 4, &occ2) == WPU_GFX_OK, "occ2");
-      wpu_gfx_clear(&ctx, 0); wpu_gfx_draw_solid(&ctx, 7, occ2, 0, 0, 0, 15, 0);
-      { uint8_t c_nearfirst = wpu_gfx_peek(&ctx, 140, 96);
-        CHECK(c_farfirst != 0 && c_nearfirst == c_farfirst, "Z occlusion order-independent center far=%u near=%u", c_farfirst, c_nearfirst); } }
-    {
-        uint32_t farh; uint8_t c_far_only;
-        CHECK(wpu_gfx_mesh_create(&ctx, 7, far_v, 4, NULL, 0, quad_tris, 2, &farh) == WPU_GFX_OK, "far only");
-        wpu_gfx_clear(&ctx, 0); wpu_gfx_draw_solid(&ctx, 7, farh, 0, 0, 0, 15, 0);
-        c_far_only = wpu_gfx_peek(&ctx, 140, 96);
-        wpu_gfx_clear(&ctx, 0); wpu_gfx_draw_solid(&ctx, 7, occ_h, 0, 0, 0, 15, 0);
-        CHECK(c_far_only != 0, "far-only center painted");
-        CHECK(wpu_gfx_peek(&ctx, 140, 96) != 0, "near+far center painted");
-    }
+    test_gen_wrap();
     /* HGR offsets (dhgrtest.s row_addr interleave) */
     CHECK(wpu_gfx_hgr_byte_offset(0,0) == 0, "hgr 0");
     CHECK(wpu_gfx_hgr_byte_offset(0,1) == 1024, "hgr row1 %u", wpu_gfx_hgr_byte_offset(0,1));
@@ -542,15 +732,23 @@ int main(void) {
           if (on != want) bad++;
       }
       CHECK(bad == 0, "HGR 7-bit round-trip mismatches %d", bad);
-      CHECK((hgr_a[wpu_gfx_hgr_byte_offset(0,0)] & 0x80) != 0 || 1, "palette bit present where >=12 (soft)"); }
-    /* A2-4279 edge/page/mode tests */
+      wpu_gfx_clear(&ctx, 0); wpu_gfx_plot(&ctx, 0, 0, 12);
+      wpu_gfx_encode_hgr(&ctx, hgr_a);
+      CHECK((hgr_a[wpu_gfx_hgr_byte_offset(0,0)] & 0x80) != 0,
+            "palette bit set for index >=12");
+      wpu_gfx_clear(&ctx, 0); wpu_gfx_plot(&ctx, 0, 0, 8);
+      wpu_gfx_encode_hgr(&ctx, hgr_a);
+      CHECK((hgr_a[wpu_gfx_hgr_byte_offset(0,0)] & 0x80) == 0,
+            "palette bit clear for index 8"); }
+    /* A2-4279 edge/page/mode tests + A2-4286 bounds/negative controls */
     test_right_edge();
     test_span_modes();
+    test_span_bounds();
     run_dual_page_scene("wireframe-torus32", 0, torus, cube);
     run_dual_page_scene("solid-torus32", 1, torus, cube);
     run_dual_page_scene("solid-cube", 2, torus, cube);
     run_dual_page_scene("maze", 3, torus, cube);
-    test_occlusion_dual_page();
+    test_occlusion_dual_page(torus, cube);
     test_stale_trails_dual_page();
     /* 32-frame scenes + old benchmark table + 8-mode gap sweep */
     run32("wireframe-torus32", torus, 0, &b_wire);
@@ -558,16 +756,8 @@ int main(void) {
     run32("solid-cube", cube, 1, &b_cube);
     run32("maze", 0, 2, &b_maze);
     run_span_sweep(torus, cube);
-    /* HAL flush path */
-    memset(&hal, 0, sizeof hal); hal.board = WPU_GFX_BOARD_HOST_NULL;
-    hal.caps = WPU_GFX_HAL_CAP_ASYNC_SUBMIT | WPU_GFX_HAL_CAP_POLL | WPU_GFX_HAL_CAP_BURST_FIFO;
-    hal.max_burst_bytes = 4096; hal.submit = mock_submit; hal.poll = mock_poll; hal.cancel = mock_cancel;
-    wpu_gfx_clear(&ctx, 0); wpu_gfx_draw_wireframe(&ctx, 7, torus, 24, 8, 0, 15);
-    wpu_gfx_invalidate_all(&ctx);
-    { size_t need = 0, n = wpu_gfx_flush(&ctx, &hal, spans, sizeof spans, &need);
-      CHECK(n > 0 && cap_calls == 1, "flush submits n=%zu calls=%d", n, cap_calls);
-      CHECK(hal.poll(&hal, cap_seq) == WPU_GFX_POLL_DONE, "hal poll done");
-      CHECK(cap_len == n && memcmp(cap_spans, spans, n) == 0, "hal payload == spans"); }
+    /* HAL flush path + BUSY/ERR shadow/page integrity negative controls */
+    test_hal_submit_integrity(torus);
     /* benchmark table (HOST span bytes; FPS ceilings are MODELED below) */
     printf("BENCH wireframe-torus32 avg_span_bytes=%.1f max=%zu ratio_vs_8192=%.4f\n", (double)b_wire.total_span_bytes/32, b_wire.max_frame, b_wire.avg_ratio_hgr);
     printf("BENCH solid-torus32 avg_span_bytes=%.1f max=%zu ratio_vs_8192=%.4f\n", (double)b_solid.total_span_bytes/32, b_solid.max_frame, b_solid.avg_ratio_hgr);

@@ -1,8 +1,9 @@
 # Portable RP2350 Graphics Coprocessor — Architecture & Phased Integration (Slice C1)
 
-- **Task:** A2-4243 + A2-4279 + A2-4280 (gh#118, gh#99; A2-4283 doc sync; HOST-only, zero kernel bytes, zero flashing, no PR yet)
+- **Task:** A2-4243 + A2-4279 + A2-4280 + A2-4283 + A2-4286 (gh#118, gh#99; PR #211)
 - **Code:** `firmware/wpu-gfx/` (`include/wpu_gfx_hal.h`, `include/wpu_gfx_core.h`, `src/wpu_gfx_core.c`)
-- **Base:** `d53eec5cc221a41face44b00f8225547859da5cd`
+- **Base:** `523b1fdd8d5eb9bd917fe71999f5f177e7eeaeb5` (`git-host/main` merge-base)
+- **Scope:** HOST-only portable core, zero kernel bytes, zero flashing
 
 ## 1. HAL isolation: one core, three transports
 
@@ -21,15 +22,22 @@ board binding must state polarity itself. Async pipelining contract: `submit` qu
 seq-tagged span batch and returns `BUSY` under backpressure (never overwrites);
 `poll(seq)` reports completion; an optional event/IRQ (gh#106-class) may wake the
 submitter, but polling alone is always correct. Double-buffered rendering lets frame
-N+1 rasterize on the RP2350 while batch N drains.
+N+1 rasterize on the RP2350 while batch N drains. `wpu_gfx_flush_page()` commits
+the destination shadow, valid flag, `dlo_prev`, `seq` and `frames` only when
+`submit` returns `WPU_GFX_SUBMIT_OK`; on `BUSY`/`ERR` (or span-buffer overflow)
+it returns 0 with the pending batch size and leaves destination state unchanged so
+a retry re-emits the same diff. `wpu_gfx_flush()` never flips `hgr_dst_page` on a
+failed flush, even when the caller passes `needed == NULL`.
 
 ## 2. Core pipeline (all elements host-proven in Slice C1)
 
 - **Resources:** owner-scoped, generation-tagged 32-bit handles
   (`kind<<28 | gen<<8 | slot`, gh#102 discipline) for meshes
-  (vertices/edges/triangles), 8-bit textures, and framebuffers. Stale or
-  wrong-owner handles are rejected; `owner_exit` invalidates every handle of an
-  owner (process-exit/cancel teardown). Storage is a caller-owned static arena:
+  (vertices/edges/triangles), 8-bit textures, and framebuffers. The 20-bit
+  generation wraps within its field and advances through 1 (never zero), so
+  handles stay valid after wrap. Stale or wrong-owner handles are rejected;
+  `owner_exit` invalidates every handle of an owner (process-exit/cancel
+  teardown). Storage is a caller-owned static arena:
   no malloc anywhere in the core. Default static pool limits are compile-time
   `#ifndef`-overridable (`WPU_GFX_MAX_SLOTS=16`, `WPU_GFX_MAX_MESH_VERTS=64`,
   `WPU_GFX_MAX_MESH_TRIS=128`, `WPU_GFX_MAX_TEXELS=1024` per slot; larger
@@ -42,9 +50,11 @@ N+1 rasterize on the RP2350 while batch N drains.
   80×24 legacy path. Guard-band rejection skips primitives far outside the
   viewport; span/line rasterizers clip to the viewport.
 - **Demo 1 (wireframe):** Bresenham edges — `torus32` (64 edges) is pixel-deterministic.
-- **Demo 2 (solid):** scanline flat-shaded triangles with backface culling by
-  rotated-normal sign, angle-normalized shading (independent of triangle area,
-  integer-sqrt), 16-bit Z-buffer, optional 4×4 Bayer dithering.
+- **Demo 2 (solid):** scanline flat-shaded triangles with backface culling to
+  keep outward faces toward the viewer at `-Z` (`nz < 0`, with cube and
+  built-in torus32 sharing outward CCW winding) and `-nz` shading intensity;
+  raw-depth 16-bit Z-buffer where smaller projected depth `180+rz` is nearer,
+  optional 4×4 Bayer dithering.
 - **Demo 3 (gh#94 foundation):** `wpu_gfx_render_maze` — synthetic receding
   corridor (nested wall rectangles + floor/ceiling diagonals) animated per frame;
   a real maze renderer consumes the same solid pipeline.
@@ -56,8 +66,10 @@ N+1 rasterize on the RP2350 while batch N drains.
   configurable: horizontal equal-byte gaps `0..6` (`merge_gap`) or `whole_row`
   40-byte flat-row mode, with measured default `merge_gap=4`
   (`SPAN_DEFAULT gap=4 whole_row=0`). Span wire record:
-  `row u16le, byte_off u8, len u8, payload…`, ≤255 B/span; a 65C02 consumer
-  applies it directly (Option C `FLUSH_SPANS` shape). Per-destination-page HGR
+  `row u16le, byte_off u8, len u8, payload…`, ≤255 B/span; `row_bytes` must be
+  1..256 and the flat row count ≤65,535 (invalid geometry is rejected: diff
+  returns 0 with `needed=0`, apply returns `-1`). A 65C02 consumer applies it
+  directly (Option C `FLUSH_SPANS` shape). Per-destination-page HGR
   shadows (Page 1 `$2000`, Page 2 `$4000`, 2 × 8,192 B = 16,384 B) make frame
   N diff against the actual destination page N-2; `wpu_gfx_invalidate_page()`
   and `wpu_gfx_invalidate_all()` force a full 8,192 B resync after dropped
@@ -66,8 +78,9 @@ N+1 rasterize on the RP2350 while batch N drains.
 ## 3. SRAM map and total `copy_to_ram` fit (RP2350 520 KiB = 532,480 B)
 
 `sizeof(wpu_gfx_ctx_t)` = **219,728 B** measured on host and ARM Cortex-M33
-(A2-4280; down from 322,640 B in A2-4279 — 102,912 B saved without dropping
-the 16-bit Z-buffer, dual HGR shadows, or any scene):
+(A2-4280 arena compaction; A2-4286 re-measured core `.text`/stack; down from
+322,640 B in A2-4279 — 102,912 B saved without dropping the 16-bit Z-buffer,
+dual HGR shadows, or any scene):
 
 | Item | Bytes |
 |---|---:|
@@ -80,7 +93,7 @@ the 16-bit Z-buffer, dual HGR shadows, or any scene):
 | └ HGR cur (8,192) + dual N-2 shadows (2 × 8,192) | 24,576 |
 | └ DLo-Res cur+prev (2 × 1,920) | 3,840 |
 | └ control/alignment (cur, shadow valid/flags, span mode, seq, frames, padding) | 16 |
-| ARM Cortex-M33 core object `.text` / `.data` / `.bss` (includes `.rodata`; measured) | 6,851 / 0 / 0 |
+| ARM Cortex-M33 core object `.text` / `.data` / `.bss` (includes `.rodata`; measured) | 6,911 / 0 / 0 |
 
 Complete SRAM budget **including the live Slot-1 `A2Pico2` `copy_to_ram`
 `.text` image** (Slot-1 ELF figures measured in A2-4279, unchanged
@@ -96,18 +109,18 @@ Complete SRAM budget **including the live Slot-1 `A2Pico2` `copy_to_ram`
 | Slot-1 Core0 stack (`__StackBottom`..`__StackTop`) | 4,096 |
 | Slot-1 Core1 stack (`__StackOneBottom`..`__StackOneTop`) | 4,096 |
 | **Slot-1 subtotal** | **221,988** |
-| wpu-gfx `.text`/`.rodata` | 6,851 |
+| wpu-gfx `.text`/`.rodata` | 6,911 |
 | `wpu_gfx_arena` (`wpu_gfx_ctx_t`) | 219,728 |
-| wpu-gfx stack ceiling (measured deepest frame chain 1,724 B: `draw_solid` 1,688 + `transform` 36; 2,048 B budget) | 2,048 |
-| **wpu-gfx subtotal** | **228,627** |
-| **TOTAL combined `copy_to_ram` SRAM** | **450,615** |
+| wpu-gfx stack ceiling (measured deepest frame chain 1,716 B: `draw_solid` 1,680 + `transform` 36; 2,048 B budget) | 2,048 |
+| **wpu-gfx subtotal** | **228,687** |
+| **TOTAL combined `copy_to_ram` SRAM** | **450,675** |
 | RP2350 SRAM ceiling (`520 KiB`) | 532,480 |
-| **Real SRAM headroom** | **81,865 B (`79.95 KiB`, 15.37%)** |
+| **Real SRAM headroom** | **81,805 B (`79.89 KiB`, 15.36%)** |
 
 **Total `copy_to_ram` SRAM alongside Slot-1 `A2Pico2` firmware:**
-**450,615 / 532,480 B**, leaving **81,865 B** (**79.95 KiB**, 15.37%) real
-headroom. This clears the `>= 40 KiB` (`40,960 B`) requirement by `40,905 B`
-and the `>= 75 KiB` ideal by `5,065 B`. The ctx is caller-placed static storage,
+**450,675 / 532,480 B**, leaving **81,805 B** (**79.89 KiB**, 15.36%) real
+headroom. This clears the `>= 40 KiB` (`40,960 B`) requirement by `40,845 B`
+and the `>= 75 KiB` ideal by `5,005 B`. The ctx is caller-placed static storage,
 deliberately not a TU `.bss` so multiple smaller contexts or a shared arena
 remain possible.
 
@@ -135,29 +148,31 @@ ratios are vs the 8,192 B full HGR image. Every frame:
 | Scene (32 frames) | Avg span B | Max span B | Ratio vs 8,192 B |
 |---|---:|---:|---:|
 | Wireframe torus32 | 1,348.9 | 2,056 | 0.1647 |
-| Solid torus32 (Bayer) | 1,091.9 | 1,959 | 0.1333 |
-| Solid cube (Bayer) | 1,892.8 | 3,712 | 0.2311 |
+| Solid torus32 (Bayer) | 1,129.8 | 1,990 | 0.1379 |
+| Solid cube (Bayer) | 2,691.8 | 4,723 | 0.3286 |
 | Maze corridor | 3,881.2 | 4,738 | 0.4738 |
 
-### 5.2 A2-4279 gap-merge sweep vs whole-row (A2-4249 65C02 fits)
+### 5.2 Gap-merge sweep vs whole-row (A2-4249 65C02 fits; A2-4286)
 
 Steady-state frames 2..31 (4 scenes × 30 N-2 destination-diffed frames).
 Default **gap=4** HGR dirty-span coalescing minimizes total FIFO blit cycles:
-**5,703,662 FIFO cycles across 120 frames** (6,150,471 RAM cycles). Per-scene
+**6,366,692 FIFO cycles across 120 frames** (6,859,474 RAM cycles). Per-scene
 default gap=4 FIFO max FPS at 1.023 MHz: wireframe torus32 **33.30**, solid
-Z-buffered torus32 **41.59**, solid cube **20.10**, maze **12.19**. Full HGR
-copy baseline is 131,748 cycles/frame (7.76 max FPS).
+Z-buffered torus32 **40.14**, solid cube **14.19**, maze **12.19**. Full HGR
+copy baseline is 131,748 cycles/frame (7.76 max FPS). Solid-scene rows reflect
+A2-4286's corrected viewer-at-`-Z` winding/Z/shading; wireframe and maze are
+unchanged.
 
 | Mode | Total FIFO cyc (120 fr) | Total RAM cyc (120 fr) | Mean FIFO max FPS |
 |---|---:|---:|---:|
-| gap=0 | 7,557,270 | 8,841,021 | 16.24 |
-| gap=1 | 6,415,324 | 7,267,706 | 19.14 |
-| gap=2 | 5,719,162 | 6,193,490 | 21.46 |
-| gap=3 | 5,706,124 | 6,168,569 | 21.51 |
-| **gap=4 (default)** | **5,703,662** | 6,150,471 | **21.52** |
-| gap=5 | 5,705,880 | 6,147,347 | 21.51 |
-| gap=6 | 5,712,542 | 6,148,379 | 21.49 |
-| whole_row | 15,424,884 | 15,218,796 | 7.96 |
+| gap=0 | 8,222,654 | 9,553,675 | 14.93 |
+| gap=1 | 7,080,846 | 7,980,524 | 17.34 |
+| gap=2 | 6,383,154 | 6,904,032 | 19.23 |
+| gap=3 | 6,368,958 | 6,877,320 | 19.27 |
+| **gap=4 (default)** | **6,366,692** | 6,859,474 | **19.28** |
+| gap=5 | 6,368,624 | 6,855,848 | 19.28 |
+| gap=6 | 6,375,268 | 6,856,172 | 19.26 |
+| whole_row | 16,268,978 | 16,051,710 | 7.55 |
 
 ## 6. FPS ceilings — modeled, bounded, per card
 
@@ -182,15 +197,21 @@ the same arithmetic then yields measured ceilings without core changes.
   (`hgrrow.inc`, `dhgrtest.s`), CoGS pin/IRQ facts and their unverified
   electrical boundary (phase-0 audit), gh#102 handle discipline; packed 4-bpp
   framebuffer/Z/dual-shadow layout and complete `copy_to_ram` SRAM arithmetic
-  (A2-4279 + A2-4280).
+  (A2-4279 + A2-4280); viewer-at-`-Z` projection/depth ordering, outward CCW
+  `cube`/torus32 winding, 20-bit handle-generation wrap, span wire geometry
+  bounds, and HAL submit backpressure state invariants (A2-4286).
 - **Tested (HOST, this branch):** ASan+UBSan suite — handle lifecycle/stale/
-  owner cleanup, transform parity, wireframe determinism, Z-buffer occlusion
-  in both draw orders, HGR 7-bit round-trip and right-edge `x=255/256/279`,
+  owner cleanup and generation wrap, transform parity, wireframe determinism,
+  distinct-color Z occlusion in both draw orders with near-larger projection
+  and reversed-winding culling negative controls, explicit HGR palette checks,
+  HGR 7-bit round-trip and right-edge `x=255/256/279`, span geometry bounds,
   DLo-Res span round-trip, 40-frame alternating Page 1/Page 2 N-2 bit-exact
   scenes, occlusion uncover/re-cover, stale-trail dropped-frame/transport/
   provider-switch resync, 32-frame dirty-span bit-for-bit reproduction for all
-  four scenes, 8-mode gap sweep, HAL submit/poll path; Cortex-M33 compile,
-  field layout, `size`, and stack usage (`-fstack-usage`); host qualifier PASS.
+  four scenes, 8-mode gap sweep, HAL submit/poll plus BUSY/ERR shadow/page
+  preservation, full-diff retry and `needed==NULL` overflow checks; Cortex-M33
+  compile, field layout, `size`, and stack usage (`-fstack-usage`); host
+  qualifier PASS with cleanup in `finally`.
 - **Trusted (modeled assumptions):** 150 MHz render budget and per-card
   transfer throughputs in §6; A2-4249 65C02 FIFO/RAM per-span fits and
   full-copy baseline; Slot-1 ELF data/bss/text/stack measurements from the
@@ -199,9 +220,8 @@ the same arithmetic then yields measured ceilings without core changes.
   profiles can override at build time).
 - **Out of Scope:** physical flashing, hardware/MAME runs, Slot-1/Slot-6
   board bindings, IRQ wiring, kernel/65C02 consumer bytes, remote-FB protocol
-  on the wire (gh#119 parked on Backlog per owner directive), texture-mapped
-  triangles (textures are stored/resident this slice), and any git-host PR
-  (waiting for PR slot #209 to clear).
+  on the wire (gh#119 parked on Backlog per owner directive), and
+  texture-mapped triangles (textures are stored/resident this slice).
 
 ## 8. Phased integration
 

@@ -141,10 +141,12 @@ void wpu_gfx_get_span_mode(const wpu_gfx_ctx_t *ctx, uint8_t *merge_gap,
  * 40 bytes... HGR span row = byte_offset/40 in interleaved space is NOT
  * used: spans address the flat image in units of addr_row_bytes and the
  * consumer (65C02 FLUSH_SPANS) walks the same flat order; `row` here is
- * the flat row index).  `wpu_gfx_diff_spans_gap` selects merge_gap
- * 0..6 or whole_row=1 (one 40-byte span for every dirty flat row);
- * `wpu_gfx_diff_spans` uses the measured default mode. Returns bytes
- * written, or 0 with *needed set. */
+ * the flat row index). `row_bytes` must be 1..256 (u8 byte_off) and the
+ * row count <=65535 (u16le row); invalid geometry is rejected (diff
+ * returns 0 with *needed=0; apply returns -1). `wpu_gfx_diff_spans_gap`
+ * selects merge_gap 0..6 or whole_row=1 (one row_bytes span for every
+ * dirty flat row); `wpu_gfx_diff_spans` uses the measured default mode.
+ * Returns bytes written, or 0 with *needed set. */
 size_t wpu_gfx_diff_spans_gap(const uint8_t *cur, const uint8_t *prev, size_t len,
                               uint32_t row_bytes, uint8_t merge_gap, int whole_row,
                               uint8_t *out, size_t cap, size_t *needed);
@@ -157,12 +159,16 @@ int wpu_gfx_apply_spans(uint8_t *dst, size_t len, uint32_t row_bytes,
 /* Encode backbuffer and flush to an explicit destination page (0=Page 1,
  * 1=Page 2). Diffs against that page's materialized shadow (frame N-2),
  * or emits a full-page resync when the shadow is invalid. Submits via HAL
- * (if any) and advances shadow/frame state only when the span buffer fits.
- * Returns HGR span bytes written, or 0 with *needed set. */
+ * (if any) and advances shadow/valid/dlo_prev/seq/frames only when the
+ * span buffer fits and submit returns WPU_GFX_SUBMIT_OK. On buffer
+ * overflow or HAL BUSY/ERR returns 0 with *needed set to the pending batch
+ * size and leaves destination state unchanged so a retry re-emits cleanly. */
 size_t wpu_gfx_flush_page(wpu_gfx_ctx_t *ctx, wpu_gfx_hal_t *hal, uint8_t page,
                           uint8_t *span_out, size_t cap, size_t *needed);
 /* Back-compatible default flush: targets ctx->hgr_dst_page and advances to
- * the other HGR page after a successful flush (Page 1 -> Page 2 -> ...). */
+ * the other HGR page only after a successful flush (Page 1 -> Page 2 -> ...).
+ * Even when needed is NULL, internal overflow/HAL-failure detection prevents
+ * a failed flush from flipping hgr_dst_page. */
 size_t wpu_gfx_flush(wpu_gfx_ctx_t *ctx, wpu_gfx_hal_t *hal,
                      uint8_t *span_out, size_t cap, size_t *needed);
 size_t wpu_gfx_ctx_bytes(void); /* sizeof(wpu_gfx_ctx_t): SRAM budget proof */

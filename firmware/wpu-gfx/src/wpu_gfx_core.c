@@ -13,6 +13,12 @@ static const uint8_t cube_tris[12][3] = {
  {0,2,3},{0,3,1}, {4,5,7},{4,7,6}, {0,1,5},{0,5,4},
  {2,6,7},{2,7,3}, {0,4,6},{0,6,2}, {1,3,7},{1,7,5}};
 
+/* Slot generations are 20-bit handle fields (never 0); wrap within 20 bits. */
+static uint32_t next_slot_gen(uint32_t gen) {
+    gen = (gen + 1u) & 0xFFFFFu;
+    return gen ? gen : 1u;
+}
+
 void wpu_gfx_init(wpu_gfx_ctx_t *ctx) {
     uint32_t i; if (!ctx) return;
     memset(ctx, 0, sizeof *ctx);
@@ -31,7 +37,7 @@ void wpu_gfx_owner_exit(wpu_gfx_ctx_t *ctx, uint32_t owner_id) {
         wpu_gfx_slot_t *s = &ctx->slots[i];
         if (s->active && s->owner_id == owner_id) {
             s->active = 0; s->owner_id = 0; s->kind = WPU_GFX_KIND_NONE;
-            s->gen++; if (s->gen == 0) s->gen = 1;
+            s->gen = next_slot_gen(s->gen);
             memset(ctx->mesh_v[i], 0, sizeof ctx->mesh_v[i]);
             memset(ctx->tex[i], 0, sizeof ctx->tex[i]);
         }
@@ -44,7 +50,7 @@ static wpu_gfx_status_t slot_find(const wpu_gfx_ctx_t *ctx, uint32_t owner,
     if (!ctx || !owner || !handle) return WPU_GFX_ERR_PARAM;
     if (s >= WPU_GFX_MAX_SLOTS) return WPU_GFX_ERR_STALE;
     sl = &ctx->slots[s];
-    if (!sl->active || sl->gen != WPU_GFX_HANDLE_GEN(handle) ||
+    if (!sl->active || (sl->gen & 0xFFFFFu) != WPU_GFX_HANDLE_GEN(handle) ||
         WPU_GFX_HANDLE_GEN(handle) == 0) return WPU_GFX_ERR_STALE;
     if (kind != WPU_GFX_KIND_NONE && sl->kind != (uint8_t)kind) return WPU_GFX_ERR_STALE;
     if (sl->owner_id != owner) return WPU_GFX_ERR_OWNER;
@@ -64,8 +70,8 @@ static wpu_gfx_status_t slot_alloc(wpu_gfx_ctx_t *ctx, uint32_t owner,
         memset(&ctx->tex[i], 0, sizeof ctx->tex[i]);
         s->owner_id = owner; s->active = 1; s->kind = (uint8_t)kind;
         s->nv = 0; s->nt = 0; s->ne = 0; s->tex_w = 0; s->tex_h = 0;
-        if (s->gen == 0) s->gen = 1;
-        *handle_out = ((uint32_t)kind << 28) | ((s->gen & 0xFFFFFu) << 8) | i;
+        s->gen &= 0xFFFFFu; if (s->gen == 0) s->gen = 1;
+        *handle_out = ((uint32_t)kind << 28) | (s->gen << 8) | i;
         *idx_out = i; return WPU_GFX_OK;
     }
     return WPU_GFX_ERR_FULL;
@@ -101,7 +107,7 @@ wpu_gfx_status_t wpu_gfx_mesh_destroy(wpu_gfx_ctx_t *ctx, uint32_t owner, uint32
     wpu_gfx_slot_t *s;
     if (st != WPU_GFX_OK) return st;
     s = &ctx->slots[idx]; s->active = 0; s->owner_id = 0; s->kind = WPU_GFX_KIND_NONE;
-    s->gen++; if (s->gen == 0) s->gen = 1;
+    s->gen = next_slot_gen(s->gen);
     memset(ctx->mesh_v[idx], 0, sizeof ctx->mesh_v[idx]);
     memset(ctx->tex[idx], 0, sizeof ctx->tex[idx]);
     return WPU_GFX_OK;
@@ -112,13 +118,13 @@ wpu_gfx_status_t wpu_gfx_builtin_mesh(wpu_gfx_ctx_t *ctx, uint32_t owner,
     if (mesh_id >= WPU_GEOM_MESH_COUNT) return WPU_GFX_ERR_PARAM;
     if (mesh_id == 0) { /* cube */
         memcpy(tris, cube_tris, sizeof cube_tris); nt = 12;
-    } else if (mesh_id == 2) { /* torus32: 8 sectors x 4 tube pts */
+    } else if (mesh_id == 2) { /* torus32: 8 sectors x 4 tube pts; outward CCW matching cube */
         for (i = 0; i < 8; i++) {
             uint32_t a = i * 4, b = ((i + 1) & 7) * 4, t;
             for (t = 0; t < 4; t++) {
                 uint32_t t2 = (t + 1) & 3;
-                tris[3*nt+0]=(uint8_t)(a+t); tris[3*nt+1]=(uint8_t)(b+t2); tris[3*nt+2]=(uint8_t)(b+t); nt++;
-                tris[3*nt+0]=(uint8_t)(a+t); tris[3*nt+1]=(uint8_t)(a+t2); tris[3*nt+2]=(uint8_t)(b+t2); nt++;
+                tris[3*nt+0]=(uint8_t)(a+t); tris[3*nt+1]=(uint8_t)(b+t); tris[3*nt+2]=(uint8_t)(b+t2); nt++;
+                tris[3*nt+0]=(uint8_t)(a+t); tris[3*nt+1]=(uint8_t)(b+t2); tris[3*nt+2]=(uint8_t)(a+t2); nt++;
             }
         }
     }
@@ -220,10 +226,9 @@ void wpu_gfx_draw_wireframe(wpu_gfx_ctx_t *ctx, uint32_t owner, uint32_t mesh,
 }
 
 /* Scanline flat-shaded triangle: backface culling is done by caller via
- * rotated-normal sign; Z test uses 16-bit depth (smaller = nearer here:
- * depth 180+rz, rz>0 nearer viewer in geom_ref convention... we store
- * inv-depth ordering: nearer (larger rz) must win, so compare depth
- * LARGER-is-nearer transformed to zbuf = 65535-depth). */
+ * rotated-normal sign (outward nz < 0 faces viewer at -Z). Z buffer stores
+ * raw projected depth = 180+rz (clamped >=40): smaller depth is nearer, so
+ * the existing zb[off] < test keeps the nearest polygon. */
 static uint8_t shade_for(int32_t nz, uint8_t base, int use_bayer, int32_t x, int32_t y) {
     int32_t inten = nz; /* -127..127 */
     int32_t v;
@@ -265,7 +270,7 @@ static void tri(wpu_gfx_ctx_t *ctx, const wpu_gfx_pv_t *a, const wpu_gfx_pv_t *b
         /* depth at span: interpolate vertex depths by y along longest edge approx */
         {
             uint16_t dmid = (uint16_t)(((int32_t)a->depth + b->depth + c->depth) / 3);
-            uint16_t zbv = (uint16_t)(65535u - dmid);
+            uint16_t zbv = dmid; /* raw depth: smaller = nearer (viewer at -Z) */
             int32_t x0 = xs[0] < 0 ? 0 : xs[0];
             int32_t x1 = xs[1] >= (int32_t)WPU_GFX_W ? (int32_t)WPU_GFX_W - 1 : xs[1];
             for (x = x0; x <= x1; x++) {
@@ -289,13 +294,14 @@ void wpu_gfx_draw_solid(wpu_gfx_ctx_t *ctx, uint32_t owner, uint32_t mesh,
         if (ia >= ctx->slots[idx].nv || ib >= ctx->slots[idx].nv || ic >= ctx->slots[idx].nv) continue;
         ux = rot[ib].x - rot[ia].x; uy = rot[ib].y - rot[ia].y; uz = rot[ib].z - rot[ia].z;
         vx = rot[ic].x - rot[ia].x; vy = rot[ic].y - rot[ia].y; vz = rot[ic].z - rot[ia].z;
-        nz = ux * vy - uy * vx; /* z-component of normal (viewer +z out) */
-        if (nz <= 0) continue;  /* backface culled */
+        nz = ux * vy - uy * vx; /* z-component of outward normal */
+        if (nz >= 0) continue;  /* cull faces pointing away from viewer at -Z */
         {
-            /* angle-normalize: cos = nz / (|u| |v|) in 0..127 (area-free) */
+            /* angle-normalize: cos = (-nz) / (|u| |v|) in 0..127 (area-free) */
             int32_t lu = gfx_isqrt((uint32_t)(ux*ux + uy*uy + uz*uz));
             int32_t lv = gfx_isqrt((uint32_t)(vx*vx + vy*vy + vz*vz));
-            int32_t nl = (lu && lv) ? (int32_t)(((int64_t)nz * 127) / ((int64_t)lu * lv)) : 0;
+            int64_t nzn = -(int64_t)nz;
+            int32_t nl = (lu && lv) ? (int32_t)((nzn * 127) / ((int64_t)lu * lv)) : 0;
             if (nl > 127) nl = 127;
             if (nl < 0) nl = 0;
             tri(ctx, &pv[ia], &pv[ib], &pv[ic], nl, base_color, use_bayer);
@@ -356,6 +362,13 @@ void wpu_gfx_encode_dlo(const wpu_gfx_ctx_t *ctx, uint8_t out[WPU_GFX_DLORES_BYT
 /* Emit one span record into a flat image stream. total is the running
  * wire size; when out is NULL or the record exceeds cap, only total is
  * advanced so callers still get an exact *needed value. */
+static int span_geom_valid(size_t len, uint32_t row_bytes) {
+    /* Wire boff is u8 (row_bytes <=256) and row is u16le (<=65535 rows). */
+    if (!row_bytes || row_bytes > 256u) return 0;
+    if (len > (size_t)65535u * (size_t)row_bytes) return 0;
+    return 1;
+}
+
 static size_t span_emit(uint8_t *out, size_t cap, size_t total,
                         uint32_t row, uint32_t boff, size_t clen,
                         const uint8_t *payload) {
@@ -394,7 +407,10 @@ size_t wpu_gfx_diff_spans_gap(const uint8_t *cur, const uint8_t *prev, size_t le
                               uint32_t row_bytes, uint8_t merge_gap, int whole_row,
                               uint8_t *out, size_t cap, size_t *needed) {
     size_t i = 0, total = 0;
-    if (!cur || !prev || !row_bytes) { if (needed) *needed = 0; return 0; }
+    if (!cur || !prev || !span_geom_valid(len, row_bytes)) {
+        if (needed) *needed = 0;
+        return 0;
+    }
     if (merge_gap > WPU_GFX_SPAN_GAP_MAX) merge_gap = WPU_GFX_SPAN_GAP_MAX;
     if (whole_row) {
         size_t pos;
@@ -481,7 +497,7 @@ void wpu_gfx_get_span_mode(const wpu_gfx_ctx_t *ctx, uint8_t *merge_gap,
 int wpu_gfx_apply_spans(uint8_t *dst, size_t len, uint32_t row_bytes,
                         const uint8_t *spans, size_t spans_len) {
     size_t i = 0;
-    if (!dst || !spans || !row_bytes) return -1;
+    if (!dst || !spans || !span_geom_valid(len, row_bytes)) return -1;
     while (i < spans_len) {
         uint32_t row, boff, slen; size_t off;
         if (i + WPU_GFX_SPAN_HDR > spans_len) return -1;
@@ -497,7 +513,7 @@ int wpu_gfx_apply_spans(uint8_t *dst, size_t len, uint32_t row_bytes,
 }
 size_t wpu_gfx_flush_page(wpu_gfx_ctx_t *ctx, wpu_gfx_hal_t *hal, uint8_t page,
                           uint8_t *span_out, size_t cap, size_t *needed) {
-    size_t n;
+    size_t n, req = 0;
     if (!ctx || page >= WPU_GFX_HGR_PAGES) {
         if (needed) *needed = 0;
         return 0;
@@ -505,36 +521,41 @@ size_t wpu_gfx_flush_page(wpu_gfx_ctx_t *ctx, wpu_gfx_hal_t *hal, uint8_t page,
     wpu_gfx_encode_hgr(ctx, ctx->hgr_cur);
     if (!ctx->hgr_shadow_valid[page]) {
         n = emit_full_spans(ctx->hgr_cur, WPU_GFX_HGR_BYTES, 40,
-                            span_out, cap, needed);
+                            span_out, cap, &req);
     } else {
         n = wpu_gfx_diff_spans_gap(ctx->hgr_cur, ctx->hgr_shadow[page],
                                    WPU_GFX_HGR_BYTES, 40,
                                    ctx->span_merge_gap,
                                    ctx->span_whole_row,
-                                   span_out, cap, needed);
+                                   span_out, cap, &req);
     }
     wpu_gfx_encode_dlo(ctx, ctx->dlo_cur);
-    if (n) {
-        if (hal && hal->submit) {
-            ctx->seq++;
-            (void)hal->submit(hal, span_out, n, ctx->seq);
+    if (needed) *needed = req;
+    if (!n) return 0;
+    if (hal && hal->submit) {
+        uint32_t next_seq = ctx->seq + 1u;
+        if (hal->submit(hal, span_out, n, next_seq) != WPU_GFX_SUBMIT_OK) {
+            /* BUSY/ERR: batch was not accepted; keep shadow, valid flag,
+             * dlo_prev, seq and frames unchanged so retry re-emits it. */
+            return 0;
         }
-        memcpy(ctx->hgr_shadow[page], ctx->hgr_cur, WPU_GFX_HGR_BYTES);
-        ctx->hgr_shadow_valid[page] = 1;
-        memcpy(ctx->dlo_prev, ctx->dlo_cur, WPU_GFX_DLORES_BYTES);
-        ctx->frames++;
+        ctx->seq = next_seq;
     }
+    memcpy(ctx->hgr_shadow[page], ctx->hgr_cur, WPU_GFX_HGR_BYTES);
+    ctx->hgr_shadow_valid[page] = 1;
+    memcpy(ctx->dlo_prev, ctx->dlo_cur, WPU_GFX_DLORES_BYTES);
+    ctx->frames++;
     return n;
 }
 
 size_t wpu_gfx_flush(wpu_gfx_ctx_t *ctx, wpu_gfx_hal_t *hal,
                      uint8_t *span_out, size_t cap, size_t *needed) {
-    size_t n;
+    size_t n, req = 0;
     uint8_t page;
     if (!ctx) { if (needed) *needed = 0; return 0; }
     page = (uint8_t)(ctx->hgr_dst_page & 1u);
-    n = wpu_gfx_flush_page(ctx, hal, page, span_out, cap, needed);
-    if (n > 0 || (!needed || *needed == 0))
-        ctx->hgr_dst_page = (uint8_t)(page ^ 1u);
+    n = wpu_gfx_flush_page(ctx, hal, page, span_out, cap, &req);
+    if (needed) *needed = req;
+    if (n > 0 || req == 0) ctx->hgr_dst_page = (uint8_t)(page ^ 1u);
     return n;
 }
