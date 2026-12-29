@@ -14,6 +14,17 @@
 
 #include <cogs.h>
 
+/* A2-4119 red-first fallbacks: the fixed SDK defines these in cogs.h /
+ * errno.h; the guards let this suite compile against the pre-fix tree so
+ * every new test fails on behaviour, not on a missing macro. */
+#ifndef COGS_AQ_QUARANTINED
+#define COGS_AQ_QUARANTINED 5
+#endif
+#ifndef EMSGSIZE
+#define EMSGSIZE 90
+#endif
+#define A2_4119_CLOCK_BAD 0xFFFFFFFFUL
+
 /* sdk/maux/include/errno.h's non-cc65 arm addresses _errno directly (the
  * LLVM-MOS library defines it; the host test owns the one definition). */
 int _errno;
@@ -35,10 +46,11 @@ static void check(int cond, const char *what)
 
 #define QMAX 8
 #define SMAX 8
+#define FAKE_PAYLOAD_MAX (COGS_AQ_FRAME_MAX + 80)
 
 struct frame {
     unsigned char op;
-    unsigned char payload[COGS_AQ_FRAME_MAX];
+    unsigned char payload[FAKE_PAYLOAD_MAX];
     unsigned len;
 };
 
@@ -51,6 +63,7 @@ struct fake {
     struct frame sent[SMAX];/* what we wrote to the card */
     int sn;
     int recv_err;
+    int flush_on_acquire;   /* transport resync drops the stale FIFO */
 };
 
 static int fx_acquire(void *ctx)
@@ -65,6 +78,8 @@ static int fx_acquire(void *ctx)
         return -1;
     }
     f->lease = 1;
+    if (f->flush_on_acquire)
+        f->qh = f->qn = 0;
     return 0;
 }
 
@@ -300,11 +315,248 @@ static void test_error_and_timeout(void)
           "the timeout fails the transaction");
     check(cogs_aq_poll(&aq, &ev) == 0, "the timeout is reported once, not again");
 
+    check(aq.state == COGS_AQ_QUARANTINED,
+          "the timeout quarantines the session");
+    check(cogs_aq_submit(&aq, 0x05, 0x85, 0, 0, 100) == -1 && errno == EIO,
+          "a quarantined session refuses a new submit with EIO");
+    check(cogs_aq_poll(&aq, &ev) == -1 && errno == EIO,
+          "a quarantined session polls fail-closed with EIO");
+
+    cogs_aq_close(&aq);
+    memset(&aq, 0, sizeof aq);
+    memset(&f, 0, sizeof f);
+    check(cogs_aq_open(&aq, &XPORT, &f) == 0, "open for a transport error");
+    check(cogs_aq_submit(&aq, 0x05, 0x85, 0, 0, 2000) == 0,
+          "submit before the transport error");
     f.recv_err = EIO;
     check(cogs_aq_poll(&aq, &ev) == -1 && errno == EIO,
           "a transport read error is passed through");
-    check(aq.state == COGS_AQ_FAILED, "and fails the transaction");
+    check(aq.state == COGS_AQ_QUARANTINED,
+          "a transport read error quarantines the session");
+    check(cogs_aq_submit(&aq, 0x05, 0x85, 0, 0, 100) == -1 && errno == EIO,
+          "the desynced session refuses a new submit");
     f.recv_err = 0;
+    cogs_aq_close(&aq);
+}
+
+/* A2-4119 F1: raw 32-bit 60 Hz ticks, wrap-safe across both the old 16-bit
+ * *17 wrap (65,536 ticks = 18.2 minutes) and the 32-bit wrap. */
+static void test_clock_wrap_and_conversion(void)
+{
+    static struct cogs_aq aq;
+    static struct fake f;
+    struct cogs_aq_event ev;
+
+    memset(&aq, 0, sizeof aq);
+    memset(&f, 0, sizeof f);
+    f.clock = 65530UL;
+    check(cogs_aq_open(&aq, &XPORT, &f) == 0, "wrap16: open");
+    check(cogs_aq_submit(&aq, 0x05, 0x85, 0, 0, 1000) == 0,
+          "wrap16: submit 1000 ms at tick 65,530");
+    f.clock = 65588UL;
+    check(cogs_aq_poll(&aq, &ev) == 0,
+          "wrap16: not expired one tick before 1000 ms");
+    f.clock = 65589UL;
+    check(cogs_aq_poll(&aq, &ev) == 1 && ev.kind == COGS_AQ_TIMEOUT,
+          "wrap16: timeout fires across the 65,536 tick boundary");
+    check(aq.state == COGS_AQ_QUARANTINED, "wrap16: quarantined on timeout");
+    cogs_aq_close(&aq);
+
+    memset(&aq, 0, sizeof aq);
+    memset(&f, 0, sizeof f);
+    f.clock = 0xFFFFFFF0UL;
+    check(cogs_aq_open(&aq, &XPORT, &f) == 0, "wrap32: open");
+    check(cogs_aq_submit(&aq, 0x05, 0x85, 0, 0, 1000) == 0,
+          "wrap32: submit at 0xFFFFFFF0");
+    f.clock = 0x0000002AUL;
+    check(cogs_aq_poll(&aq, &ev) == 0,
+          "wrap32: not expired before the 32-bit wrap deadline");
+    f.clock = 0x0000002BUL;
+    check(cogs_aq_poll(&aq, &ev) == 1 && ev.kind == COGS_AQ_TIMEOUT,
+          "wrap32: timeout fires across 0xFFFFFFFF -> 0");
+    cogs_aq_close(&aq);
+
+    memset(&aq, 0, sizeof aq);
+    memset(&f, 0, sizeof f);
+    f.clock = A2_4119_CLOCK_BAD;
+    check(cogs_aq_open(&aq, &XPORT, &f) == 0, "clockbad: open");
+    check(cogs_aq_submit(&aq, 0x05, 0x85, 0, 0, 1000) == -1 && errno == EIO &&
+              f.sn == 0 && aq.state == COGS_AQ_FAILED,
+          "clockbad: a timed submit fails EIO without sending");
+    f.clock = 1000UL;
+    check(cogs_aq_submit(&aq, 0x05, 0x85, 0, 0, 1000) == 0,
+          "clockbad: submit succeeds once the clock runs");
+    f.clock = A2_4119_CLOCK_BAD;
+    check(cogs_aq_poll(&aq, &ev) == -1 && errno == EIO &&
+              aq.state == COGS_AQ_QUARANTINED,
+          "clockbad: a vanishing clock fails EIO instead of hanging");
+    cogs_aq_close(&aq);
+}
+
+/* A2-4119 F2: a late reply from a timed-out request must never complete
+ * the next request; quarantine until an explicit reset/reopen. */
+static void test_late_reply_quarantine(void)
+{
+    static struct cogs_aq aq;
+    static struct fake f;
+    struct cogs_aq_event ev;
+
+    memset(&aq, 0, sizeof aq);
+    memset(&f, 0, sizeof f);
+    f.clock = 1000UL;
+    check(cogs_aq_open(&aq, &XPORT, &f) == 0, "late: open");
+    check(cogs_aq_submit(&aq, 0x05, 0x85, 0, 0, 1000) == 0,
+          "late: first request in flight");
+    f.clock = 1059UL;
+    check(cogs_aq_poll(&aq, &ev) == 1 && ev.kind == COGS_AQ_TIMEOUT,
+          "late: first request times out");
+    check(aq.state == COGS_AQ_QUARANTINED, "late: session quarantined");
+    check(cogs_aq_submit(&aq, 0x05, 0x85, 0, 0, 1000) == -1 && errno == EIO &&
+              f.sn == 1,
+          "late: next submit fails EIO before any send");
+    fx_push(&f, 0x85, (const unsigned char *)"\x01\x02", 2);
+    check(cogs_aq_poll(&aq, &ev) == -1 && errno == EIO,
+          "late: quarantined poll refuses to read the late reply");
+    check(f.qn == 1 && aq.state == COGS_AQ_QUARANTINED,
+          "late: the late reply is still queued and the session stays quarantined");
+
+    /* Reopen is the explicit reset: the transport resync flushes the stale
+     * queue (port acquire/clean=0 -> first-send flush), then a new request
+     * completes only from its own reply. */
+    f.flush_on_acquire = 1;
+    cogs_aq_close(&aq);
+    check(cogs_aq_open(&aq, &XPORT, &f) == 0 && aq.state == COGS_AQ_IDLE,
+          "late: close/reopen clears the quarantine");
+    check(cogs_aq_submit(&aq, 0x05, 0x85, 0, 0, 1000) == 0 && f.sn == 2,
+          "late: the reopened session submits again");
+    check(cogs_aq_poll(&aq, &ev) == 0,
+          "late: no stale reply survives the reopen resync");
+    fx_push(&f, 0x85, (const unsigned char *)"\x03\x04", 2);
+    check(cogs_aq_poll(&aq, &ev) == 1 && ev.kind == 0x85 && ev.len == 2 &&
+              memcmp(cogs_aq_payload(&aq), "\x03\x04", 2) == 0,
+          "late: the fresh reply completes the fresh request");
+    cogs_aq_close(&aq);
+}
+
+/* A2-4119 F7: a transport that reports a payload longer than aq->buf is an
+ * explicit error, never a silently truncated event. */
+static void test_oversize_payload(void)
+{
+    static struct cogs_aq aq;
+    static struct fake f;
+    static unsigned char big[FAKE_PAYLOAD_MAX];
+    struct cogs_aq_event ev;
+
+    memset(&aq, 0, sizeof aq);
+    memset(&f, 0, sizeof f);
+    memset(big, 0x5A, sizeof big);
+    check(cogs_aq_open(&aq, &XPORT, &f) == 0, "oversize: open");
+    check(cogs_aq_submit(&aq, 0x20, COGS_AQ_HTTP_DONE, "\x00\x00", 2, 1000) == 0,
+          "oversize: request in flight");
+    fx_push(&f, COGS_AQ_DATA, big, COGS_AQ_FRAME_MAX + 60u);
+    check(cogs_aq_poll(&aq, &ev) == -1 && errno == EMSGSIZE &&
+              aq.last_err == EMSGSIZE && aq.state == COGS_AQ_FAILED,
+          "oversize: explicit EMSGSIZE error, no truncated event");
+    check(cogs_aq_poll(&aq, &ev) == 0,
+          "oversize: the frame was consumed and nothing is left");
+    check(cogs_aq_submit(&aq, 0x20, COGS_AQ_HTTP_DONE, "\x00\x00", 2, 1000) == 0,
+          "oversize: a fresh submit is allowed after the consumed error");
+    fx_push(&f, COGS_AQ_DATA, big, COGS_AQ_FRAME_MAX);
+    check(cogs_aq_poll(&aq, &ev) == 1 && ev.kind == COGS_AQ_DATA &&
+              ev.len == COGS_AQ_FRAME_MAX &&
+              memcmp(cogs_aq_payload(&aq), big, COGS_AQ_FRAME_MAX) == 0,
+          "oversize: the exact COGS_AQ_FRAME_MAX payload still fits");
+    cogs_aq_close(&aq);
+}
+
+/* A2-4119 F8: filter socket-scoped events by the in-flight request's socket. */
+static void test_socket_demux(void)
+{
+    static struct cogs_aq aq;
+    static struct fake f;
+    static const unsigned char http0[] = { 0, 0 };
+    static const unsigned char http1[] = { 1, 0 };
+    static const unsigned char err3[] = { 3, 9, 1, 'X' };
+    static const unsigned char err0[] = { 0, 6, 1, 'X' };
+    static const unsigned char errff[] = { 0xFF, 10, 1, 'X' };
+    static const unsigned char done3[] = { 3, 0x2C, 0x01, 0, 0, 0, 0 };
+    static const unsigned char done0[] = { 0, 0xC8, 0, 10, 0, 0, 0 };
+    static const unsigned char data3[] = { 3, 'A', 'B' };
+    static const unsigned char connected1[] = { 1, 0 };
+    static const unsigned char connected2[] = { 2, 0 };
+    static const unsigned char conn2[] = { 2, 0, 0, 0 };
+    struct cogs_aq_event ev;
+
+    memset(&aq, 0, sizeof aq);
+    memset(&f, 0, sizeof f);
+    check(cogs_aq_open(&aq, &XPORT, &f) == 0, "demux: open");
+    check(cogs_aq_submit(&aq, 0x20, COGS_AQ_HTTP_DONE, http0, sizeof http0, 1000) == 0,
+          "demux: HTTP on socket 0 in flight");
+    fx_push(&f, COGS_AQ_ERROR, err3, sizeof err3);
+    check(cogs_aq_poll(&aq, &ev) == 0 && aq.state == COGS_AQ_BUSY &&
+              aq.skipped == 1 && aq.card_err == 0,
+          "demux: foreign socket 3 ERROR is counted skipped, not fatal");
+    fx_push(&f, COGS_AQ_HTTP_DONE, done3, sizeof done3);
+    check(cogs_aq_poll(&aq, &ev) == 0 && aq.state == COGS_AQ_BUSY &&
+              aq.skipped == 2 && aq.matches == 0,
+          "demux: foreign socket 3 HTTP_DONE is counted skipped");
+    fx_push(&f, COGS_AQ_DATA, data3, sizeof data3);
+    check(cogs_aq_poll(&aq, &ev) == 0 && aq.state == COGS_AQ_BUSY &&
+              aq.skipped == 3,
+          "demux: foreign socket 3 DATA is counted skipped");
+    fx_push(&f, COGS_AQ_HTTP_DONE, done0, sizeof done0);
+    check(cogs_aq_poll(&aq, &ev) == 1 && ev.kind == COGS_AQ_HTTP_DONE &&
+              ev.len == sizeof done0 && cogs_aq_payload(&aq)[0] == 0 &&
+              aq.state == COGS_AQ_DONE && aq.matches == 1,
+          "demux: socket 0 HTTP_DONE completes the transaction");
+
+    check(cogs_aq_submit(&aq, 0x20, COGS_AQ_HTTP_DONE, http0, sizeof http0, 1000) == 0,
+          "demux: second HTTP on socket 0");
+    fx_push(&f, COGS_AQ_ERROR, err0, sizeof err0);
+    check(cogs_aq_poll(&aq, &ev) == 1 && ev.kind == COGS_AQ_ERROR &&
+              ev.card_err == 6 && aq.state == COGS_AQ_FAILED,
+          "demux: socket 0 ERROR still fails our transaction");
+    f.sn = 0;
+    check(cogs_aq_submit(&aq, 0x20, COGS_AQ_HTTP_DONE, http0, sizeof http0, 1000) == 0,
+          "demux: third HTTP on socket 0");
+    fx_push(&f, COGS_AQ_ERROR, errff, sizeof errff);
+    check(cogs_aq_poll(&aq, &ev) == 1 && ev.kind == COGS_AQ_ERROR &&
+              ev.card_err == 10 && aq.state == COGS_AQ_FAILED,
+          "demux: command-scoped ERROR $FF still fails our transaction");
+
+    check(cogs_aq_submit(&aq, 0x20, COGS_AQ_HTTP_DONE, http1, sizeof http1, 1000) == 0,
+          "demux: HTTP on socket 1");
+    fx_push(&f, COGS_AQ_HTTP_DONE, done0, sizeof done0);
+    check(cogs_aq_poll(&aq, &ev) == 0 && aq.state == COGS_AQ_BUSY &&
+              aq.skipped == 4,
+          "demux: socket 0 HTTP_DONE cannot complete socket 1");
+    fx_push(&f, COGS_AQ_HTTP_DONE, done3, sizeof done3);
+    check(cogs_aq_poll(&aq, &ev) == 0 && aq.state == COGS_AQ_BUSY &&
+              aq.skipped == 5,
+          "demux: socket 3 HTTP_DONE cannot complete socket 1");
+    check(cogs_aq_submit(&aq, 0x10, 0x90, conn2, sizeof conn2, 1000) == -1 &&
+              errno == EBUSY,
+          "demux: socket 1 is still busy");
+    fx_push(&f, COGS_AQ_HTTP_DONE, done0, sizeof done0);
+    fx_push(&f, COGS_AQ_HTTP_DONE, done0, sizeof done0);
+    /* Drain nothing: the queue holds two frames; first is foreign, second too.
+     * Replace with the matching socket 1 frame after draining. */
+    check(cogs_aq_poll(&aq, &ev) == 0 && cogs_aq_poll(&aq, &ev) == 0,
+          "demux: two more foreign socket 0 completions skipped");
+    fx_push(&f, COGS_AQ_DATA, (const unsigned char *)"\x01\xAA", 2);
+    check(cogs_aq_poll(&aq, &ev) == 1 && ev.kind == COGS_AQ_DATA &&
+              aq.state == COGS_AQ_DONE,
+          "demux: a socket 1 DATA frame does not complete the HTTP request");
+
+    check(cogs_aq_submit(&aq, 0x10, 0x90, conn2, sizeof conn2, 1000) == 0,
+          "demux: CONNECT on socket 2");
+    fx_push(&f, 0x90, connected1, sizeof connected1);
+    check(cogs_aq_poll(&aq, &ev) == 0 && aq.state == COGS_AQ_BUSY,
+          "demux: foreign CONNECTED socket 1 is skipped");
+    fx_push(&f, 0x90, connected2, sizeof connected2);
+    check(cogs_aq_poll(&aq, &ev) == 1 && ev.kind == 0x90 &&
+              aq.state == COGS_AQ_DONE,
+          "demux: CONNECTED socket 2 completes the CONNECT");
     cogs_aq_close(&aq);
 }
 
@@ -363,8 +615,6 @@ static void test_limits(void)
     check(cogs_aq_submit(&aq, 0x31, 0xB1, big, COGS_AQ_FRAME_MAX - 3u, 0) == 0,
           "the maximum payload (COGS_AQ_FRAME_MAX - 3) is accepted");
 
-    /* A payload longer than the receive buffer is cut, and the frame is
-     * still consumed: the transport reports the true length. */
     fx_push(&f, COGS_AQ_DATA, spare, 0);
     check(cogs_aq_poll(&aq, &ev) == 1 && ev.len == 0,
           "a zero-length DATA frame is a valid event");
@@ -378,6 +628,10 @@ int main(void)
     test_submit_and_data();
     test_interleaved_and_foreign();
     test_error_and_timeout();
+    test_clock_wrap_and_conversion();
+    test_late_reply_quarantine();
+    test_oversize_payload();
+    test_socket_demux();
     test_raw_write_and_reopen();
     test_limits();
     printf("cogs_async: %d checks, %d failed\n", checks, fails);
