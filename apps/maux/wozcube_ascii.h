@@ -10,17 +10,42 @@
 #define WOZ_ASCII_ROWS 24
 #define WOZ_ASCII_LORES_FB_BYTES 800
 
-/* Backend #1 (ASCII cell buffer, 1944 B) and backend #2 (Lo-Res shadow
- * framebuffer, 20x40 = 800 B) are mutually exclusive display backends.
- * Share one static union so Lo-Res reuses woz_ascii_buf with 0 extra BSS
- * bytes (A2-4132).  The macros keep the existing woz_ascii_buf[...] API
- * for wozcube.c/host tests while woz_lores_fb names the 800-byte shadow. */
+/* Backend #1 (ASCII cell buffer, 1944 B), backend #2 (Lo-Res shadow
+ * framebuffer, 20x40 = 800 B), and backend #3 (Double Lo-Res shadow,
+ * Aux[800] + Main[800] = 1,600 B) are mutually exclusive display
+ * backends.  Share one static union so Lo-Res and Double Lo-Res reuse
+ * woz_ascii_buf with 0 extra BSS bytes (A2-4132/A2-4142).  The macros
+ * keep the existing woz_ascii_buf[...] API and name both double shadow
+ * banks; fb aliases the first 800 bytes (Aux for Double Lo-Res). */
+/* Protect the required `main[800]` field from host tests that include
+ * wozcube.c with `#define main wozcube_program_main` (repo test idiom). */
+#ifdef main
+#pragma push_macro("main")
+#undef main
+#define WOZ_ASCII_RESTORE_MAIN_MACRO 1
+#endif
 static union woz_ascii_lores_shared {
     char ascii_buf[WOZ_ASCII_ROWS][WOZ_ASCII_COLS + 1];
     uint8_t fb[WOZ_ASCII_LORES_FB_BYTES];
+    struct { uint8_t aux[800]; uint8_t main[800]; } dlores;
 } woz_ascii_lores_shared;
+#ifdef WOZ_ASCII_RESTORE_MAIN_MACRO
+#pragma pop_macro("main")
+#undef WOZ_ASCII_RESTORE_MAIN_MACRO
+#endif
+#if defined(__GNUC__) || defined(__clang__)
+static int g_lores __attribute__((unused)); /* 0 ascii, 1 lores, 2 dlores */
+#else
+static int g_lores;
+#endif
 #define woz_ascii_buf (woz_ascii_lores_shared.ascii_buf)
 #define woz_lores_fb (woz_ascii_lores_shared.fb)
+#define woz_dlores_aux (woz_ascii_lores_shared.dlores.aux)
+/* 800-B array lvalue view of the main bank without the token `main`, safe
+ * for host tests compiling wozcube.c under `#define main ...`; the cast
+ * keeps GCC array-bounds diagnostics honest for indices 0..799. */
+#define woz_dlores_main \
+    (*((uint8_t (*)[800])(void *)(woz_ascii_lores_shared.dlores.aux + 800)))
 
 static void woz_ascii_line(int x0, int y0, int x1, int y1, char ch)
 {

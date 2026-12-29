@@ -5,6 +5,8 @@
  *   wozcube --ascii       plain rows/frame (--frames mode; no ANSI)
  *   wozcube --backend lores  40x40 16-color Mixed-Mode Lo-Res page 1 +
  *                         4-line HUD (local console only; exit 3 if not)
+ *   wozcube --backend dlores 80x40 16-color Mixed-Mode Double Lo-Res
+ *                         Main+Aux page 1 + 4-line 80-col HUD (A2-4142)
  *   wozcube -h|--help     usage, exit 0; bad args exit 2
  *   --engine cpu|wpu|auto geometry provider (A2-4106): wpu is forced and
  *                         exits 3 with a reason if unavailable; auto probes
@@ -26,10 +28,10 @@
 #include <errno.h>
 #endif
 #include "cli_help.h"
-#include "tui_diff.h"
 #include "wozcube_core.h"
 #include "wozcube_ascii.h"
 #include "wozcube_lores.h"
+#include "wozcube_dlores.h"
 #include "wozgl.h"
 #include "wozgl_wpu.h"
 
@@ -37,16 +39,75 @@
  * staging buffer is flushed at row boundaries when full (A2-4127 size
  * budget: exact same byte stream, 128 B instead of a full 2176 B frame). */
 static char outbuf[128];
-static tui_diff_t diffc;
+/* Compact dirty-row cache (A2-4142): same row-diff semantics as
+ * tui_diff_take but stores length + two independent 16-bit hashes per row
+ * (~150 B) instead of 24x81 previous bytes (~1.9 KiB BSS).  This frees
+ * headroom so the Double Lo-Res backend fits under $BE00 with 0 extra
+ * shadow BSS; ASCII output remains deterministic (identical rows suppress,
+ * changed rows emit CUP+row+ESC[K). */
+typedef struct {
+    uint16_t h1[WOZ_ROWS], h2[WOZ_ROWS];
+    uint8_t len[WOZ_ROWS], valid[WOZ_ROWS];
+    uint8_t active;
+    int row0, col0, prev_rows;
+} woz_diff_t;
+static woz_diff_t diffc;
+
+static void woz_diff_reset(woz_diff_t *d)
+{
+    memset(d->valid, 0, sizeof d->valid);
+    d->active = 0;
+    d->prev_rows = 0;
+}
+
+static void woz_diff_begin(woz_diff_t *d, int row0, int col0)
+{
+    if (!d->active || d->row0 != row0 || d->col0 != col0) {
+        memset(d->valid, 0, sizeof d->valid);
+        d->active = 1;
+        d->row0 = row0;
+        d->col0 = col0;
+        d->prev_rows = 0;
+    }
+}
+
+static int woz_diff_take(woz_diff_t *d, int r, const char *line)
+{
+    uint16_t h1 = 0, h2 = 0;
+    uint8_t n = 0;
+
+    if (r < 0 || r >= WOZ_ROWS)
+        return 1;
+    while (line[n] && n < WOZ_COLS) {
+        uint8_t c = (uint8_t)line[n];
+        h1 = (uint16_t)(h1 + c);
+        h2 = (uint16_t)((uint16_t)((h2 << 1) | (h2 >> 15)) ^ c);
+        ++n;
+    }
+    if (d->valid[r] && d->len[r] == n &&
+        d->h1[r] == h1 && d->h2[r] == h2)
+        return 0;
+    d->h1[r] = h1;
+    d->h2[r] = h2;
+    d->len[r] = n;
+    d->valid[r] = 1;
+    return 1;
+}
+
+static int woz_diff_end(woz_diff_t *d, int nrows)
+{
+    int prev = d->prev_rows;
+    d->prev_rows = nrows;
+    return prev;
+}
 
 static void usage(int fd)
 {
-    const char *u = "usage: wozcube [--frames N] [--backend ascii|lores|--ascii] [--engine cpu|wpu|auto]\n"
+    const char *u = "usage: wozcube [--frames N] [--backend ascii|lores|dlores|--ascii] [--engine cpu|wpu|auto]\n"
                     "               [--mesh cube|icosa|torus32|mesh64]\n"
-                    "  backends: ascii (80x24; --backend ascii = diff ANSI, --ascii = plain)\n"
-                    "            lores (40x40 + 4-line HUD, direct page1; local console only, exit 3 if not)\n"
-                    "  (interactive) q quit, space pause, +/- speed, a axes, r reset,\n"
-                    "  w/e CPU<->WPU (same pose), m next mesh\n";
+                    "  ascii 80x24 (diff ANSI; --ascii plain); lores 40x40 page1;\n"
+                    "  dlores 80x40 Main+Aux page1 + 4-line HUD; local console only (exit 3)\n"
+                    "  keys: q quit, space pause, +/- speed, a axes, r reset, w/e CPU<->WPU, m mesh\n";
     (void)write(fd, u, strlen(u));
 }
 static unsigned long now_ticks(void)
@@ -92,7 +153,7 @@ static int wait_key(unsigned ticks)
  * 2-digit row LUT (no per-row division/mod for ESC[row;colH), one
  * strlen per emitted row, and ESC[K only when the row is shorter
  * than 80 cols (full rows already overwrite every cell). Unchanged
- * rows are still suppressed by tui_diff_take's dirty-row cache. */
+ * rows are still suppressed by the dirty-row cache. */
 static const char woz_row2[25][2] = {
     {'0','1'},{'0','2'},{'0','3'},{'0','4'},{'0','5'},{'0','6'},{'0','7'},{'0','8'},{'0','9'},
     {'1','0'},{'1','1'},{'1','2'},{'1','3'},{'1','4'},{'1','5'},{'1','6'},{'1','7'},{'1','8'},{'1','9'},
@@ -100,9 +161,9 @@ static const char woz_row2[25][2] = {
 static void emit_diff(void)
 {
     int n = 0, r;
-    tui_diff_begin(&diffc, 0, 0);
+    woz_diff_begin(&diffc, 0, 0);
     for (r = 0; r < WOZ_ROWS; r++) {
-        if (tui_diff_take(&diffc, r, woz_ascii_buf[r])) {
+        if (woz_diff_take(&diffc, r, woz_ascii_buf[r])) {
             char esc[8]; int m = 0;
             size_t len = strlen(woz_ascii_buf[r]);
             esc[m++] = '\033'; esc[m++] = '[';
@@ -118,7 +179,7 @@ static void emit_diff(void)
             }
         }
     }
-    (void)tui_diff_end(&diffc, WOZ_ROWS);
+    (void)woz_diff_end(&diffc, WOZ_ROWS);
     if (n) (void)write(1, outbuf, (size_t)n);
 }
 static void emit_ascii(void)
@@ -179,7 +240,7 @@ enum { ENG_CPU = 0, ENG_WPU = 1, ENG_AUTO = 2 };
 static uint8_t g_mesh, g_req_engine, g_wpu_reason;
 static wz_mesh_t g_handle[WPU_GEOM_MESH_COUNT];
 static unsigned g_fps[WPU_GEOM_MESH_COUNT][2]; /* sampled fps x10 per engine */
-static int g_ascii, g_lores;
+static int g_ascii;
 
 static void present_cb(void)
 {
@@ -221,7 +282,7 @@ static WOZCUBE_NOINLINE void woz_build_hud_lores(char *buf, const woz_state_t *s
         sp10 = (unsigned)((g_fps[g_mesh][1] * 10UL) / g_fps[g_mesh][0]);
         sp100 = (unsigned)((g_fps[g_mesh][1] * 100UL) / g_fps[g_mesh][0]);
     }
-    p = hud_add(p, "WOZCUBE LORES ");
+    p = hud_add(p, g_lores == 2 ? "WOZCUBE DLORES " : "WOZCUBE LORES ");
     p = hud_add(p, wpu_geom_meshes[g_mesh].name);
     p = hud_add(p, wz.engine == WZ_GEOM_WPU ? " ENG:WPU" : " ENG:CPU");
     *p++ = '\n';
@@ -318,23 +379,29 @@ int main(int argc, char **argv)
     if (backend_name) {
         if (woz_streq(backend_name, "ascii")) {
             /* default ASCII backend (diff ANSI or --ascii plain rows) */
-        } else if (woz_streq(backend_name, "lores")) {
+        } else if (woz_streq(backend_name, "lores") ||
+                   woz_streq(backend_name, "dlores")) {
             if (g_ascii) {
-                const char *bad = "wozcube: --backend lores conflicts with --ascii\n";
+                const char *bad = "wozcube: --backend lores/dlores conflicts with --ascii\n";
                 (void)write(2, bad, strlen(bad));
                 return 2;
             }
-            g_lores = 1;
-            be = &woz_lores_backend;
+            if (woz_streq(backend_name, "dlores")) {
+                g_lores = 2;
+                be = &woz_dlores_backend;
+            } else {
+                g_lores = 1;
+                be = &woz_lores_fast_backend;
+            }
         } else {
-            const char *bad = "wozcube: unknown backend; supported backends: ascii, lores\n";
+            const char *bad = "wozcube: unknown backend; supported backends: ascii, lores, dlores\n";
             (void)write(2, bad, strlen(bad));
             return 2;
         }
     }
 #if defined(__mos__)
     if (g_lores && !woz_lores_stdout_is_local_console()) {
-        const char *bad = "wozcube: --backend lores requires a local console on stdout (fd 1 SYS_FDSTAT 0x80..0x83)\n";
+        const char *bad = "wozcube: --backend lores/dlores requires a local console on stdout (fd 1 SYS_FDSTAT 0x80..0x83)\n";
         (void)write(2, bad, strlen(bad));
         return 3;
     }
@@ -343,7 +410,7 @@ int main(int argc, char **argv)
                (g_ascii ? "plain-rows" : "ansi-diff")) != WZ_OK) {
 #if defined(__mos__)
         if (g_lores) {
-            const char *bad = "wozcube: --backend lores init failed (local console/signal setup)\n";
+            const char *bad = "wozcube: --backend lores/dlores init failed (local console/signal setup)\n";
             (void)write(2, bad, strlen(bad));
             return 3;
         }
@@ -365,7 +432,7 @@ int main(int argc, char **argv)
     }
 
     woz_init(&st);
-    tui_diff_reset(&diffc);
+    woz_diff_reset(&diffc);
     t0 = now_ticks();
 
     if (has_frames) {
