@@ -154,3 +154,36 @@ b1b_x0:    .byte 0
 b1b_tmp:   .byte 0
 b1b_src:   .word 0
 b1b_dst:   .word 0
+
+; A2-4153: b1_file_copy -- the former bulkio.s file_copy body, moved
+; here to free $E100-page room for the short-copy fast path. Called
+; from the file_copy stub with LC bank 1 selected and the entry
+; $C011 byte pushed; returns through BULK_COPY (bulkio.s `copy:`),
+; then restores the $C000 RAMWRT state and the entry LC bank.
+BULK_COPY  = $E16C          ; bulkio.s `copy:` (bulkio.inc, asserted there)
+BULK_OUT   = $E1E7          ; bulkio.s @out tail: restores the LC bank
+b1_file_copy:
+        pla
+        sta     $E0FB
+        lda     K_CURBANK
+        sta     $E0F8               ; BULK_BANK
+        sta     $C073
+        lda     K_PRC_USER_PTR
+        sta     K_CPY_PROC
+        lda     K_PRC_USER_PTR+1
+        sta     K_CPY_PROC+1
+        lda     #<K_PMLI_XFER_BUF
+        sta     K_CPY_MAIN
+        lda     #>K_PMLI_XFER_BUF
+        sta     K_CPY_MAIN+1
+        lda     $C018
+        pha
+        sta     $C000
+        jsr     BULK_COPY
+        pla
+        bpl     :+
+        sta     $C001
+:       clc
+        lda     $E0FB
+        pha
+        jmp     BULK_OUT

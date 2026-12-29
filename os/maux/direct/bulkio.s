@@ -61,7 +61,7 @@ tmpfs_cpx_bank = * + 1          ; the tmpfs bank, zero page $53 (A2-1108);
         .endif
         cpx #P1X_SPREAD
         bcs vfs_firmware
-        sta pages               ; A = high byte of the 16-bit count
+        sta BULK_PAGES        ; A = high byte of the 16-bit count
         .ifdef A2_TMPFS
         .export tmpfs_bulk_bank
 tmpfs_bulk_bank = * + 1         ; the live bulk bank, zero page $52
@@ -81,28 +81,17 @@ vfs_firmware:
 ; File I/O uses the same engine between the main disk buffer and the user
 ; bank. A:Y is the validated byte count and X selects the direction.
 ; Main mapping and I=1 are required on entry and restored on return.
+; A2-4153: file_copy setup lives in the bank-1 island (b1_file_copy)
+; to free $E100-page room for the short-copy fast path in `copy:`. The
+; island routine returns through `copy:` and restores the entry LC
+; bank from the $C011 byte pushed here.
 file_copy:
-        sta pages
-        lda K_CURBANK
-        sta BULK_BANK
-        sta $C073
-        lda K_PRC_USER_PTR
-        sta K_CPY_PROC
-        lda K_PRC_USER_PTR+1
-        sta K_CPY_PROC+1
-        lda #<K_PMLI_XFER_BUF
-        sta K_CPY_MAIN
-        lda #>K_PMLI_XFER_BUF
-        sta K_CPY_MAIN+1
-        lda $C018
+        sta BULK_PAGES
+        lda $C011
         pha
-        sta $C000
-        jsr copy
-        pla
-        bpl :+
-        sta $C001
-:       clc
-        rts
+        bit $C08B
+        bit $C08B
+        jmp B1_FILE_COPY
 
 ; A2-4063: the x4-unrolled loop lives in the LC bank 1 island
 ; (bank1_bulk.inc). Select bank 1 RAM with I=1, prepare the window there,
@@ -110,35 +99,89 @@ file_copy:
 ; mapping is live, and restore the entry LC bank (RAM read+write either way:
 ; this page executes from LC RAM and writes BULK_BANK). A zero count
 ; returns before the bank select (A2-4066).
-copy:   tya
-        ora pages
-        beq @ret
-        lda $C011               ; bit 7 = bank 2 selected on entry
+        .ifndef A2_TMPFS
+        .res 13                 ; keep `copy:` at BULK_COPY in both builds
+        .endif
+copy:   .assert * = BULK_COPY, lderror, "bulk copy address"
+        tya
+        ora BULK_PAGES
+        beq @zret
+        lda BULK_PAGES
+        bne @big
+        cpy #146
+        bcs @big
+        ; A2-4153: short single-piece copies (the 32-byte RW_CHUNK
+        ; pieces from b59stub) stay in this page: the island setup +
+        ; two bank selects cost a flat ~79 cycles over main for
+        ; <=145 B (a2emu65 --cycles, A2-4153). Patch the byte-loop
+        ; operands from K_CPY_PROC/K_CPY_MAIN, take the same mapped
+        ; window, and rejoin the shared tail. X=4 marks the path at
+        ; @start (the arms preserve X; the island path has X=0/2).
+        lda $C011
+        pha
+        tya
+        eor #$FF
+        inc
+        sta BULK_KCPY_LEN       ; first = -low mod 256 (X wrap ends piece)
+        lda BULK_KCPY_PROC,x
+        sec
+        sbc BULK_KCPY_LEN
+        sta @sld+1
+        lda BULK_KCPY_PROC+1,x
+        sbc #0
+        sta @sld+2
+        txa
+        eor #2
+        tax
+        lda BULK_KCPY_PROC,x
+        sec
+        sbc BULK_KCPY_LEN
+        sta @sst+1
+        lda BULK_KCPY_PROC+1,x
+        sbc #0
+        sta @sst+2
+        sec
+        php
+        cpx #0
+        beq @write
+        bra @read
+@zret:  rts
+@big:   lda $C011               ; bit 7 = bank 2 selected on entry
         pha
         bit $C08B
         bit $C08B
-        lda pages
+        lda BULK_PAGES
         jsr B1_BULK_SETUP       ; C=1: zero count; else X = destination
         bcs @out
+        php
         cpx #0
         beq @write
-        lda #BULK_READ_AUX
+@read:  lda #BULK_READ_AUX
         sta BULK_MODE
         sta $C003
         bra @start
 @write: lda #BULK_WRITE_AUX
         sta BULK_MODE
         sta $C005
-@start: cli
+@start: plp
+        bcs @sloop
+        cli
         jsr B1_BULK_LOOP
-        sei
+@tail:  sei
         sta $C002
         sta $C004
         stz BULK_MODE
-@out:   pla
+@out:   .assert * = BULK_OUT, lderror, "bulk out address"
+        pla
         bpl :+
         bit $C083
         bit $C083
 :
 @ret:   rts
-pages:  .byte 0
+@sloop: cli
+        ldx BULK_KCPY_LEN
+@sld:   lda $FFFF,x
+@sst:   sta $FFFF,x
+        inx
+        bne @sld
+        bra @tail

@@ -56,6 +56,7 @@ b1_vec:
         .assert * = $D030, error, "B1_BULK_SETUP moved (bulkio.inc)"
         jmp     b1_bulk_setup          ; $D030 = B1_BULK_SETUP (A2-4063)
         jmp     b1_bulk_loop           ; $D033 = B1_BULK_LOOP (A2-4063)
+        jmp     b1_file_copy           ; $D036 = B1_FILE_COPY (A2-4153)
 
         .segment "CODE"
         .export b1_dup2_set, b1_dup2, b1_fdstat
@@ -63,7 +64,7 @@ b1_vec:
         .export b1_sig_tst, b1_sig_zro, b1_sig_inh, b1_sig_dsp
         .export b1_pool_addbank, b1_pool_release, b1_pool_syscall
         .export b1_pty_open, b1_pty_wrms, b1_pty_sync
-        .export b1_nice
+        .export b1_nice, b1_file_copy
         .export b1_stat
 
         .include "bank1_pool.inc"
