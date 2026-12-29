@@ -368,11 +368,13 @@ static void test_softswitches(void)
           "leave restores text/mixclr/page1");
     CHECK(m.waddr[3] == 0 && m.waddr[4] == 0, "leave no extra writes");
 
+    /* Real Apple //e $C01A-$C01F softswitch reads report state in bit 7
+     * (0x80); bits 0..6 carry the last key / floating bus (e.g. 0x20). */
     memset(&m, 0, sizeof m);
-    m.text = 0; m.mixed = 1; m.page2 = 1; m.hires = 1; m.col80 = 1;
+    m.text = 0x20; m.mixed = 0xA0; m.page2 = 0xA0; m.hires = 0xA0; m.col80 = 0xA0;
     woz_lores_enter_bus(&st, &bus);
-    CHECK(st.text == 0 && st.mixed == 1 && st.page2 == 1 &&
-          st.hires == 1 && st.col80 == 1, "enter saves alternate state");
+    CHECK(st.text == 0x20 && st.mixed == 0xA0 && st.page2 == 0xA0 &&
+          st.hires == 0xA0 && st.col80 == 0xA0, "enter saves alternate state");
     m.nwrite = 0;
     woz_lores_leave_bus(&st, &bus);
     CHECK(m.nwrite == 4, "leave 1/1/1 writes 4 switches");
@@ -380,21 +382,34 @@ static void test_softswitches(void)
           m.waddr[2] == 0xC055 && m.waddr[3] == 0xC00D,
           "leave restores text/mixset/page2/80col");
 
+    /* Floating-bus non-zero low bits (0x20) with bit 7 clear MUST restore OFF. */
+    memset(&m, 0, sizeof m);
+    m.text = 0xA0; m.mixed = 0x20; m.page2 = 0x20; m.hires = 0x20; m.col80 = 0x20;
+    woz_lores_enter_bus(&st, &bus);
+    m.nwrite = 0;
+    woz_lores_leave_bus(&st, &bus);
+    CHECK(m.nwrite == 3, "leave floating-bus 0x20 writes 3 switches");
+    CHECK(m.waddr[0] == 0xC051 && m.waddr[1] == 0xC052 && m.waddr[2] == 0xC054,
+          "leave floating-bus 0x20 restores text/mixclr/page1");
+
     for (i = 0; i < 8; ++i) {
+        int want_mixed = (i >> 1) & 1;
+        int want_page2 = (i >> 2) & 1;
+        int want_col80 = (i >> 1) & 1;
         memset(&m, 0, sizeof m);
-        m.text = (uint8_t)(i & 1);
-        m.mixed = (uint8_t)((i >> 1) & 1);
-        m.page2 = (uint8_t)((i >> 2) & 1);
-        m.hires = (uint8_t)(i & 1);
-        m.col80 = (uint8_t)((i >> 1) & 1);
+        m.text  = (uint8_t)(((i & 1) ? 0x80u : 0x00u) | 0x20u);
+        m.mixed = (uint8_t)((want_mixed ? 0x80u : 0x00u) | 0x20u);
+        m.page2 = (uint8_t)((want_page2 ? 0x80u : 0x00u) | 0x20u);
+        m.hires = (uint8_t)(((i & 1) ? 0x80u : 0x00u) | 0x20u);
+        m.col80 = (uint8_t)((want_col80 ? 0x80u : 0x00u) | 0x20u);
         woz_lores_enter_bus(&st, &bus);
         m.nwrite = 0;
         woz_lores_leave_bus(&st, &bus);
-        CHECK(m.nwrite == (st.col80 ? 4 : 3), "leave write count by col80");
+        CHECK(m.nwrite == (want_col80 ? 4 : 3), "leave write count by col80");
         CHECK(m.waddr[0] == 0xC051, "leave begins with TXTSET");
-        CHECK(m.waddr[1] == (st.mixed ? 0xC053 : 0xC052), "leave mixed restore");
-        CHECK(m.waddr[2] == (st.page2 ? 0xC055 : 0xC054), "leave page restore");
-        if (st.col80)
+        CHECK(m.waddr[1] == (want_mixed ? 0xC053 : 0xC052), "leave mixed restore");
+        CHECK(m.waddr[2] == (want_page2 ? 0xC055 : 0xC054), "leave page restore");
+        if (want_col80)
             CHECK(m.waddr[3] == 0xC00D, "leave 80COLON only when set");
     }
 }

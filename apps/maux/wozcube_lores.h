@@ -235,6 +235,7 @@ static void wozcube_lores_shutdown(void)
 {
 #if defined(__mos__)
     if (woz_lores_active) {
+        woz_lores_fill_rows((uint8_t *)0x0400u, 24, 0xA0u);
         woz_lores_leave(&woz_lores_saved);
         woz_lores_active = 0u;
     }

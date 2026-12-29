@@ -127,27 +127,68 @@ WOZ_LORES_INLINE void woz_lores_leave_bus(const woz_lores_saved_t *st,
     if (!st || !bus || !bus->write)
         return;
     bus->write(0xC051u, 0u, bus->ctx);  /* TXTSET */
-    bus->write(st->mixed ? 0xC053u : 0xC052u, 0u, bus->ctx);
-    bus->write(st->page2 ? 0xC055u : 0xC054u, 0u, bus->ctx);
-    if (st->col80)
+    bus->write((st->mixed & 0x80u) ? 0xC053u : 0xC052u, 0u, bus->ctx);
+    bus->write((st->page2 & 0x80u) ? 0xC055u : 0xC054u, 0u, bus->ctx);
+    if (st->col80 & 0x80u)
         bus->write(0xC00Du, 0u, bus->ctx);  /* 80COLON */
 }
+
+#if defined(__mos__)
+/* Under Wozix userland (RAMRD=1, RAMWRT=1, 80STORE=0), $0400-$07FF maps to
+ * Aux RAM.  Enabling 80STORE ($C001) + TXTPAGE1 ($C054) routes ONLY
+ * $0400-$07FF reads & writes to Main display RAM while $0800+ code/stack
+ * remain in Aux.  Bracket each 1-byte pixel or 40-byte row with php/sei
+ * (~30-250 cycles) and immediately clear 80STORE ($C000) so no ISR or
+ * context switch ever observes 80STORE=1. */
+WOZ_LORES_INLINE uint8_t woz_lores_main_begin(void)
+{
+    uint8_t flags;
+    __asm__ volatile(
+        "php\n\tpla\n\tsei\n\tsta $C001\n\tsta $C054"
+        : "=a"(flags) :: "cc", "memory");
+    return flags;
+}
+
+WOZ_LORES_INLINE void woz_lores_main_end(uint8_t flags)
+{
+    __asm__ volatile(
+        "sta $C000\n\tpha\n\tplp"
+        :: "a"(flags) : "cc", "memory");
+}
+
+static void woz_lores_fill_rows(uint8_t *page1, int n_rows, uint8_t fill)
+{
+    int r, x;
+    for (r = 0; r < n_rows; ++r) {
+        uint8_t *row = page1 + woz_lores_row_off[r];
+        uint8_t fl = woz_lores_main_begin();
+        for (x = 0; x < 40; ++x)
+            row[x] = fill;
+        woz_lores_main_end(fl);
+    }
+}
+#endif
 
 /* Clear the 20 Lo-Res screen rows (40x40 pixels, 800 bytes).  Rows 20..23
  * (the HUD text) and all screen holes are untouched. */
 WOZ_LORES_INLINE void woz_lores_clear(uint8_t *page1, uint8_t color)
 {
     uint8_t fill;
-    int r, x;
-
     if (!page1)
         return;
     fill = (uint8_t)((color & 0x0Fu) | ((color & 0x0Fu) << 4));
-    for (r = 0; r < 20; ++r) {
-        uint8_t *row = page1 + woz_lores_row_off[r];
-        for (x = 0; x < 40; ++x)
-            row[x] = fill;
+#if defined(__mos__)
+    woz_lores_fill_rows(page1, 20, fill);
+#else
+    {
+        int r, x;
+        for (r = 0; r < 20; ++r) {
+            uint8_t *row = page1 + woz_lores_row_off[r];
+            for (x = 0; x < 40; ++x)
+                row[x] = fill;
+        }
     }
+#endif
 }
 
 /* Plot one of the 40x40 Lo-Res pixels: even y -> low nibble, odd y ->
@@ -162,10 +203,21 @@ WOZ_LORES_INLINE void woz_lores_plot(uint8_t *page1, int x, int y,
         return;
     p = page1 + woz_lores_row_off[y >> 1] + x;
     c = (uint8_t)(color & 0x0Fu);
+#if defined(__mos__)
+    {
+        uint8_t fl = woz_lores_main_begin();
+        if (y & 1)
+            *p = (uint8_t)((*p & 0x0Fu) | (uint8_t)(c << 4));
+        else
+            *p = (uint8_t)((*p & 0xF0u) | c);
+        woz_lores_main_end(fl);
+    }
+#else
     if (y & 1)
         *p = (uint8_t)((*p & 0x0Fu) | (uint8_t)(c << 4));
     else
         *p = (uint8_t)((*p & 0xF0u) | c);
+#endif
 }
 
 /* Cohen-Sutherland outcodes for the 40x40 pixel viewport. */
@@ -276,6 +328,20 @@ WOZ_LORES_INLINE void woz_lores_hud_row(uint8_t *page1, int hud_row,
     if (!page1 || hud_row < 0 || hud_row > 3)
         return;
     row = page1 + woz_lores_row_off[20 + hud_row];
+#if defined(__mos__)
+    {
+        uint8_t fl = woz_lores_main_begin();
+        for (x = 0; x < 40; ++x) {
+            if (p && *p) {
+                row[x] = (uint8_t)((uint8_t)*p | 0x80u);
+                ++p;
+            } else {
+                row[x] = 0xA0u;
+            }
+        }
+        woz_lores_main_end(fl);
+    }
+#else
     for (x = 0; x < 40; ++x) {
         if (p && *p) {
             row[x] = (uint8_t)((uint8_t)*p | 0x80u);
@@ -284,6 +350,7 @@ WOZ_LORES_INLINE void woz_lores_hud_row(uint8_t *page1, int hud_row,
             row[x] = 0xA0u;
         }
     }
+#endif
 }
 
 /* Save/restore the 4 HUD text rows (160 visible bytes, rows 20..23). */
@@ -344,9 +411,9 @@ WOZ_LORES_INLINE void woz_lores_leave(const woz_lores_saved_t *st)
     if (!st)
         return;
     p = (volatile uint8_t *)0xC051u; *p = 0u;  /* TXTSET */
-    p = (volatile uint8_t *)(st->mixed ? 0xC053u : 0xC052u); *p = 0u;
-    p = (volatile uint8_t *)(st->page2 ? 0xC055u : 0xC054u); *p = 0u;
-    if (st->col80) {
+    p = (volatile uint8_t *)((st->mixed & 0x80u) ? 0xC053u : 0xC052u); *p = 0u;
+    p = (volatile uint8_t *)((st->page2 & 0x80u) ? 0xC055u : 0xC054u); *p = 0u;
+    if (st->col80 & 0x80u) {
         p = (volatile uint8_t *)0xC00Du; *p = 0u;  /* 80COLON */
     }
 }
