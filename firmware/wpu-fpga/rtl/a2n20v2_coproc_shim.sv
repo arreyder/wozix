@@ -16,20 +16,28 @@
  *
  *  - Runs entirely on clk_logic_w (54 MHz, clk_logic PLL output).
  *  - Taps `a2bus_if` read-only pins: addr, data, raw rw_n (1=read,
- *    0=write), phi0_posedge for read-response launch and phi0_negedge for
- *    write-data capture/passive bus snooping (65C02 late-phase data is
- *    valid at phi0_negedge, not at the start of phi0).  Preserves Bank 0
- *    passive tap (RING_AW=9, 512 records = 2 BSRAM) and Bank 1 proactive
- *    predictor (1 BSRAM).  No Apple bus address/data/R/W drive; only the
- *    Slot-4 mapped read response `rd_en_o` / `rdata_o` is returned to
- *    top.sv's existing data_out mux.
+ *    0=write) and raw `phi0`.  A2-4196: derives synchronous local edge
+ *    detectors (`phi0_q`, `phi0_rise_local`, `phi0_fall_local`) directly
+ *    from `a2bus_if.phi0` inside this clk_logic-domain shim.  The legacy
+ *    `a2bus_if.phi0_posedge`/`phi0_negedge` strobes are NOT used: Gowin
+ *    1.9.11.03 synthesized them to constant 0 through the upstream
+ *    cdc_denoise path and silently pruned the tap/proactive readback
+ *    logic.  `phi0_rise_local` launches read responses; `phi0_fall_local`
+ *    captures writes and passive bus snooping (65C02 late-phase data is
+ *    valid at phi0 falling edge, not at the start of phi0).  Preserves
+ *    Bank 0 passive tap (RING_AW=9, 512 records = 2 BSRAM; RING_AW=10,
+ *    1,024 records = 4 BSRAM) and Bank 1 proactive predictor (1 BSRAM).
+ *    No Apple bus address/data/R/W drive; only the Slot-4 mapped read
+ *    response `rd_en_o` / `rdata_o` is returned to top.sv's existing
+ *    data_out mux.
  *  - Decodes ONLY Slot-4 DEVSEL `$C0C0-$C0CF` (slot_if.slot==4,
  *    card_id==2, dev_select_n low, normal config).  `$C400-$C4FF` MB4
  *    IOSEL is never decoded and `$C0D0-$C0DF` (Slot 5) is never decoded.
- *    Reads launch on the single-cycle `phi0_posedge` strobe and are held
- *    through phi0 so top.sv's existing data_out sampling sees a stable
- *    response; register writes and `.a2_sample` snooping strobe on
- *    `phi0_negedge` when `a2bus_if.data` is stable (never on posedge).
+ *    Reads launch on the single-cycle local rising-edge detector and are
+ *    held through phi0 so top.sv's existing data_out sampling sees a
+ *    stable response; register writes and `.a2_sample` snooping use the
+ *    single-cycle local falling-edge detector when `a2bus_if.data` is
+ *    stable (never on the rising edge).
  *  - Passes Slot-4 IRQ (mb_irq_n_i -> mb_irq_n_o) straight through; the
  *    shim never drives/combines/steals the Slot-4 IRQ line.  In the
  *    top.sv hookup the existing `irq_n_w = mb_irq_n && vdp_irq_n &&
@@ -101,13 +109,47 @@ module a2n20v2_coproc_shim #(
                         (slot_if.slot == 3'd4) &&
                         (slot_if.card_id == 8'd2) &&
                         !slot_if.dev_select_n;
-    /* Read responses launch at the start of phi0; write data and passive
-     * bus snoop are only valid late in phi0 and strobe on phi0_negedge
-     * when a2bus_if.data is stable. */
+    /* A2-4196: local synchronous phi0 edge detectors.  Gowin EDA
+     * 1.9.11.03 synthesized the upstream a2bus_if.phi0_posedge/negedge
+     * cdc_denoise strobes to constant 0 in this full-card flow, which
+     * silently deleted the tap/proactive readback path.  Sampling the
+     * raw clk_logic-domain phi0 pin locally keeps the edge strobes
+     * observable to the vendor tool and is verified zero-strobe-clean
+     * by tb_a2n20v2_coproc_shim.sv. */
+    reg phi0_q;
+    always @(posedge clk_logic_w or negedge reset_n) begin
+        if (!reset_n) begin
+            phi0_q <= 1'b0;
+        end else begin
+            phi0_q <= a2bus_if.phi0;
+        end
+    end
+    wire phi0_rise_local = a2bus_if.phi0 && !phi0_q;
+    wire phi0_fall_local = !a2bus_if.phi0 && phi0_q;
+
+    /* Legacy cdc_denoise strobes are intentionally unused (see above);
+     * reference them in a constant-0 wire to keep Verilator -Wall clean
+     * without creating any logic or Gowin preservation dependency. */
+    /* verilator lint_off UNUSEDSIGNAL */
+    wire unused_legacy_phi0_strobes =
+        &{1'b0, a2bus_if.phi0_posedge, a2bus_if.phi0_negedge};
+    /* verilator lint_on UNUSEDSIGNAL */
+
+    /* Read responses launch at the local start of phi0; write data and
+     * passive bus snoop are only valid late in phi0 and use the local
+     * falling-edge detector when a2bus_if.data is stable. */
     wire coproc_read_sel = a2bus_if.system_reset_n && slot4_devsel &&
-                           a2bus_if.rw_n && a2bus_if.phi0_posedge;
+                           a2bus_if.rw_n && phi0_rise_local;
     wire coproc_write_sel = a2bus_if.system_reset_n && slot4_devsel &&
-                            !a2bus_if.rw_n && a2bus_if.phi0_negedge;
+                            !a2bus_if.rw_n && phi0_fall_local;
+
+    /* The proactive predictor treats bus_we as a one-observation strobe
+     * (same contract as a2_sample): its enqueue logic advances on every
+     * clk where bus_we is asserted.  Present raw rw_n only during the
+     * single-cycle local falling-edge sample so a real multi-clk phi0
+     * high phase cannot enqueue duplicate writes; during the sample
+     * cycle this equals the raw rw_n for both tap flags and proactive. */
+    wire phi0_sample_rw_n = a2bus_if.rw_n || !phi0_fall_local;
     wire coproc_sel = coproc_read_sel || coproc_write_sel;
     wire coproc_we  = !a2bus_if.rw_n; /* raw pin: 1=READ, 0=WRITE */
 
@@ -152,12 +194,12 @@ module a2n20v2_coproc_shim #(
         .data_oe(coproc_data_oe),
         .a2_addr(a2bus_if.addr),
         .a2_data(a2bus_if.data),
-        .a2_rw(a2bus_if.rw_n),
+        .a2_rw(phi0_sample_rw_n),
         .a2_ioselect(a2_ioselect),
         .a2_devsel(a2_devsel),
         .a2_irq(a2_irq),
         .a2_res(a2_res),
-        .a2_sample(a2bus_if.phi0_negedge),
+        .a2_sample(phi0_fall_local),
         .tap_overflow_count(),
         .tap_overflow_sticky(),
         .tap_ring_count(),

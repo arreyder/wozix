@@ -27,7 +27,7 @@
      end else begin : gen_pixel_stream_video
  
          // -----------------------------------------------------------------
-@@ -361,12 +374,27 @@
+@@ -361,12 +374,28 @@
          // is CDC'd back to clk_pixel for the SuperSprite compositor.
          // -----------------------------------------------------------------
  
@@ -39,6 +39,7 @@
 +        // current HDMI pixel.  ENABLE_RASTER=0 is a 0-cycle combinational
 +        // bypass in a2fpga_hdmi_overlay, so the lookahead is disabled there.
 +        localparam COPROC_ENABLE_RASTER = 1'b1;
++        localparam integer COPROC_RING_AW = 9;
 +        localparam [9:0] HDMI_FRAME_W_LAST = 10'd857;
 +        localparam [9:0] HDMI_FRAME_H_LAST = 10'd524;
 +        wire [9:0] hdmi_x_lookahead = (hdmi_x == HDMI_FRAME_W_LAST) ?
@@ -58,15 +59,16 @@
          end
  
          // Border color: 4-bit palette index -> RGB444 (Apple II + IIgs palettes)
-@@ -500,20 +528,56 @@
+@@ -500,20 +529,57 @@
          wire [7:0] ps_b_w      = use_vgc_r ? dd_vgc_b_w : dd_apple_b_w;
          wire       ps_active_w = use_vgc_r ? vgc_ps.active : apple_ps.active;
  
 +        /* A2-4176: Slot-4 coprocessor + HDMI scanout overlay shim.
 +         * NON-DEPLOYABLE until vendor gw_sh full-card signoff and separate
 +         * owner flashing approval.  Taps a2bus_if read-only and Slot-4
-+         * DEVSEL; preserves Bank 0 passive ring (RING_AW=9), Bank 1
-+         * proactive predictor and Bank 2 rasterizer.  ENABLE_RASTER=1
++         * DEVSEL; supports Bank 0 passive ring (RING_AW=9 or 10), Bank 1
++         * proactive predictor and Bank 2 rasterizer.  COPROC_RING_AW and
++         * COPROC_ENABLE_RASTER are patched by the A2-4196 Tcl harness.  ENABLE_RASTER=1
 +         * advances hdmi_x/y by 1 pixel (2 clk_logic) to compensate the
 +         * overlay's 2-stage pipeline; ENABLE_RASTER=0 is a 0-cycle
 +         * combinational base-video bypass with lookahead disabled. */
@@ -75,7 +77,7 @@
 +        wire [7:0] coproc_video_b_w;
 +        wire       coproc_video_active_w;
 +        a2n20v2_coproc_shim #(
-+            .RING_AW(9),
++            .RING_AW(COPROC_RING_AW),
 +            .ENABLE_RASTER(COPROC_ENABLE_RASTER),
 +            .SRC_W(128),
 +            .SRC_H(120)
@@ -123,7 +125,7 @@
          end
  
          // CDC clk_logic -> clk_pixel (synchronous 2:1 clocks)
-@@ -607,7 +671,6 @@
+@@ -607,7 +673,6 @@
  
      wire [7:0] mb_d_w;
      wire mb_rd;
@@ -131,7 +133,7 @@
      wire [9:0] mb_audio_l;
      wire [9:0] mb_audio_r;
  
-@@ -659,16 +722,17 @@
+@@ -659,16 +724,17 @@
  
      // Data output
  

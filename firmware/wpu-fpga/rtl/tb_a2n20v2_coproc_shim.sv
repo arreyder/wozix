@@ -1,15 +1,19 @@
 /*
- * tb_a2n20v2_coproc_shim.sv — A2-4182 stub-interface timing simulation for
+ * tb_a2n20v2_coproc_shim.sv — A2-4196 stub-interface timing simulation for
  * a2n20v2_coproc_shim.sv (Verilator --binary --timing).
  *
- * Proves the 65C02 Apple //e late-phase sampling contract:
- *  - Slot-4 register writes latch at phi0_negedge (valid late-phase data),
- *    never at phi0_posedge (stale Phase-1 data).
- *  - Slot-4 read responses launch at phi0_posedge and hold through phi0.
- *  - Passive bus snoop (.a2_sample) strobes only at phi0_negedge: a
- *    posedge-only cycle captures nothing; a negedge sample captures the
- *    valid address/data record.
- *  - a2fpga_hdmi_overlay ENABLE_RASTER=0 is a 0-cycle combinational bypass.
+ * A2-4196 regression target: the shim derives its own synchronous phi0
+ * edge detectors (phi0_q / phi0_rise_local / phi0_fall_local) from the raw
+ * a2bus_if.phi0 pin.  This testbench drives a2bus_if.phi0 through real
+ * rising/falling phases while FORCING the legacy a2bus_if.phi0_posedge and
+ * a2bus_if.phi0_negedge strobes to constant 1'b0, proving:
+ *  - Slot-4 MMIO reads launch on the local phi0 falling/rising edge and
+ *    hold through the high phase, and writes latch on the local falling
+ *    edge with late-phase data (never stale phase-1 data).
+ *  - Passive tap sampling (.a2_sample), proactive prediction (Bank 1),
+ *    and the Bank-2 rasterizer + HDMI overlay all remain functional.
+ *  - a2fpga_hdmi_overlay ENABLE_RASTER=0 remains a 0-cycle combinational
+ *    bypass.
  *
  * NON-DEPLOYABLE-PROBE (host simulation only; never synthesized/flashed).
  */
@@ -113,6 +117,15 @@ module tb_a2n20v2_coproc_shim;
         end
     endtask
 
+    /* Assert the legacy strobes stay forced low for the whole regression. */
+    task automatic check_legacy_strobes_zero(input string where);
+        begin
+            check(a2bus_if.phi0_posedge === 1'b0 &&
+                  a2bus_if.phi0_negedge === 1'b0,
+                  {"legacy phi0 strobes must stay forced 0 at ", where});
+        end
+    endtask
+
     task automatic bus_idle;
         begin
             a2bus_if.system_reset_n = 1'b1;
@@ -140,7 +153,10 @@ module tb_a2n20v2_coproc_shim;
         end
     endtask
 
-    /* Write: stale data at phi0_posedge; valid data + strobe at phi0_negedge. */
+    /* Full write cycle using ONLY a2bus_if.phi0: stale data during the
+     * rising phase, valid late-phase data before the falling edge; the
+     * shim's local falling-edge detector captures it on the clock after
+     * phi0 goes low.  Legacy strobes are forced 0. */
     task automatic bus_write(input [15:0] a, input [7:0] stale_d,
                              input [7:0] valid_d);
         begin
@@ -151,21 +167,21 @@ module tb_a2n20v2_coproc_shim;
             a2bus_if.phi0_negedge = 1'b0;
             a2bus_if.data = stale_d;
             @(negedge clk);
-            a2bus_if.phi0 = 1'b1;
-            a2bus_if.phi0_posedge = 1'b1;   /* Phase-1 stale data edge */
+            a2bus_if.phi0 = 1'b1;           /* local rising edge */
             a2bus_if.data = stale_d;
             @(negedge clk);
-            a2bus_if.phi0_posedge = 1'b0;
             a2bus_if.data = valid_d;        /* late-phase stable data */
-            a2bus_if.phi0_negedge = 1'b1;   /* late-phase write strobe */
             @(negedge clk);
-            a2bus_if.phi0_negedge = 1'b0;
+            a2bus_if.phi0 = 1'b0;           /* local falling edge: capture */
+            @(negedge clk);
+            check_legacy_strobes_zero("bank/register write");
             bus_idle();
             @(negedge clk);
         end
     endtask
 
-    /* Read: launch response at phi0_posedge, sample while phi0 is high. */
+    /* Full read cycle using ONLY a2bus_if.phi0: local rising edge launches
+     * the response, sampled while phi0 is high. */
     task automatic bus_read(input [15:0] a, output [7:0] d, output logic oe);
         begin
             @(negedge clk);
@@ -174,13 +190,44 @@ module tb_a2n20v2_coproc_shim;
             a2bus_if.phi0_posedge = 1'b0;
             a2bus_if.phi0_negedge = 1'b0;
             @(negedge clk);
-            a2bus_if.phi0 = 1'b1;
-            a2bus_if.phi0_posedge = 1'b1;
+            a2bus_if.phi0 = 1'b1;           /* local rising edge */
             @(negedge clk);
-            a2bus_if.phi0_posedge = 1'b0;
+            check_legacy_strobes_zero("register read");
             d = rdata_o;
             oe = rd_en_o;
             @(negedge clk);
+            a2bus_if.phi0 = 1'b0;
+            @(negedge clk);
+            bus_idle();
+            @(negedge clk);
+        end
+    endtask
+
+    /* Raw bus cycle with the card deselected (no Slot-4 DEVSEL), driven
+     * only by a2bus_if.phi0 toggles.  Used for passive tap / proactive
+     * snooping regressions. */
+    task automatic raw_cycle(input [15:0] a, input logic read_n,
+                             input [7:0] stale_d, input [7:0] valid_d);
+        begin
+            @(negedge clk);
+            slot_if.slot = 3'd4;
+            slot_if.card_id = 8'd2;
+            slot_if.config_select_n = 1'b1;
+            slot_if.dev_select_n = 1'b1;    /* card not selected */
+            a2bus_if.addr = a;
+            a2bus_if.rw_n = read_n;
+            a2bus_if.phi0 = 1'b0;
+            a2bus_if.phi0_posedge = 1'b0;
+            a2bus_if.phi0_negedge = 1'b0;
+            a2bus_if.data = stale_d;
+            @(negedge clk);
+            a2bus_if.phi0 = 1'b1;
+            @(negedge clk);
+            a2bus_if.data = valid_d;
+            @(negedge clk);
+            a2bus_if.phi0 = 1'b0;           /* local falling edge: sample */
+            @(negedge clk);
+            check_legacy_strobes_zero("raw passive cycle");
             bus_idle();
             @(negedge clk);
         end
@@ -201,9 +248,44 @@ module tb_a2n20v2_coproc_shim;
         end
     endtask
 
+    task automatic pro_write(input [7:0] idx, input [7:0] val);
+        begin
+            bus_write(16'hC0CF, 8'h02, 8'h01);   /* bank 1 = proactive */
+            bus_write(16'hC0CC, 8'hEE, idx);
+            bus_write(16'hC0CD, 8'hDD, val);
+        end
+    endtask
+
+    task automatic pro_read(input [7:0] idx, output [7:0] val);
+        logic oe;
+        begin
+            bus_write(16'hC0CF, 8'h02, 8'h01);   /* bank 1 = proactive */
+            bus_write(16'hC0CC, 8'hEE, idx);
+            bus_read(16'hC0CD, val, oe);
+            check(oe === 1'b1, "proactive mapped read must answer");
+        end
+    endtask
+
+    /* Independent reflected CRC32 for the four proactive window bytes. */
+    /* verilator lint_off BLKSEQ */
+    function [31:0] crc_byte(input [31:0] st, input [7:0] b);
+        reg [31:0] s;
+        integer j;
+        begin
+            s = st ^ {24'h000000, b};
+            for (j = 0; j < 8; j = j + 1) begin
+                s = s[0] ? ((s >> 1) ^ 32'hEDB88320) : (s >> 1);
+            end
+            crc_byte = s;
+        end
+    endfunction
+    /* verilator lint_on BLKSEQ */
+
     reg [7:0] d;
     logic oe;
     reg [7:0] drain_bytes [0:7];
+    reg [7:0] st;
+    reg [31:0] exp_crc;
     integer i;
 
     initial begin
@@ -217,6 +299,7 @@ module tb_a2n20v2_coproc_shim;
               video_r_o === video_r_i && video_g_o === video_g_i &&
               video_b_o === video_b_i,
               "shim base video passthrough with runtime overlay disabled");
+        check_legacy_strobes_zero("post-reset");
 
         /* ---- 0-cycle combinational bypass (checked before clocks advance) */
         #1;
@@ -236,20 +319,20 @@ module tb_a2n20v2_coproc_shim;
         byp_active_i = 1'b1;
         byp_r_i = 8'h5A; byp_g_i = 8'hA5; byp_b_i = 8'h3C;
 
-        /* ---- read/write Phase-1 vs late-phase timing via bank select ---- */
-        /* Write bank=2 with stale=0 at posedge, valid=2 at negedge.  A shim
-         * sampling writes on phi0_posedge would latch bank=0 (tap ID 0x54). */
+        /* ---- local-edge MMIO read/write (legacy strobes forced 0) ---- */
+        /* Write bank=2 with stale=0 at rising phase, valid=2 late; a shim
+         * sampling writes on rising edge would latch bank=0 (tap ID 0x54). */
         bus_write(16'hC0CF, 8'h00, 8'h02);
         bus_read(16'hC0C2, d, oe);
         check(oe === 1'b1, "bank2 ID read must answer");
-        check(d === 8'h52, "bank2 write must use phi0_negedge data (ID 0x52)");
+        check(d === 8'h52, "bank2 write must use local falling-edge data (ID 0x52)");
 
-        /* Write bank=0 back using the same late-phase contract. */
+        /* Bank 0 selection and readback via local edges. */
         bus_write(16'hC0CF, 8'h02, 8'h00);
         bus_read(16'hC0C2, d, oe);
-        check(oe === 1'b1 && d === 8'h54, "bank0 selection via negedge write");
+        check(oe === 1'b1 && d === 8'h54, "bank0 selection via local falling edge");
 
-        /* ---- tap ARM via Slot-4 MMIO + passive snoop strobe contract ---- */
+        /* ---- Bank 0 passive tap sampling with zero legacy strobes ---- */
         /* Filter to non-IOSEL cycles so the tap's own Slot-4 setup/write
          * cycles ($C0C0-$C0CF have IOSEL=1) never enter the ring while the
          * raw 0x2000 bus snoop passes. */
@@ -261,44 +344,10 @@ module tb_a2n20v2_coproc_shim;
         check(oe === 1'b1 && d[0] === 1'b1, "tap must be armed");
         tap_count(8'h00, "after ARM clear");
 
-        /* Posedge-only bus snoop (no phi0_negedge strobe): tap must NOT
-         * capture.  Old shim used a2_sample=phi0_posedge and would capture. */
-        @(negedge clk);
-        slot_if.slot = 3'd4;
-        slot_if.card_id = 8'd2;
-        slot_if.config_select_n = 1'b1;
-        slot_if.dev_select_n = 1'b1; /* raw bus snoop, no card sel */
-        a2bus_if.addr = 16'h2000;
-        a2bus_if.rw_n = 1'b0;
-        a2bus_if.data = 8'hA5;
-        a2bus_if.phi0 = 1'b1;
-        a2bus_if.phi0_posedge = 1'b1;
-        a2bus_if.phi0_negedge = 1'b0;
-        @(negedge clk);
-        a2bus_if.phi0_posedge = 1'b0;
-        a2bus_if.phi0 = 1'b0;
-        repeat (2) @(negedge clk);
-        bus_idle();
-        tap_count(8'h00, "posedge-only snoop");
-
-        /* Negedge-only snoop: tap captures exactly one record. */
-        @(negedge clk);
-        slot_if.slot = 3'd4;
-        slot_if.card_id = 8'd2;
-        slot_if.config_select_n = 1'b1;
-        slot_if.dev_select_n = 1'b1;
-        a2bus_if.addr = 16'h2000;
-        a2bus_if.rw_n = 1'b0;
-        a2bus_if.data = 8'hA5;
-        a2bus_if.phi0 = 1'b1;
-        a2bus_if.phi0_posedge = 1'b0;
-        a2bus_if.phi0_negedge = 1'b1;
-        @(negedge clk);
-        a2bus_if.phi0_negedge = 1'b0;
-        a2bus_if.phi0 = 1'b0;
-        repeat (2) @(negedge clk);
-        bus_idle();
-        tap_count(8'h01, "negedge snoop count");
+        /* Full zero-strobe raw write: local falling edge must capture one
+         * record with late-phase 0xA5 data. */
+        raw_cycle(16'h2000, 1'b0, 8'h5A, 8'hA5);
+        tap_count(8'h01, "local falling-edge snoop count");
 
         /* Drain the single captured record: data byte is phase 6 (0xA5). */
         bus_write(16'hC0CE, 8'h00, 8'h80); /* start drain at logical 0 */
@@ -308,7 +357,108 @@ module tb_a2n20v2_coproc_shim;
             check(oe === 1'b1, "tap drain read must answer");
         end
         check(drain_bytes[6] === 8'hA5,
-              "negedge snoop must capture late-phase data byte 0xA5");
+              "local falling-edge snoop must capture late-phase data byte 0xA5");
+
+        /* ---- Bank 1 proactive prediction with zero legacy strobes ---- */
+        pro_write(8'h03, 8'h02);                /* proactive DISARM */
+        pro_write(8'h06, 8'h00); pro_write(8'h07, 8'h20); /* base 0x2000 */
+        pro_write(8'h08, 8'h04); pro_write(8'h09, 8'h00); /* len 4 */
+        pro_write(8'h0A, 8'h01); pro_write(8'h0B, 8'h02); /* gen 1, id 2 */
+        pro_write(8'h03, 8'h01);                /* ARM */
+        pro_read(8'h04, st);
+        check(st === 8'h03, "proactive armed/valid via Bank 1 readback");
+        pro_read(8'h00, st);
+        check(st === 8'h50, "proactive ID readback via Bank 1");
+
+        /* Four sequential raw window writes plus one drain-only raw read
+         * cycle; each cycle supplies exactly one local falling-edge sample. */
+        raw_cycle(16'h2000, 1'b0, 8'h00, 8'h11);
+        raw_cycle(16'h2001, 1'b0, 8'h00, 8'h22);
+        raw_cycle(16'h2002, 1'b0, 8'h00, 8'h33);
+        raw_cycle(16'h2003, 1'b0, 8'h00, 8'h44);
+        raw_cycle(16'h2000, 1'b1, 8'h00, 8'h00); /* drain final FIFO byte */
+        repeat (4) @(posedge clk);
+        exp_crc = 32'hFFFFFFFF;
+        exp_crc = crc_byte(exp_crc, 8'h11);
+        exp_crc = crc_byte(exp_crc, 8'h22);
+        exp_crc = crc_byte(exp_crc, 8'h33);
+        exp_crc = crc_byte(exp_crc, 8'h44);
+        exp_crc = exp_crc ^ 32'hFFFFFFFF;
+        pro_read(8'h04, st);
+        check(st === 8'h07, "proactive STATUS clean/valid (0x07) via Bank 1 MMIO");
+        pro_read(8'h05, st);
+        check(st === 8'h00, "proactive ERRCODE 0 via Bank 1 MMIO");
+        pro_read(8'h30, st);
+        check(st === 8'h04, "proactive MOVED0 = 4 via Bank 1 MMIO");
+        pro_read(8'h43, st);
+        check(st === 8'h04, "proactive HITS0 = 4 via Bank 1 MMIO");
+        pro_read(8'h34, st);
+        check(st === 8'h00, "proactive DROPS0 = 0 via Bank 1 MMIO");
+        pro_read(8'h42, st);
+        check(st === 8'h00, "proactive FIFO length 0 via Bank 1 MMIO");
+        pro_read(8'h0C, st);
+        check(st === exp_crc[7:0], "proactive CRC0 exact via Bank 1 MMIO");
+        pro_read(8'h0D, st);
+        check(st === exp_crc[15:8], "proactive CRC1 exact via Bank 1 MMIO");
+        pro_read(8'h0E, st);
+        check(st === exp_crc[23:16], "proactive CRC2 exact via Bank 1 MMIO");
+        pro_read(8'h0F, st);
+        check(st === exp_crc[31:24], "proactive CRC3 exact via Bank 1 MMIO");
+        pro_read(8'h10, st);
+        check(st === 8'h01, "proactive dirty byte0 bit0 set via Bank 1 MMIO");
+
+        /* ---- Bank 2 rasterizer + HDMI overlay with zero legacy strobes ---- */
+        bus_write(16'hC0CF, 8'h02, 8'h02);      /* bank 2 */
+        bus_read(16'hC0C2, d, oe);
+        check(oe === 1'b1 && d === 8'h52, "bank2 raster ID via local edges");
+        bus_read(16'hC0C3, d, oe);
+        check(oe === 1'b1 && d === 8'h07, "bank2 raster CAPS via local edges");
+
+        /* Clear back buffer with OVERLAY_ENABLE=1, then wait for IDLE. */
+        bus_write(16'hC0C0, 8'h00, 8'h09);
+        repeat (2500) @(posedge clk);
+        bus_read(16'hC0C1, st, oe);
+        check(oe === 1'b1, "raster STATUS read must answer");
+        check(st[0] === 1'b0, "raster CLEAR must complete to IDLE");
+        check(st[4] === 1'b1, "raster OVERLAY_ON must be set");
+        check(st[5] === 1'b0, "raster CLEAR must not set ERR");
+
+        /* Draw a single lit pixel at guest (40,40), palette F (white). */
+        bus_write(16'hC0C4, 8'h00, 8'h28);
+        bus_write(16'hC0C5, 8'h00, 8'h28);
+        bus_write(16'hC0C6, 8'h00, 8'h28);
+        bus_write(16'hC0C7, 8'h00, 8'h28);
+        bus_write(16'hC0C8, 8'h00, 8'hF1);
+        bus_write(16'hC0C0, 8'h00, 8'h0A);      /* DRAW_LINE | OVERLAY_ENABLE */
+        repeat (32) @(posedge clk);
+        bus_read(16'hC0C1, st, oe);
+        check(st[0] === 1'b0 && st[5] === 1'b0,
+              "raster 1-pixel DRAW_LINE accepted and idle");
+        /* Request tear-free swap at the next vblank rising edge. */
+        bus_write(16'hC0C0, 8'h00, 8'h0C);      /* SWAP_ON_VBLANK | OVERLAY */
+        bus_read(16'hC0C1, st, oe);
+        check(st[3] === 1'b1, "raster SWAP_PENDING after request");
+
+        /* Pulse HDMI vblank (scan_vblank = hdmi_y >= 480), then hold the
+         * guest (40,40) pixel position and wait for raster+overlay pipes. */
+        @(negedge clk); hdmi_x = 10'd0; hdmi_y = 10'd0;
+        repeat (3) @(negedge clk);
+        hdmi_y = 10'd480;
+        repeat (4) @(negedge clk);
+        hdmi_x = 10'd264; hdmi_y = 10'd160;     /* 104 + 40*4, 40*4 */
+        repeat (10) @(negedge clk);
+        check(video_active_o === 1'b1 &&
+              video_r_o === 8'hF0 && video_g_o === 8'hF0 &&
+              video_b_o === 8'hF0,
+              "raster/overlay composited white pixel at guest (40,40)");
+        /* Outside the 128x120 centered window: delayed base video. */
+        @(negedge clk); hdmi_x = 10'd10; hdmi_y = 10'd10;
+        repeat (5) @(negedge clk);
+        check(video_active_o === video_active_i &&
+              video_r_o === video_r_i && video_g_o === video_g_i &&
+              video_b_o === video_b_i,
+              "raster/overlay passthrough outside guest window");
+        check_legacy_strobes_zero("end of regression");
 
         /* IRQ pass-through must be unmodified. */
         mb_irq_n_i = 1'b0;
@@ -319,7 +469,7 @@ module tb_a2n20v2_coproc_shim;
         check(mb_irq_n_o === 1'b1, "mb_irq_n pass-through high");
 
         if (fails == 0) begin
-            $display("TB_COPROC_SHIM PASS (phi0_negedge writes/snoop, phi0_posedge read launch, 0-cycle bypass)");
+            $display("TB_COPROC_SHIM PASS (zero legacy phi0 strobes; local-edge MMIO read/write, tap snoop, proactive prediction, raster/overlay, 0-cycle bypass)");
         end else begin
             $display("TB_COPROC_SHIM FAIL fails=%0d", fails);
             $fatal(1, "TB_COPROC_SHIM failed");

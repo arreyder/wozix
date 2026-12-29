@@ -7,14 +7,13 @@ owner-approved initial integrated GW2AR-18 profile (GH #69 comment
 LUT ceiling to `--lut-pct 50` (`6,088` LUT1-4) **only on that target**,
 while preserving `check_coproc_pnr.py`'s 35% (`4,261`) baseline on
 `coproc-pnr` and all other gates (`BSRAM <= 5`, `DSP == 0`, `DFF <= 25%` /
-`2,880`, all 8 seeds `>= 108.0 MHz`). Nothing here is full-card timing
-closure or a deployable/flashable image; **full-card Gowin `gw_sh` synthesis
-and timing signoff remain mandatory before any physical deployment**, the
-vendor `gw_sh` flow is absent on the build host and its harness fails closed
-with an explicit `SKIP`. **Zero hardware flashing is authorized by this task**
-— separate owner approval is required. LUT optimization is recorded as
-non-blocking future work; investigate reclaiming BSRAM before sacrificing
-functionality on A2N20v2.
+`2,880`, all 8 seeds `>= 108.0 MHz`). Nothing here is a deployable/flashable
+image: all open-source probe results remain **NON-DEPLOYABLE-PROBE**, and
+A2-4196's real vendor `gw_sh` offline runs (MB4 `RING_AW=9/10`) are harness/
+synthesis evidence only, **not** hardware functional qualification. **Zero
+hardware flashing is authorized by this task** — separate owner approval is
+required. LUT optimization is recorded as non-blocking future work;
+investigate reclaiming BSRAM before sacrificing functionality on A2N20v2.
 
 ## 1. Integrated profile and new RTL
 
@@ -30,12 +29,15 @@ functionality on A2N20v2.
   both 128x120 and 160x96.
 - `firmware/wpu-fpga/rtl/a2n20v2_coproc_shim.sv` — SystemVerilog
   full-card shim against upstream `a2bus_if.slave` / `slot_if.card`: decodes
-  only Slot-4 `$C0C0-$C0CF` (single `phi0_posedge` strobe, read data held
+  only Slot-4 `$C0C0-$C0CF` (A2-4196: local synchronous edge detectors
+  `phi0_q`/`phi0_rise_local`/`phi0_fall_local` from raw `a2bus_if.phi0`;
+  legacy `phi0_posedge`/`phi0_negedge` are NOT used because Gowin 1.9.11.03
+  synthesized them to constant 0 and pruned `u_tap`/`u_pro`; read data held
   through phi0, never Slot-5 `$C0D0-$C0DF`, never MB4 `$C400-$C4FF`),
   passes Slot-4 `mb_irq_n` straight through, instantiates
-  `a2fpga_coproc_top #(.RING_AW(9), .ENABLE_RASTER(1))` (Bank 0 512-record
-  passive tap = 2 BSRAM; Bank 1 proactive predictor = 1 BSRAM; Bank 2
-  rasterizer = 2 BSRAM) plus the HDMI overlay.
+  `a2fpga_coproc_top #(.RING_AW(RING_AW), .ENABLE_RASTER(ENABLE_RASTER))`
+  (RING_AW=9 -> 2 BSRAM tap, RING_AW=10 -> 4 BSRAM tap; Bank 1 proactive
+  predictor = 1 BSRAM; Bank 2 rasterizer = 2 BSRAM) plus the HDMI overlay.
 - `firmware/wpu-fpga/rtl/coproc_ring9_overlay_pnr_top.v/.cst` — same
   4-pin package probe as Slice 2 with overlay folded into observability.
   **NON-DEPLOYABLE-PROBE**; never a card top and never flashable.
@@ -133,27 +135,72 @@ lut=5299/6088 dff=1872/2880)`; `coproc-pnr: timing PASS
 `coproc-pnr: PASS` followed by the explicit `NON-DEPLOYABLE-PROBE`
 label (never full-card timing closure; never flash).
 
-## 3. Full-card `gw_sh` synthesis harness (fails closed)
+## 3. Full-card `gw_sh` synthesis harness (parameterized, fails closed)
 
 Exact command: `make a2n20v2-fullcard-synth` (or
-`sh firmware/wpu-fpga/synth/run_a2n20v2_ring9_gowin.sh`).
+`sh firmware/wpu-fpga/synth/run_a2n20v2_ring9_gowin.sh`).  Environment
+parameters are validated fail-closed in both shell and Tcl:
 
-Prerequisites: vendor Gowin EDA `gw_sh` on PATH with `ghdl` for the upstream
-VHDL cores and `yosys-slang` for the SystemVerilog interfaces, plus the
-read-only `upstream-cache/a2fpga_core` tree and its `boards/a2n20v2` project.
-`synth/run_a2n20v2_ring9_gowin.tcl` copies only `hdl/` and
-`boards/a2n20v2/` into a fresh `build/a2n20v2-fullcard-ring9` temp tree
-(upstream is never modified), applies `synth/a2n20v2_top_ring9.patch`
-(Slot-4 shim hookup in `top.sv`, data mux, IRQ pass-through), registers the
-shim/overlay RTL in `a2n20v2.gprj`, runs `open_project`/`set_option -top_module
-top`/`run syn`/`run place`/`run route`/`run timing`, and calls
-`synth/check_a2n20v2_gowin_report.py` on `impl/pnr/a2n20v2.rpt.txt` and the
-timing report. It fails closed if reports are missing/unparseable, if
-LUT > 20,736, DFF > 15,750, BSRAM > 46, DSP > 24, or if any required clock
-misses its constraint (`clk_logic` 54 MHz, `clk_pixel` 27 MHz, `clk_hdmi`
-135 MHz). On this host `gw_sh` is absent: the harness prints
-`a2n20v2-fullcard-synth: SKIP (NON-DEPLOYABLE-PROBE harness; gw_sh absent; ...)`,
-never PASS. **No full-card vendor EDA signoff was produced here.**
+| Variable | Values / default | Meaning |
+|---|---|---|
+| `A2_MB4_PROFILE` | `0` stock (default), `1` MB4 | `1` overrides temporary `a2n20v2_profile.vh` to `MOCKINGBOARD=1, SUPERSPRITE=0, SUPERSERIAL=0, INSTR_DEBUG_OVERLAY=0`; `0` leaves stock upstream profile |
+| `A2_RING_AW` | `9` or `10`; default `10` when `A2_MB4_PROFILE=1`, else `9` | Bank 0 passive ring depth (2 or 4 BSRAM) |
+| `A2_ENABLE_RASTER` | `1` (default) or `0` | HDMI overlay raster enable |
+| `BUILD_DATETIME` | 14 digits, default `20261229000000` | Writes deterministic `hdl/datetime.svh` |
+| `A2N20V2_GOWIN_WORK` | default `build/a2n20v2-fullcard-ring9` | Fresh temp tree root (upstream cache is read-only) |
+
+Prerequisites: vendor Gowin EDA `gw_sh` on PATH (with `ghdl`/`yosys-slang`
+plugins used by upstream) plus read-only `upstream-cache/a2fpga_core`.
+`run_a2n20v2_ring9_gowin.tcl` copies only `hdl/` and `boards/a2n20v2/` into
+a fresh work tree, deletes **ONLY** `impl/pnr` and `impl/gwsynthesis`
+(preserving `impl/*process_config.json` so SV parsing never regresses to
+EX3863/EX3444), copies WPU RTL into `hdl/wpu_coproc/`, registers those files
+in `a2n20v2.gprj` **before** `hdl/top.sv`, applies
+`synth/a2n20v2_top_ring9.patch` (Slot-4 shim hookup, data mux, IRQ
+pass-through; patches `COPROC_RING_AW`/`COPROC_ENABLE_RASTER` hooks),
+writes `hdl/datetime.svh`, runs `env -u DISPLAY gw_sh` with
+`open_project` / `set_option -top_module top` / `run all`, and feeds
+`impl/pnr/a2n20v2.rpt.txt`, `impl/pnr/a2n20v2_tr_content.html`, and
+`impl/gwsynthesis/a2n20v2_syn_resource.html` to
+`synth/check_a2n20v2_gowin_report.py`.  The wrapper fails closed on nonzero
+`gw_sh` exit, any `ERROR` line, missing reports, or checker failure; on
+hosts without `gw_sh` it still prints
+`a2n20v2-fullcard-synth: SKIP (NON-DEPLOYABLE-PROBE harness; gw_sh absent; ...)`
+and exits 0 for portable CI.
+
+Checker rules (`synth/check_a2n20v2_gowin_report.py`, fail-closed):
+
+- Supports real Gowin EDA 1.9.11.03 timing HTML (flattened
+  `Max Frequency Summary` rows such as
+  `clk_logic 54.000(MHz) 76.625(MHz)`), explicit
+  `No timing paths to get frequency of clk_hdmi!` handling combined with
+  `Total Negative Slack Summary` verification (`TNS == 0.000` and 0
+  endpoints for Setup and Hold; every reported TNS row must be clean), and
+  retains legacy `Max frequency for clock '...': N MHz` format compatibility.
+  `clk_hdmi` is reported as **unmeasured (no timed paths)**, never as a
+  fabricated Fmax.
+- Gates LUT4/ALU/ROM16 total <= 20,736, Register <= 15,750, BSRAM <= 46,
+  DSP <= 24; `clk_logic >= 54 MHz`, `clk_pixel >= 27 MHz`, and `clk_hdmi
+  >= 135 MHz` only when an actual Fmax is present.
+- Parses the real Gowin hierarchy resource HTML and fails closed unless
+  `u_coproc_shim` is retained, some `u_tap` row has **BSRAM >= 2**, and
+  some `u_pro` row has **REG > 0** (catches the A2-4191 silent phi0 prune).
+- `--selftest` includes a real 1.9.11.03 timing+PnR+hierarchy PASS fixture
+  and a pruned-hierarchy negative control that MUST fail closed.
+
+A2-4196 offline real `gw_sh` verification (MB4, `ENABLE_RASTER=1`,
+`BUILD_DATETIME=20261229000000`, 0 ERROR, all TNS Setup/Hold rows
+`0.000`/0 endpoints; **NON-DEPLOYABLE-PROBE**, never flash):
+
+| Profile | Logic (LUT/ALU/ROM16 total; breakdown) | Register | BSRAM | DSP | `clk_logic` | `clk_pixel` | `u_coproc_shim` | `u_tap` child | `u_pro` |
+|---|---:|---:|---:|---:|---:|---:|---|---|---|
+| MB4 `RING_AW=9` | 8,048 (6,615 LUT, 1,409 ALU, 24 ROM16); SSRAM 24 | 4,226 | 33/46 (SDPB32 + pROM1) | 13/24 | 71.681 MHz | 45.783 MHz | 10 REG / 11 LUT | 167 REG / 168 ALU / 163 LUT / **2 BSRAM** | 870 REG / 234 ALU / 1,505 LUT / 8 SSRAM |
+| MB4 `RING_AW=10` | 8,113 (6,676 LUT, 1,413 ALU, 24 ROM16); SSRAM 24 | 4,228 | 35/46 (SDPB34 + pROM1) | 13/24 | 76.625 MHz | 46.208 MHz | 10 REG / 12 LUT | 169 REG / 171 ALU / 176 LUT / **4 BSRAM** | 870 REG / 234 ALU / 1,500 LUT / 8 SSRAM |
+
+Both profiles retain raster (`g_raster.u_raster`: 131 REG / 2 BSRAM) and
+overlay (26 REG / 34 LUT); `clk_hdmi` has no timed paths in these reports,
+so only TNS=0.000/0 is claimed (never an Fmax).  Real vendor P&R is offline
+synthesis/timing evidence only, not hardware functional qualification.
 
 ## 4. Gate (c) — Complete CPU -> WPU -> CPU -> FPGA end-to-end frame cycle budget
 
@@ -230,7 +277,16 @@ signoff remain mandatory before any physical deployment; zero flashing.
   overlay 0 BSRAM/0 DSP.
 - `make coproc-ring9-pnr` — 8-seed probe result in section 2 (probe only;
   never full-card timing closure).
-- `make a2n20v2-fullcard-synth` — explicit SKIP, `gw_sh` absent.
+- `make a2n20v2-fullcard-synth` — A2-4196 real `gw_sh` PASS for MB4
+  `RING_AW=9` and `RING_AW=10` (see section 3; 0 ERROR, TNS 0.000/0,
+  hierarchy `u_tap` BSRAM 2/4 and `u_pro` REG 870); still prints explicit
+  SKIP on hosts without `gw_sh`.
+- `make coproc-shim-check` — A2-4196 zero-legacy-strobe regression PASS
+  (legacy `phi0_posedge`/`phi0_negedge` forced 0; local-edge MMIO/tap/
+  proactive/raster/overlay and 0-cycle bypass all functional).
+- `python3 -I -B firmware/wpu-fpga/synth/check_a2n20v2_gowin_report.py --selftest`
+  — PASS (real 1.9.11.03 timing+PnR fixture + pruned-hierarchy negative
+  control).
 - Existing gates re-run: `raster-check`, `coproc-bank2-check`,
   `coproc-check`, `coproc-invariants`, `raster-synth`, `fullcard-timing`
   (SKIP/BLOCKED), `test/check-probe-labels.py`.

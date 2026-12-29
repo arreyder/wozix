@@ -202,8 +202,10 @@ documented classic baseline.  Closing that requires either `RING_AW=9`
 (loses 512 tap records, 1 BSRAM free) or reclaiming 2 BSRAM elsewhere in the
 full-card design; `coproc_pnr_top.v` / Bank 0/1 default behavior is untouched.
 All numbers remain **NON-DEPLOYABLE / simulation-first**, zero bitstream
-deployed, zero hardware flashing; full-card signoff still requires the real
-`a2fpga_core` (HDMI + MB4) vendor Gowin EDA place-and-route, which is absent.
+deployed, zero hardware flashing; A2-4196 later ran the real `a2fpga_core`
+(HDMI + MB4) vendor `gw_sh` flow offline via the parameterized harness, but
+those reports are harness/synthesis evidence only, not hardware functional
+qualification or flash approval.
 
 ## Slice 3 (A2-4176) — approved RING_AW=9 profile + HDMI overlay + full-card shim
 
@@ -222,9 +224,11 @@ integration report, Gates (c)/(d), and exact commands.
   Yosys GW2A: 53 LUT, 52 DFF, **0 BSRAM, 0 DSP**; Verilator -Wall clean.
 - `rtl/a2n20v2_coproc_shim.sv` + `rtl/coproc_ring9_overlay_pnr_top.v/.cst`
   provide the full-card Slot-4 hookup (single `$C0C0-$C0CF` decode, no
-  MB4 `$C400-$C4FF`/Slot-5 collision, IRQ pass-through) and the 8-seed
-  P&R probe. **All probe measurements are NON-DEPLOYABLE-PROBE, not
-  full-card a2n20v2 timing closure; never flash.**
+  MB4 `$C400-$C4FF`/Slot-5 collision, IRQ pass-through; A2-4196 uses local
+  synchronous edge detectors from raw `a2bus_if.phi0` instead of the legacy
+  `phi0_posedge`/`phi0_negedge` strobes that Gowin 1.9.11.03 pruned) and
+  the 8-seed P&R probe. **All probe measurements are NON-DEPLOYABLE-PROBE,
+  not full-card a2n20v2 timing closure; never flash.**
 - `make hdmi-overlay-check` PASSES: `TB_HDMI_OVERLAY PASS ops=190
   pixels=46080 frames=3 ...` with `raster_ref: frames=3 pixels=46080
   mismatches=0`, 16 palette entries, 160x96 geometry, tap 512/overflow
@@ -264,11 +268,16 @@ integration report, Gates (c)/(d), and exact commands.
   optimization is non-blocking future work; investigate BSRAM reclamation
   before sacrificing functionality on A2N20v2.
 - `make a2n20v2-fullcard-synth` runs `synth/run_a2n20v2_ring9_gowin.sh`:
-  on hosts without `gw_sh` it prints an explicit
+  parameterized by `A2_MB4_PROFILE`, `A2_RING_AW`, `A2_ENABLE_RASTER`, and
+  `BUILD_DATETIME`; deletes only `impl/pnr` and `impl/gwsynthesis` (keeps
+  Gowin process-config JSONs), inserts WPU RTL before `top.sv`, runs
+  `gw_sh` `run all`, and fails closed via `check_a2n20v2_gowin_report.py`
+  (real 1.9.11.03 timing/TNS + hierarchy preservation `u_tap` BSRAM>=2 /
+  `u_pro` REG>0). On hosts without `gw_sh` it prints an explicit
   `a2n20v2-fullcard-synth: SKIP (NON-DEPLOYABLE-PROBE harness; ...)` and
-  never PASS. The TCL harness copies a temporary tree, applies
-  `synth/a2n20v2_top_ring9.patch`, runs Gowin `syn`, `place`, `route`,
-  `timing`, and fails closed via `synth/check_a2n20v2_gowin_report.py`.
+  never PASS. A2-4196 real vendor `gw_sh` runs PASS for MB4 `RING_AW=9`
+  (`u_tap` BSRAM 2) and `RING_AW=10` (`u_tap` BSRAM 4) with 0 ERROR and
+  TNS 0.000/0; still **NON-DEPLOYABLE-PROBE** and never flash.
 - Gate (c) complete frame budgets and Gate (d) mesh-residency feasibility
   are tabulated in the integration report; raw Yosys cost probe
   `rtl/mesh_transform_feasibility_top.v` shows 1 SDPX9B BSRAM and (open

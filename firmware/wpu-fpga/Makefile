@@ -402,9 +402,11 @@ coproc-raster-pnr:
 	  python3 -I -B $(COPROC_GATE) --stat build/synth/coproc-raster-synth.log --seeds build/synth/coproc-raster-seed-*.log; \
 	else echo "coproc-raster-pnr: yosys/nextpnr-himbaechel-gowin not installed -- skipped"; fi
 
-# A2-4182 (PR #199 rework): Verilator lint + stub-interface timing sim
-# for a2n20v2_coproc_shim.sv (phi0_posedge read launch; phi0_negedge
-# write-data capture/passive snoop; 0-cycle ENABLE_RASTER=0 overlay bypass).
+# A2-4182/A2-4196: Verilator lint + stub-interface timing sim
+# for a2n20v2_coproc_shim.sv (local synchronous phi0 edge detectors from
+# a2bus_if.phi0, with legacy phi0_posedge/negedge forced 0; write-data
+# capture/passive snoop on the local falling edge; 0-cycle ENABLE_RASTER=0
+# overlay bypass).
 # The explicit target is fail-closed when verilator is absent; `make test`
 # invokes it only when $(VERILATOR) is found, matching the existing optional
 # verilator-lint policy in rtl-check/raster-check so portable CI images (which
@@ -425,7 +427,7 @@ coproc-shim-check: $(COPROC_SHIM_RTL) $(COPROC_SHIM_STUB) $(COPROC_SHIM_SRC) $(C
 	"$(VERILATOR)" --binary --timing --timescale 1ns/1ps $(COPROC_SHIM_VFLAGS) --top-module tb_a2n20v2_coproc_shim $(COPROC_SHIM_STUB) $(COPROC_SHIM_RTL) $(COPROC_SHIM_SRC) $(COPROC_SHIM_TB) --Mdir build/shim/sim -o tb_a2n20v2_coproc_shim
 	./build/shim/sim/tb_a2n20v2_coproc_shim | tee build/shim/sim.log
 	grep -q "TB_COPROC_SHIM PASS" build/shim/sim.log
-	@echo "coproc-shim-check: PASS (Verilator lint + stub-interface phi0_negedge write/snoop, phi0_posedge read launch, 0-cycle bypass)"
+	@echo "coproc-shim-check: PASS (Verilator lint + zero-legacy-strobe local-edge MMIO/tap/proactive/raster/overlay, 0-cycle bypass)"
 
 # A2-4176 (GitHub #69 Slice 3) integrated coproc_top + HDMI overlay:
 # exact 3-frame 46,080-pixel HDMI wireframe evidence, tap/proactive/MB4
