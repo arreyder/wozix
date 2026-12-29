@@ -200,3 +200,50 @@ full-card design; `coproc_pnr_top.v` / Bank 0/1 default behavior is untouched.
 All numbers remain **NON-DEPLOYABLE / simulation-first**, zero bitstream
 deployed, zero hardware flashing; full-card signoff still requires the real
 `a2fpga_core` (HDMI + MB4) vendor Gowin EDA place-and-route, which is absent.
+
+## Slice 3 (A2-4176) — approved RING_AW=9 profile + HDMI overlay + full-card shim
+
+Owner-approved initial GW2AR-18 profile: `RING_AW=9`, `ENABLE_RASTER=1`,
+and passive prediction preserved (Bank 0 512-record tap = 2 BSRAM, Bank 1
+proactive predictor = 1 BSRAM, Bank 2 raster = 2 BSRAM, 5 total; plus 40
+classic = 45/46 BSRAM, 1 free). See
+`docs/hardware/wpu/a2fpga-ring9-fullcard-integration.md` for the full
+integration report, Gates (c)/(d), and exact commands.
+
+- `rtl/a2fpga_hdmi_overlay.v` maps 720x480 HDMI coordinates to the
+  rasterizer scanout (default 128x120 -> 512x480 at x=104..615, y=0..479;
+  optional 160x96 -> 640x384 at x=40..679, y=48..431), aligns base video
+  through 2 clocks, composites the standard 16-color Apple II palette as
+  RGB888, and is 100% passthrough when disabled or `ENABLE_RASTER=0`.
+  Yosys GW2A: 53 LUT, 52 DFF, **0 BSRAM, 0 DSP**; Verilator -Wall clean.
+- `rtl/a2n20v2_coproc_shim.sv` + `rtl/coproc_ring9_overlay_pnr_top.v/.cst`
+  provide the full-card Slot-4 hookup (single `$C0C0-$C0CF` decode, no
+  MB4 `$C400-$C4FF`/Slot-5 collision, IRQ pass-through) and the 8-seed
+  P&R probe. **All probe measurements are NON-DEPLOYABLE-PROBE, not
+  full-card a2n20v2 timing closure; never flash.**
+- `make hdmi-overlay-check` PASSES: `TB_HDMI_OVERLAY PASS ops=190
+  pixels=46080 frames=3 ...` with `raster_ref: frames=3 pixels=46080
+  mismatches=0`, 16 palette entries, 160x96 geometry, tap 512/overflow
+  88/head 88, proactive CRC 6bc53502/hits 33/range 415, 113 MB4 writes
+  interleaved with 230 BUSY samples, zero interference.
+- `make coproc-ring9-pnr` runs 8 seeds (`COP_RING9_SEEDS=8`, default) and
+  gates LUT1-4 <= 4,261, DFF* <= 2,880, BSRAM <= 5, min Fmax >= 108 MHz.
+  Final integrated Yosys `stat` (all four subsystems live, no pruning):
+  **LUT1-4 4,024 / 4,261**, **DFF* 1,687 / 2,880**, **BSRAM 5 / 5**
+  (2 DPB raster `fb` + 1 DPX9B proactive `line_lo_mem` + 2 SDPX9B passive
+  tap `ring_lo`/`ring_hi`), **DSP 0**. 8-seed nextpnr result:
+  `coproc-pnr: fit PASS (bsram=5/5 (6 free of 46 GW2AR-18) lut=4024/4261
+  dff=1687/2880)`; `coproc-pnr: timing PASS (min=112.31 median=117.92
+  max=125.58 (need >= 108.0 MHz))`; all probe results carry the
+  `NON-DEPLOYABLE-PROBE` label (never full-card timing closure).
+- `make a2n20v2-fullcard-synth` runs `synth/run_a2n20v2_ring9_gowin.sh`:
+  on hosts without `gw_sh` it prints an explicit
+  `a2n20v2-fullcard-synth: SKIP (NON-DEPLOYABLE-PROBE harness; ...)` and
+  never PASS. The TCL harness copies a temporary tree, applies
+  `synth/a2n20v2_top_ring9.patch`, runs Gowin `syn`, `place`, `route`,
+  `timing`, and fails closed via `synth/check_a2n20v2_gowin_report.py`.
+- Gate (c) complete frame budgets and Gate (d) mesh-residency feasibility
+  are tabulated in the integration report; raw Yosys cost probe
+  `rtl/mesh_transform_feasibility_top.v` shows 1 SDPX9B BSRAM and (open
+  flow) 0 DSP / 1,468 LUT1-4 / 43 ALU / 1,025 MUX2_LUT5-8 for a
+  time-multiplexed fixed-point transform.

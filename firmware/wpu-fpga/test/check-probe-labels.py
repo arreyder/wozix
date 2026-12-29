@@ -22,6 +22,7 @@ Usage:
 Exit: 0 pass, 1 a label is missing, 2 usage.
 """
 import argparse
+import re
 import sys
 from pathlib import Path
 
@@ -32,6 +33,11 @@ PROBE_FILES = [
     ROOT / 'rtl/tap_pnr_top.v',
     ROOT / 'rtl/coproc_pnr_top.v',
     ROOT / 'rtl/coproc_raster_pnr_top.v',
+    ROOT / 'rtl/coproc_ring9_overlay_pnr_top.v',
+    ROOT / 'rtl/a2fpga_hdmi_overlay.v',
+    ROOT / 'rtl/a2n20v2_coproc_shim.sv',
+    ROOT / 'rtl/mesh_transform_feasibility_top.v',
+    ROOT / 'synth/check_a2n20v2_gowin_report.py',
     ROOT / 'rtl/proactive_pnr_top.v',
     ROOT / 'rtl/flight_recorder_pnr_top.v',
     ROOT / 'test/check_par_fmax.py',
@@ -40,6 +46,7 @@ PROBE_FILES = [
     ROOT.parent.parent / 'docs/hardware/wpu/a2fpga-passive-tap-synth.md',
     ROOT.parent.parent / 'docs/hardware/wpu/a2fpga-slot-register-map.md',
     ROOT.parent.parent / 'docs/hardware/wpu/a2fpga-flight-recorder.md',
+    ROOT.parent.parent / 'docs/hardware/wpu/a2fpga-ring9-fullcard-integration.md',
 ]
 
 
@@ -51,10 +58,19 @@ def gate_output_ok(text):
     """A gate summary line must be followed (in the same output) by an
     explicit NON-DEPLOYABLE-PROBE line."""
     lines = [ln.strip() for ln in text.splitlines()]
-    has_summary = any(ln.startswith(('par-gate: PASS', 'par-gate: FAIL',
-                                     'coproc-pnr: PASS', 'coproc-pnr: FAIL'))
-                      for ln in lines)
-    return has_summary and has_label(text)
+    summaries = ('par-gate: PASS', 'par-gate: FAIL',
+                 'coproc-pnr: PASS', 'coproc-pnr: FAIL',
+                 'coproc-ring9-pnr: PASS', 'coproc-ring9-pnr: FAIL',
+                 'a2n20v2-fullcard-synth: SKIP',
+                 'a2n20v2-fullcard-synth: PASS',
+                 'a2n20v2-fullcard-synth: FAIL')
+    has_summary = any(ln.startswith(summaries) for ln in lines)
+    # Forbid positive deployable/full-card timing-closure claims in a gate
+    # output (bad token counts as a claim only without a negation/probe mark).
+    claim = re.compile(r'(?i)(?<!NON-)(?<!non-)\b(?:is|are|now)\s+(?:fully\s+)?'
+                       r'(?:deployable|full-card\s+timing\s+closure)\b')
+    bad = any(claim.search(ln) for ln in lines)
+    return has_summary and has_label(text) and not bad
 
 
 def check_files(paths):
@@ -92,6 +108,20 @@ def selftest(tmp):
     if not gate_output_ok('par-gate: PASS (5 seeds: 120..140 MHz)\n'
                           f'par-gate: {MARK} (standalone probe)\n'):
         print('check-probe-labels: selftest FAIL (labeled gate output rejected)')
+        ok = False
+    if gate_output_ok('coproc-ring9-pnr: PASS (8 seeds)\n'):
+        print('check-probe-labels: selftest FAIL (unlabeled ring9 gate accepted)')
+        ok = False
+    if not gate_output_ok('coproc-ring9-pnr: PASS (8 seeds)\n'
+                          f'coproc-ring9-pnr: {MARK} (not full-card timing closure; never flash)\n'):
+        print('check-probe-labels: selftest FAIL (labeled ring9 gate rejected)')
+        ok = False
+    if not gate_output_ok('a2n20v2-fullcard-synth: SKIP (NON-DEPLOYABLE-PROBE harness; gw_sh absent; not full-card timing closure)\n'):
+        print('check-probe-labels: selftest FAIL (fullcard SKIP label rejected)')
+        ok = False
+    if gate_output_ok('coproc-ring9-pnr: PASS (8 seeds)\n// is now deployable full-card timing closure\n'
+                      f'// {MARK}\n'):
+        print('check-probe-labels: selftest FAIL (deployable claim accepted)')
         ok = False
     if ok:
         print('check-probe-labels: selftest PASS (negative fixtures rejected, '

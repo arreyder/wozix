@@ -61,6 +61,7 @@ PAR_GATE   := test/check_par_fmax.py
 PAR_SEEDS  ?= 8
 PAR_MIN_MHZ ?= 108
 COP_RASTER_SEEDS ?= 3
+COP_RING9_SEEDS  ?= 8
 FR_SEEDS   ?= 3
 YOSYS   ?= $(shell command -v yosys 2>/dev/null)
 NEXTPNR ?= $(shell command -v nextpnr-himbaechel-gowin 2>/dev/null)
@@ -140,7 +141,7 @@ RTL_GEN    := test/gen_rtl_vectors.c
 MOS_MAUX   := ../../sdk/maux/bin/mos-maux-clang
 A2EMU65    ?= $(shell command -v a2emu65 2>/dev/null)
 
-.PHONY: raster-check raster-synth coproc-bank2-check coproc-raster-pnr
+.PHONY: raster-check raster-synth coproc-bank2-check coproc-raster-pnr hdmi-overlay-check coproc-ring9-pnr a2n20v2-fullcard-synth
 .PHONY: all test test-asan bench rtl-check tap-gate flight-recorder-gate flight-recorder-synth flight-recorder-pnr synth-gate par-gate parity-gate synth-gowin coproc-check coproc-pnr gh18-closeout fullcard-timing clean multired-check chain-check chained-workload-check wc-crc-check
 
 all: test
@@ -394,6 +395,50 @@ coproc-raster-pnr:
 	  done; \
 	  python3 -I -B $(COPROC_GATE) --stat build/synth/coproc-raster-synth.log --seeds build/synth/coproc-raster-seed-*.log; \
 	else echo "coproc-raster-pnr: yosys/nextpnr-himbaechel-gowin not installed -- skipped"; fi
+
+# A2-4176 (GitHub #69 Slice 3) integrated coproc_top + HDMI overlay:
+# exact 3-frame 46,080-pixel HDMI wireframe evidence, tap/proactive/MB4
+# coexistence, palette/bypass/160x96 geometry, Verilator lint and
+# Yosys GW2A synth 0 BSRAM/0 DSP.
+hdmi-overlay-check: $(RASTER_RTL) $(RASTER_REF) rtl/a2fpga_hdmi_overlay.v rtl/tb_a2fpga_hdmi_overlay.v
+	@command -v iverilog >/dev/null 2>&1 || { echo "hdmi-overlay-check: iverilog not installed (required)" >&2; exit 2; }
+	@command -v verilator >/dev/null 2>&1 || { echo "hdmi-overlay-check: verilator not installed (required)" >&2; exit 2; }
+	@command -v yosys >/dev/null 2>&1 || { echo "hdmi-overlay-check: yosys not installed (required)" >&2; exit 2; }
+	mkdir -p build/raster
+	$(CC) $(CFLAGS) -Wno-unused-function -o build/raster/raster_ref $(RASTER_REF)
+	./build/raster/raster_ref gen build/raster/a2-4176_prog.hex build/raster/a2-4176_ref.txt
+	iverilog -g2005 -o build/raster/a2-4176_hdmi.vvp rtl/a2fpga_passive_tap.v rtl/a2fpga_tap_mmio.v rtl/a2fpga_proactive.v $(RASTER_RTL) rtl/a2fpga_coproc_top.v rtl/a2fpga_hdmi_overlay.v rtl/tb_a2fpga_hdmi_overlay.v
+	vvp -n build/raster/a2-4176_hdmi.vvp +prog=build/raster/a2-4176_prog.hex +dump=build/raster/a2-4176_hdmi_dump.txt | tee build/raster/a2-4176_hdmi.log | grep -v WARNING
+	grep -q "TB_HDMI_OVERLAY PASS" build/raster/a2-4176_hdmi.log
+	./build/raster/raster_ref cmp build/raster/a2-4176_ref.txt build/raster/a2-4176_hdmi_dump.txt build/raster/a2-4176_hdmi_frame
+	verilator --lint-only -Wall rtl/a2fpga_hdmi_overlay.v
+	verilator --lint-only -Wall -GSRC_W=160 -GSRC_H=96 rtl/a2fpga_hdmi_overlay.v
+	yosys -Q -p "read_verilog rtl/a2fpga_hdmi_overlay.v; synth_gowin -family gw2a -top a2fpga_hdmi_overlay; stat" > build/raster/a2-4176_overlay_synth.log 2>&1
+	@b=$$(awk '/^3\. Printing statistics/{f=1} f && $$1 ~ /^(DPB|SDPB|DPX9B|SDPX9B|SP|SPX9)$$/ {n+=$$2} END{print n+0}' build/raster/a2-4176_overlay_synth.log); 	 d=$$(awk '/^3\. Printing statistics/{f=1} f && $$1 ~ /^(MULT|MULTALU|MULTADDALU|ALU54D|PADD)$$/ {n+=$$2} END{print n+0}' build/raster/a2-4176_overlay_synth.log); 	 l=$$(awk '/^3\. Printing statistics/{f=1} f && $$1 ~ /^LUT[1-4]$$/ {n+=$$2} END{print n+0}' build/raster/a2-4176_overlay_synth.log); 	 echo "hdmi-overlay-check: yosys bsram=$$b dsp=$$d lut=$$l"; 	 test "$$b" -eq 0 && test "$$d" -eq 0
+	@echo "hdmi-overlay-check: PASS (46,080/46,080 HDMI pixels, palette/bypass/160x96, tap+proactive+MB4 coexistence, 0 BSRAM/0 DSP)"
+
+# A2-4176 (gh#69 Slice 3) RING_AW=9 integrated coproc_top + HDMI
+# overlay 8-seed nextpnr probe gate.
+coproc-ring9-pnr:
+	mkdir -p build/synth
+	@echo "coproc-ring9-pnr: NON-DEPLOYABLE-PROBE (integrated RING_AW=9 tap+proactive+raster+HDMI overlay, 8+ nextpnr seeds; NOT full-card a2n20v2 timing closure; never flash)"
+	@if [ -n "$(YOSYS)" ] && [ -n "$(NEXTPNR)" ]; then \
+	  $(YOSYS) -p "read_verilog rtl/a2fpga_passive_tap.v rtl/a2fpga_tap_mmio.v rtl/a2fpga_proactive.v rtl/a2fpga_raster.v rtl/a2fpga_hdmi_overlay.v rtl/a2fpga_coproc_top.v rtl/coproc_ring9_overlay_pnr_top.v; chparam -set RING_AW 9 coproc_ring9_overlay_pnr_top; hierarchy -top coproc_ring9_overlay_pnr_top; synth_gowin -family gw2a -top coproc_ring9_overlay_pnr_top -json build/synth/coproc_ring9_overlay_pnr_top.json; stat" > build/synth/coproc-ring9-synth.log 2>&1 || exit 1; \
+	  rm -f build/synth/coproc-ring9-seed-*.log; \
+	  pids=""; \
+	  for s in $$(seq 1 $(COP_RING9_SEEDS)); do \
+	    $(NEXTPNR) --device GW2A-LV18QN88C8/I7 --vopt family=GW2A-18C --vopt cst=rtl/coproc_ring9_overlay_pnr_top.cst --json build/synth/coproc_ring9_overlay_pnr_top.json --write build/synth/coproc-ring9-seed$$s.json --freq 54 --timing-allow-fail --seed $$s --report build/synth/coproc-ring9-seed$$s-report.json > build/synth/coproc-ring9-seed-$$s.log 2>&1 & \
+	    pids="$$pids $$!"; \
+	  done; \
+	  fail=0; for p in $$pids; do wait $$p || fail=1; done; test $$fail -eq 0 || exit 1; \
+	  for s in $$(seq 1 $(COP_RING9_SEEDS)); do \
+	    grep -E "Max frequency" build/synth/coproc-ring9-seed-$$s.log | tail -1; \
+	  done; \
+	  python3 -I -B $(COPROC_GATE) --stat build/synth/coproc-ring9-synth.log --seeds build/synth/coproc-ring9-seed-*.log; \
+	else echo "coproc-ring9-pnr: yosys/nextpnr-himbaechel-gowin not installed -- skipped"; fi
+
+a2n20v2-fullcard-synth:
+	sh synth/run_a2n20v2_ring9_gowin.sh
 
 # Machine-checked RTL handoff: regenerate the golden vectors twice, replay
 # them through the models (with an independent SW-oracle check), run the
