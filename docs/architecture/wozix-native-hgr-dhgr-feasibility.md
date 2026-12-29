@@ -43,9 +43,9 @@ unchanged, a 66 B driver at `$0300`, a 59-bank source pattern at
 ALTZP, `$C073`, and Language Card banks; it **does not model 80STORE, PAGE2,
 HIRES, AN3, or the video scanner**. Cycle results are therefore exact for the
 copy engine's modeled state, while 80STORE/PAGE2/scanner behavior is sourced
-from repository documents/tests and identified explicitly as **Trusted**
-(physical silicon) or **Tested** (in-repository MAME/gate evidence) where it is
-not proven by this host run.
+from repository documents/tests and documented Apple //e IOU/MMU behavior,
+identified explicitly as **Trusted** (physical silicon) or **Tested**
+(in-repository MAME/gate evidence) where it is not proven by this host run.
 
 ## 1. Current memory map audit
 
@@ -59,10 +59,14 @@ The flat kernel has **no gaps** in `$2000-$5FFF`:
 | `$4000-$5FFF` | 8,192 | **HGR page 2 / DHGR page 2 main half** — 100% occupied by flat kernel: 7,368 B Code + 824 B Data |
 | `$6000-$A3E4` | 17,381 | rest of flat kernel (total flat 30,272 B Code + 3,493 B Data = 33,765 B) |
 | `$A3E5-$A7E7` | 1,027 | only gated flat headroom; `PT_HOLD = $A7E8`, floor 512 B |
+| `$A7E8-$BFFF` | 6,168 | reserved/occupied Main RAM that must remain Main-resident: `PT_HOLD`/boot cells (`$A7E8-$A7FF`), `__init`/MLI I/O pool (`$A800-$B3FF`), IBSS/IBUF/KSEG staging (`$B400-$B7FF`), `PMLI_XFER_BUF` (`$B800-$B9FF`), the remaining reserved MLI/staging area through `$BEFF`, and the immovable ProDOS MLI global page (`$BF00-$BFFF`) |
 
 Every byte of HGR page 1 and page 2 is live kernel code or data in the current
-build. Page 1 includes, among other things, the scheduler/timer/process state
-and the process/pipe/open-file tables:
+build. The flat kernel's relocation ceiling is `$A7E8` (`PT_HOLD`), not the top
+of `$BFFF`: after reclaiming page 1 only `$4000-$A7E7` (26,600 B) is available,
+while `$A7E8-$BFFF` (6,168 B) must remain in Main RAM. Page 1 includes, among
+other things, the scheduler/timer/process state and the process/pipe/open-file
+tables:
 
 - `$2000-$2002` `playtest.s` (3 B); `$2003-$204C` `kdisp.s` dispatch tables
   (74 B); `$204D-$204E` `K_IRQ_HOOK`; `$204F-$2060` entry globals
@@ -155,11 +159,13 @@ Tree bank names are inverted relative to Apple's physical names:
 - `__init` `$A800-$B3FF` (3,072 B) has 29 B free at boot only; after boot it is
   reused as the MLI I/O buffer pool and is not permanent runtime free RAM.
 - **Bank 59** (`$C073=59`) is the VFS bank: `b59.bin` is **44,486 B tmpfs**
-  (43,816 B plain), fixed ABI page `$BCB0-$BCDF`, 800 B soft-stack window
-  `$BCE0-$BFFF` with a gated worst chain of 597 B tmpfs (599 B plain). At
-  A2-3651 the static free below `$BCB0` was **2,334 B tmpfs** (2,314 B plain);
-  current build gates still reserve the fixed 48 B ABI page and 800 B stack
-  window. It is not contiguous with the flat or video address space.
+  (43,816 B plain), fixed ABI page `$BCB0-$BCDF` (48 B), 800 B soft-stack
+  window `$BCE0-$BFFF` with a gated worst chain of 597 B tmpfs (599 B plain;
+  203/201 B unused but unavailable to static code). After the native
+  `PD_GETDENTS`/`PD_STAT` work, the linked image ends at **`$BBBC` tmpfs**
+  (244 B free below `$BCB0`) and **`$B8FA` plain** (950 B free below); the old
+  A2-3651 figures are stale. It is not contiguous with the flat or video address
+  space.
 - **Bank 0 (aux bank 0, the kernel annex)** is the only aux bank the video
   scanner reads. Current annex map:
 
@@ -219,51 +225,65 @@ the scattered current holes).
 
 ### (a) Kernel relocation / split map
 
-Moving the flat kernel from `$2000-$A3E4` to start at `$4000`:
+Moving the flat kernel from `$2000-$A3E4` to start at `$4000` cannot use
+`$4000-$BFFF`: `PT_HOLD` at `$A7E8` is the Main RAM ceiling, and the 6,168 B
+`$A7E8-$BFFF` block must remain Main-resident (`PT_HOLD`/boot cells,
+`__init`/MLI I/O pool `$A800-$B3FF`, IBSS/IBUF/KSEG staging,
+`PMLI_XFER_BUF`, and the immovable `$BF00-$BFFF` ProDOS MLI global page). The
+firm relocation window is therefore **`$4000-$A7E7` = 26,600 B**, not 32,768 B.
 
-- Flat image is **33,765 B**. `$4000-$BFFF` is **32,768 B**.
-- The image is **997 B larger than the entire 32 KiB window**; with the
-  enforced 512 B floor, **at least 997 + 512 = 1,509 B** must move out of main
-  `$4000-$BFFF` into banked memory.
-- To preserve the current 1,027 B flat headroom, **at least 2,024 B** must move:
-  33,765 - 32,768 = 997 B is the raw overflow; to have 1,027 B *free inside*
-  `$4000-$BFFF`, occupied bytes must be <= 32,768 - 1,027 = 31,741, so bytes
-  moved = 33,765 - 31,741 = **2,024 B**. The exact contract is therefore
-  **1,509 B for the 512 B floor, 2,024 B to keep 1,027 B free inside the
-  relocated flat segment**.
+- Flat image is **33,765 B** against that 26,600 B window: raw overflow =
+  **7,165 B**.
+- With the enforced 512 B floor, occupied bytes must be <= 26,600 - 512 =
+  26,088 B, so at least **7,677 B** (33,765 - 26,088) must move out of Main
+  `$4000-$A7E7` into banked memory.
+- To preserve the current 1,027 B flat headroom, occupied bytes must be <=
+  26,600 - 1,027 = 25,573 B, so **8,192 B** must move. The exact contract is
+  therefore **7,677 B for the 512 B floor, 8,192 B to keep 1,027 B free inside
+  the relocated flat window**.
 - If both HGR pages `$2000-$5FFF` (16,384 B) are reclaimed for dual-page HGR,
   the main non-video budget is:
   - `$0800-$1FFF`: 6,144 B, of which 5,888 B is currently occupied (bounce,
     KBSS, stall, VRES, LSEG/tables), leaving at most 256 B unverified;
-  - `$6000-$BFFF`: 24,576 B;
-  - total available excluding `$0000-$03FF`, `$0400-$07FF`, and I/O = **24,832 B**.
-  - Deficit vs 33,765 B = **8,933 B**; with 512 B floor = **9,445 B** must be
-    bank-resident; keeping 1,027 B free requires **10,472 B** bank-resident.
-  These figures exceed all currently gated free space outside flat, so dual-page
-  HGR needs either a dedicated RamWorks bank or a larger kernel/code eviction.
+  - `$6000-$A7E7`: **18,408 B** firm (the `$A7E8-$BFFF` 6,168 B block remains
+    reserved Main RAM);
+  - firm total available excluding `$0000-$03FF`, `$0400-$07FF`, `$A7E8-$BFFF`,
+    and I/O = **18,408 B** (at most 18,664 B if the 256 B unverified
+    `$1F00-$1FFF` is later audited usable).
+  - Firm deficit vs 33,765 B = **15,357 B raw**; with 512 B floor = **15,869 B**
+    must be bank-resident; keeping 1,027 B free requires **16,384 B**
+    bank-resident. (If the 256 B unverified region is audited usable these
+    become 15,101 / 15,613 / 16,128 B.)
+  These figures exceed all currently gated usable space outside flat, so
+  dual-page HGR requires a dedicated RamWorks bank.
 
 Exact remaining free room available for moved code (current gates/build):
 
-| storage | free bytes | constraints |
-|---|---:|---|
-| LC Apple bank 1 island `$D000-$DFFF` (`$C08B`) | 1,075 | no `$C0xx` I/O/softswitch ops, no IRQ entry; must be re-entered through island vectors/thunks; 19 vectors = 57 B at `$D000-$D038` |
-| LC Apple bank 2 `$D000-$DFFF` (`$C083`) | 321 total (LSEG2 249 + KSEG 72) | `$D000-$D3FF` LSEG2 and `$D400-$DFFF` KSEG are hot, gated segments; 72 B KSEG is at top; 249 B LSEG2 at top of its 1 KiB window |
-| Bank 59 `$C073=59` below `$BCB0` | 2,334 tmpfs (2,314 plain) | VFS/bulkio bank; fixed ABI page `$BCB0-$BCDF` 48 B + soft-stack window `$BCE0-$BFFF` 800 B reserved; cold-only code/data reached through bank-59 windows; no direct IRQ entry |
-| Bank-59 soft stack window `$BCE0-$BFFF` | 800 total; current worst chain 597 B tmpfs / 599 B plain → 203/201 B headroom | must not be used for static code |
-| `__init` `$A800-$B3FF` | 29 boot-time | reclaimed after boot as MLI I/O buffer pool; not runtime free |
-| LSEG `$1300-$1AFF` | 156 | hot `$1300` LSEG; floor 67 |
-| ZP `$D0-$FF` | 3 | hot kernel ZP; not code storage |
-| `$1F00-$1FFF` | 256 unverified | not populated by image segments; audit a2boot/staging before use |
+| storage | free bytes | usable code-relocation bytes (floors enforced) |
+|---|---:|---:|
+| LC Apple bank 1 island `$D000-$DFFF` (`$C08B`) | 1,075 | **1,075**; no `$C0xx` I/O/softswitch ops, no IRQ entry; re-entered through island vectors/thunks; 19 vectors = 57 B at `$D000-$D038` |
+| LC Apple bank 2 `$D000-$DFFF` (`$C083`) | 321 total (LSEG2 249 + KSEG 72) | LSEG2 floor 249 leaves **0**; KSEG floor 1 leaves **71**; hot gated segments |
+| low LSEG `$1300-$1AFF` | 156 | floor 67 leaves **89**; hot `$1300` LSEG |
+| Bank 59 `$C073=59` below `$BCB0` | 244 tmpfs / 950 plain | **244 / 950**; built bank ends `$BBBC` / `$B8FA`; fixed ABI page `$BCB0-$BCDF` 48 B + soft-stack window `$BCE0-$BFFF` 800 B reserved; cold-only code/data reached through bank-59 windows; no direct IRQ entry |
+| Bank-59 soft stack window `$BCE0-$BFFF` | 800 total; worst chain 597 B tmpfs / 599 B plain → 203/201 B headroom | **0**; must not be used for static code |
+| `__init` `$A800-$B3FF` | 29 boot-time | **0** runtime code capacity; reused after boot as the MLI I/O buffer pool |
+| ZP `$D0-$FF` | 3 | **0**; hot kernel ZP at floor 3, not code storage |
+| `$1F00-$1FFF` | 256 unverified | **not counted**; audit a2boot/staging before use |
 | flat headroom `$A3E5-$A7E7` | 1,027 | disappears if kernel starts at `$4000`; migration must preserve floor and rewrite gates |
 
-Total gated free outside flat (excluding arena and `__init` reclaim):
-`156 + 249 + 72 + 29 + 3 + 1,075 + 2,334 = 3,918 B` (tmpfs). This is enough
-for the **1,509 B minimum move** (leaves 2,409 B) but tight for a clean 2,024 B
-preservation (leaves 1,894 B) and **not enough** for 4 KiB comfortable headroom
-(5,093 B needed for floor+4 KiB, exceeding 3,918 B by 1,175 B). Moving cold
-modules into banked memory also consumes those bank windows with thunks and
-relocation records; the exact byte count that must move is 1,509 B minimum,
-2,024 B to preserve current flat free, and 9,445 B for dual-page HGR (floor).
+Total usable code-relocation capacity outside flat before thunks/relocation
+records: LC island 1,075 + LSEG 89 + LSEG2 0 + KSEG 71 + Bank 59 244 tmpfs
+(950 plain) = **1,479 B tmpfs / 2,185 B plain**. Bank-1 island plus Bank-59
+alone is only **1,319 B tmpfs / 2,025 B plain**. This is far short of the
+**7,677 B minimum floor move** (short 6,198 B tmpfs / 5,492 B plain) and the
+**8,192 B preserve-headroom move** (short 6,713 B tmpfs / 6,007 B plain).
+The excluded `__init` 29 B is transient boot space, the 3 B ZP is not code
+storage at floor 3, and Bank-59's 800 B soft-stack window is not available for
+static code. Existing LC/B59 slack therefore cannot host single-page HGR
+relocation: a **dedicated RamWorks kernel bank is required for Phase 1**. The
+exact flat byte counts that must move are 7,677 B (512 B floor), 8,192 B
+(preserve 1,027 B free), and 15,869 B for dual-page HGR (firm 512 B floor;
+16,384 B keep-free).
 
 ### (b) Dedicated kernel RamWorks bank + thin Main trampoline
 
@@ -314,23 +334,27 @@ Costs/risks:
   bank-switch per syscall increases it.
 - `C073` is write-only and unknown at every entry; bank code cannot read it
   back and must self-identify (`$FF2E` BANK_ID convention) when needed.
-- This option is useful as a **relocation substrate** if single-page HGR cannot
-  fit its 1,509–2,024 B move without destabilizing hot segments, or for
-  dual-page HGR/DHGR (9,445 B+ moves); it is not required for the minimal
-  single-page HGR plan if cold modules fit existing LC/B59 slack.
+- This option is **required as the Phase 1 relocation substrate**: existing
+  LC/B59/LSEG/KSEG floor-aware usable capacity is only 1,479 B tmpfs / 2,185 B
+  plain, far below the 7,677 B floor move (8,192 B to preserve 1,027 B free),
+  and dual-page HGR/DHGR need ≥15,869 B (firm floor) / 16,384 B (preserve
+  1,027 B free). The 64 KiB bank holds the moved cold modules, thunks and
+  relocation records while `$A7E8-$BFFF` stays Main-resident.
 
 ## 3. Optional graphics-enabled kernel memory profiles
 
 ### (i) Unified single kernel (always frees `$2000-$3FFF`)
 
-- One kernel image and one set of gates. Flat layout starts at `$4000`
-  (`$4000-$BFFF` 32 KiB) with at least 1,509 B (floor) or 2,024 B (preserve
-  1,027 B free) of cold code/data moved to LC island/B59 (or dedicated bank).
+- One kernel image and one set of gates. Flat layout starts at `$4000` in
+  `$4000-$A7E7` (26,600 B; `$A7E8-$BFFF` stays Main-resident), with at least
+  7,677 B (512 B floor) or 8,192 B (preserve 1,027 B free) of cold code/data
+  moved to the dedicated RamWorks kernel bank; LC/B59/LSEG/KSEG floor-aware
+  capacity is only 1,479 B tmpfs / 2,185 B plain and cannot host the move.
 - Every deployment, including text-only systems, carries the relocation
   thunks/banked layout and any graphics ownership state/syscall stubs. Text-only
   footprint may grow by the new syscall stubs/state (~8 B global state + 6 B
   dispatch tables + thunk/stub bytes), which must be taken from the remaining
-  1,027 B or from moved modules; the flat floor 512 B must remain.
+  1,027 B or from additional moved modules; the flat floor 512 B must remain.
 - Image maintenance: single `maux.a2k`, single `kbind.inc`/`bank1.bin`, one
   set of `check-banked-kernel-abi`/`check-lc-map` baselines; CI/ROCK matrix
   unchanged in count, but every existing test that expects old addresses or
@@ -340,7 +364,8 @@ Costs/risks:
 
 - Build-time variant: text-only image keeps current flat layout (no risk, no
   extra CRT/IRQ exposure, no banked cold code); graphics image relocates flat
-  kernel to `$4000-$BFFF` + banked cold modules and includes the graphics API.
+  kernel to `$4000-$A7E7` + dedicated-bank cold modules and includes the
+  graphics API while `$A7E8-$BFFF` stays Main-resident.
 - Boot-time selection requires **two distinct A2K images** because main
   segments load at fixed addresses and cannot overlap between layouts;
   `a2boot` currently has `/boot/maux` and `/boot/maux.old` and a one-line menu;
@@ -434,10 +459,11 @@ Suggested semantics:
     VCS stores.
 - `SYS_GFX_RELEASE()`:
   - Only owner (or kernel reaper) may release; clears lease, restores text mode
-    in a fixed safe order under `SEI`: `STA $C000` (80STORE off), `STA $C05F`
-    (AN3 high/ordinary hires), `STA $C051` (TXTSET text), `STA $C054` (page 1),
+    in a fixed safe order under `SEI`: `STA $C054` (LOWSCR/PAGE2 off while
+    `80STORE` still set so the scanner stays on Page 1), `STA $C000` (80STORE
+    off), `STA $C05F` (AN3 high/ordinary hires), `STA $C051` (TXTSET text),
     restore 80COL to console's configured width (`$C00D` for 80-col or `$C00C`
-    for 40-col), `STA $C000` again (80STORE off), restore `$C073` to
+    for 40-col), `STA $C000` again (harmless), restore `$C073` to
     `GFX_OWNER_BANK`/current owner bank if needed, then `CLI` if caller had
     IRQs enabled.
   - Re-enables tty1 output and crtblank; restores/redraws text console from its
@@ -476,14 +502,17 @@ Suggested semantics:
   clear lease and restore text mode. Cleanup must be in the kernel path, not
   dependent on the dying process running userland. It must also sanitize the
   machine softswitches that a killed graphics process may have left dirty:
-  force `80STORE` off (`STA $C000`), restore canonical process/kernel mapping
-  (RAMRD/RAMWRT per context, `$C073=K_CURBANK`), and restore display text
-  (`TXTSET`, `LOWSCR`, `AN3` high, console width). Existing `$FF00/$FF14`
-  stubs force RAMRD/RAMWRT main on entry and `$FF22` forces aux on exit, but
-  they do **not** save/clear 80STORE; adding `STA $C000` (3 B, 4 cycles) in
-  `$FF14`/`SYSCALL_ENTRY` is recommended as defense-in-depth (SYSCALL_ENTRY
-  would become 20 B, consuming its 3 B of budget slack; `$FFxx` page has 190 B
-  spare for the process-bank door). Even with that, a process that writes raw
+  select Page 1 (`STA $C054`) *before* clearing `80STORE` (`STA $C000`), restore
+  canonical process/kernel mapping (RAMRD/RAMWRT per context,
+  `$C073=K_CURBANK`), and restore display text (`TXTSET`, `AN3` high, console
+  width). Existing `$FF00/$FF14` stubs force RAMRD/RAMWRT main on entry and
+  `$FF22` forces aux on exit, but they do **not** save/clear 80STORE; a
+  defense-in-depth sanitize in `$FF14`/`SYSCALL_ENTRY` must write `STA $C054`
+  then `STA $C000` (6 B, 8 cycles) to avoid releasing a stale `PAGE2=1` latch
+  into Page-2 display. SYSCALL_ENTRY has only 3 B of budget slack (17 B used of
+  20 B), so this needs either a small budget expansion or placement in the
+  shared kernel entry; `$FFxx` page has 190 B spare for the process-bank
+  door. Even with that, a process that writes raw
   `$C0xx` and crashes inside a `SEI` bracket leaves interrupts masked until it
   reaches kernel; Wozix has no privilege boundary against deliberate SEI/raw
   softswitch DoS (`ARCHITECTURE.md` §"any process can write $C073, flip RAMRD,
@@ -617,9 +646,9 @@ is 21.7× the VBL window. Therefore:
 
 | option | copy/update cost | display flip | memory/aux cost | key risks |
 |---|---|---|---|---|
-| single-page HGR `$2000-$3FFF` + shadow in process bank | 98,649 cycles full; 792/row dirty; ≤5 rows/VBL | none (direct into displayed page → tearing during render/copy) | main page 1 only; aux0 stores untouched; shadow in process bank (0 dedicated bank) | slow full frames; tearing; need only relocate 1,509–2,024 B flat; bulkio IRQ-safe window |
-| dual-page HGR `$2000-$3FFF` + `$4000-$5FFF` | 0 copy cycles; render directly; `STA $C054/$C055` **4 cycles** flip | instant page flip, tear-free | frees both main pages; requires ≥9,445 B bank-resident (10,472 B to keep 1,027 free); likely dedicated bank | large relocation/banked kernel; PAGE2 global mode must be preserved across IRQ/scheduler; no 80STORE needed |
-| DHGR `$2000-$3FFF` Main + Aux0 | 2× 8,192 B = 197,298 cycles full (5.18 fps blit-only); dirty rows double (1,584 cycles/row, 19 rows 30,096, 48 rows 76,032) | page flip only if both Main+Aux pages allocated (32 KiB video total) | frees main page 1 + 8 KiB aux0; must evict 16,384 B VCS stores from aux0 `$2000-$5FFF` (4×4,096) into 24,576 B nonvideo annex with repacking; Rev B+ only | `$C073=0`/bank0 routing, 80STORE/PAGE2 coupling, AN3/80COL, IRQ/scheduler complexity; stock 128K impossible |
+| single-page HGR `$2000-$3FFF` + shadow in process bank | 98,649 cycles full; 792/row dirty; ≤5 rows/VBL | none (direct into displayed page → tearing during render/copy) | main page 1 only; aux0 stores untouched; shadow in process bank; flat relocation requires 7,677 B floor / 8,192 B preserve-1,027 into a dedicated kernel bank (LC/B59/LSEG/KSEG usable only 1,479 B tmpfs / 2,185 B plain) | slow full frames; tearing; dedicated kernel bank required for flat move; bulkio IRQ-safe window |
+| dual-page HGR `$2000-$3FFF` + `$4000-$5FFF` | 0 copy cycles; render directly; `STA $C054/$C055` **4 cycles** flip | instant page flip, tear-free | frees both main pages: firm window `$6000-$A7E7` 18,408 B (256 B `$1F00-$1FFF` unverified excluded) → requires ≥15,357 B raw / 15,869 B floor / 16,384 B preserve-1,027 (15,101/15,613/16,128 B if 256 B unverified usable); dedicated bank required | large relocation/banked kernel; PAGE2 global mode must be preserved across IRQ/scheduler; no 80STORE needed |
+| DHGR `$2000-$3FFF` Main + Aux0 | 2× 8,192 B = 197,298 cycles full (5.18 fps blit-only); dirty rows double (1,584 cycles/row, 19 rows 30,096, 48 rows 76,032) | page flip only if both Main+Aux pages allocated (32 KiB video total) | frees main page 1 (7,677/8,192 B dedicated-bank flat move) + 8 KiB aux0; must evict 16,384 B VCS stores from aux0 `$2000-$5FFF` (4×4,096) into 24,576 B nonvideo annex with repacking; Rev B+ only | `$C073=0`/bank0 routing, 80STORE locks scanout to Page 1 / Page-2 snap hazard, AN3/80COL, IRQ/scheduler complexity; stock 128K impossible |
 
 ## 6. Video-scanner hardware fetch vs CPU memory mapping
 
@@ -681,18 +710,24 @@ On an Enhanced //e with `80STORE=1` (`$C001` set, `$C000` clear):
   does with an 88-byte `$0180-$01D7` save/restore and `BANK_ID $FF2E`), under
   `SEI`. `CONSOLE.md` §14.2's "force `$C073` to 0" is the existing proof of
   this requirement.
-- **Display-page coupling:** `PAGE2` is also the video scanner page select.
-  Setting `80STORE+HIRES+PAGE2=1` to write aux page 1 (`$2000-$3FFF`) also
-  switches the scanner to page 2; setting `PAGE2=0` to write Main page 1
-  switches the scanner to page 1. You cannot use 80STORE+PAGE2 to write the
-  hidden aux half of the displayed page without flipping the displayed page (or
-  using a valid/blank alternate page and a VBL/short bracket). Thus the
-  premise that 80STORE+HIRES+PAGE2 is a general IRQ-safe way to write aux bank 0
-  without flipping RAMWRT is **not true on RamWorks/Wozix**: it requires
-  `$C073=0`, Main/LC execution, SEI, and it changes the displayed page; it also
-  routes `$0400-$07FF` (console/text page) to the selected bank while active.
-  `woz_dlores.h` explicitly avoids 80STORE+PAGE2 for this reason and uses a
-  Main page-1 stub with `$C073=0` plus RAMWRT aux.
+- **Display scanner rule (Apple //e IOU/MMU):** `PAGE2` is the scanner page
+  select only when `80STORE=0`. With `80STORE=1`, the hardware forces the
+  displayed page to Page 1: **`DISPLAY_PAGE2 = PAGE2 AND NOT 80STORE`**.
+  Consequently `80STORE=1` + `PAGE2=1` switches CPU Page-1 memory between Main
+  and Aux without flipping the displayed video page while Page 1 is shown;
+  `PAGE2` toggling under `80STORE=1` changes only the CPU mapping. The real
+  hardware hazard is the inverse: setting `80STORE=1` while displaying Page 2
+  snaps scanout back to Page 1, and clearing `80STORE` while `PAGE2=1` would
+  release the latch to Page 2 — so exit must write `LOWSCR` (`$C054`) *before*
+  `CLR80STORE` (`$C000`) to keep scanner and CPU on Page 1. Even with this
+  scanout behavior, the premise that `80STORE+HIRES+PAGE2` is a general
+  IRQ-safe way to write aux bank 0 without a mapping bracket is **not true on
+  RamWorks/Wozix**: it still requires `$C073=0`, Main/LC execution (or the
+  Main page-1 stub), and SEI; it routes `$0400-$07FF` (console/text page) to
+  the selected bank while active; and it incurs the Page-2-to-Page-1 snap
+  hazard if entered while Page 2 is displayed. `woz_dlores.h` avoids
+  `80STORE+PAGE2` for those routing/bracket reasons and uses a Main page-1 stub
+  with `$C073=0` plus RAMWRT aux.
 - Exact softswitch cost (65C02, each absolute store/load = 4 cycles):
   `STA $C073` 4; `STZ $C073` 4; `STA $C002/$C003/$C004/$C005` 4 each;
   `STA $C000/$C001` 4; `STA $C050/$C051/$C052/$C053/$C054/$C055/$C056/$C057`
@@ -706,10 +741,12 @@ On an Enhanced //e with `80STORE=1` (`$C001` set, `$C000` clear):
   `CLI` 2 = **18 cycles out**, total **36 cycles** overhead per bracket, before
   saving/restoring PAGE2/HIRES status bits. Copying one 40 B aux row under that
   bracket (RAMRD aux source read 4 + STA Main 5 + index 2 per byte) costs
-  roughly 40 × 9–11 = 360–440 cycles plus 36–100 bracket/status overhead; at
-  478 cycles the scanner spends ~7.3 scanlines showing the PAGE2-selected page,
-  so a visible glitch occurs unless page 2 is valid or the bracket is confined
-  to VBL.
+  roughly 40 × 9–11 = 360–440 cycles plus 36–100 bracket/status overhead. At
+  478 cycles (~7.3 scanlines) there is no Page-1-to-Page-2 flip while Page 1 is
+  displayed and `LOWSCR` precedes `CLR80STORE`; the scanout hazard is entering
+  the bracket while Page 2 is displayed (`80STORE=1` snaps scanout to Page 1)
+  or clearing `80STORE` with `PAGE2=1`, so schedule it in VBL or only when Page
+  1 is intended to be visible.
 
 ### DHGR hardware rules and Rev A/B floor
 
@@ -813,9 +850,10 @@ while HGR/DHGR remains visible:
   process may leave 80STORE set across CLI/context switch/syscall exit. All
   mode/mapping mutations are under `SEI` and bracket the minimum instruction
   count; never span a context switch.
-- **IRQ shim / entry additions:** add `STA $C000` (clear 80STORE, 4 cycles) to
-  `$FF14`/`SYSCALL_ENTRY` or explicitly require graphics API windows to be
-  SEI-masked and restore 80STORE before CLI. Do not let the IRQ shim change
+- **IRQ shim / entry additions:** add `STA $C054` then `STA $C000` (clear
+  PAGE2 latch, then clear 80STORE; 4 cycles each) to `$FF14`/`SYSCALL_ENTRY` or
+  explicitly require graphics API windows to be SEI-masked and restore
+  80STORE/PAGE2 before CLI; never clear 80STORE alone while PAGE2 may be 1. Do not let the IRQ shim change
   PAGE2/HIRES/AN3/80COL (display mode must remain); do not read `$C073` as
   saved state (write-only) — save it software-side (`BULK_BANK`, `K_CURBANK`,
   or an owner field). If a graphics flush uses `bulkio` with `BULK_MODE=$80`
@@ -827,11 +865,14 @@ while HGR/DHGR remains visible:
   process bank; if using it, enter from Main/LC with `SEI`, save 80STORE/PAGE2/
   HIRES/AN3 bits (`LDA $C018/$C01C/$C01D` 4 cycles each), force `$C073=0` (or
   use the Main page-1 stub pattern while preserving `$0180-$01D7` 88 B and
-  `$FF2E` BANK_ID), restore `$C073`, display PAGE2, HIRES, AN3, 80STORE before
-  `CLI`; accept that PAGE2 flips the displayed page while set. Prefer a
-  bulkio-style bank0 copy under IRQs with explicit `$C073=0`/restore if writing
-  aux0 without display-page flip (`RAMWRT` aux / `RAMRD` aux with `$C073=0`
-  while executing from Main/LC or a Main page-1 stub).
+  `$FF2E` BANK_ID), restore `$C073`, HIRES, AN3, and 80STORE before `CLI`.
+  While `80STORE=1`, scanout is locked to Page 1 (`DISPLAY_PAGE2 = PAGE2 AND
+  NOT 80STORE`), so `PAGE2=1` does not flip a Page-1 display; however setting
+  `80STORE=1` while Page 2 is displayed snaps scanout to Page 1, and exit must
+  write `LOWSCR` (`$C054`) before `CLR80STORE` (`$C000`) so clearing the latch
+  does not jump to Page 2. Prefer a bulkio-style bank0 copy under IRQs with
+  explicit `$C073=0`/restore, executing from Main/LC or a Main page-1 stub, to
+  avoid the 80STORE scanout-snap hazard entirely.
 - **Context switch:** preserve global display mode (PAGE2/HIRES/AN3/80COL) and
   only write `$C073`/ALTZP in the existing critical order; background
   processes run in their own banks, so their normal `$2000-$3FFF` writes land
@@ -857,9 +898,9 @@ while HGR/DHGR remains visible:
 | option | 65C02 cycles / FPS (blit-only) | resident kernel bytes | RamWorks bank cost | userland ABI | stock 128K | IRQ/scheduler risk | complexity (PRs) |
 |---|---|---|---|---|---|---|---|
 | Text-only status quo | 0 graphics | 33,765 flat + current banks | 0 dedicated | unchanged | not supported by current multitasking direct kernel (1-bank limit) | low | 0 |
-| Single-page HGR `$2000-$3FFF` + shadow in process bank | full 8K 98,649 cyc = **10.37 fps** max; 19 rows 15,048 = 67.98 fps blit-only; 48 rows 38,016 = 26.91 fps; VBL fits 5 rows only | flat must move ≥1,509 B (floor 512) / 2,024 B (keep 1,027 free) into LC island 1,075 B + B59 2,334 B + existing spans; new lease state ≥5–8 B + 24 B bitmap if in kernel + 6 B dispatch + stubs; flat floor 512 | 0 dedicated (shadow in owner bank); B59/LC consumed | same `/bin/*` unmodified; additive syscalls | impossible (direct multitasking needs 7/8 RamWorks banks; Wozix-128 spec only, aux0 occupied) | medium: bulkio IRQ window already proven; must move all `$2000-$3FFF` timer/sched/process state, sanitize 80STORE, preserve global video mode, suppress tty1 | 4–6 |
-| Dual-page HGR `$2000`+`$4000` | 0 copy cycles; flip `STA $C054/$C055` = **4 cyc**; render-bound (60 Hz easy) | free both pages: main capacity 24,832 B → move ≥8,933 B zero-free, ≥9,445 B with floor 512, ≥10,472 B with 1,027 free; likely dedicated bank | 1 dedicated 64 KiB bank (process pool −1) or reclaim other storage | same `/bin/*`; internal banked relocations/trampolines | impossible | medium-high: large banked kernel, PAGE2 global flip preserved across IRQ/switch, no 80STORE needed | 8–12 |
-| DHGR `$2000-$3FFF` Main+Aux0 (16-colour 140×192 / 560×192 mono) | 16,384 B = 2×8,192 = ~197,298 cyc = **5.18 fps** full; dirty rows ~1,584 cyc/row (19 rows 30,096 = 34.0 fps; 48 rows 76,032 = 13.5 fps); VBL fits 2 rows | same Main page 1 relocation ≥1,509/2,024 B + aux0 `$2000-$3FFF` freed by evicting VCS_C0/C1 (16,384 B stores total from `$2000-$5FFF` into 24,576 B nonvideo annex, repack/page alignment; 1,282 B left after 16,384 B of 17,666 B accounted slack) + DHGR API/state/validation | 0 mandatory dedicated; shadow/process bank; if dual DHGR pages, main+aux0 `$4000-$5FFF` also freed (32 KiB video) | same `/bin/*` if syscall ABI preserved; console store relocation internal | impossible; stock 128K has one aux bank, no RamWorks, aux0 is annex/process image | high: `$C073=0` Main/LC path, 80STORE/PAGE2 display coupling, AN3/80COL Rev B+, ISR/tty console, test matrix | 12–20 |
+| Single-page HGR `$2000-$3FFF` + shadow in process bank | full 8K 98,649 cyc = **10.37 fps** max; 19 rows 15,048 = 67.98 fps blit-only; 48 rows 38,016 = 26.91 fps; VBL fits 5 rows only | flat window `$4000-$A7E7` is 26,600 B (`$A7E8-$BFFF` reserved); must move ≥7,677 B (floor 512) / 8,192 B (keep 1,027 free) into a **dedicated RamWorks kernel bank** because LC/B59/LSEG/KSEG usable is only 1,479 B tmpfs / 2,185 B plain; new lease state ≥5–8 B + 24 B bitmap if in kernel + 6 B dispatch + stubs; flat floor 512 | 1 dedicated kernel bank required (process pool −1); shadow in owner bank or same/second bank | same `/bin/*` unmodified; additive syscalls | impossible (direct multitasking needs 7/8 RamWorks banks; Wozix-128 spec only, aux0 occupied) | medium: bulkio IRQ window already proven; must move all `$2000-$3FFF` timer/sched/process state into dedicated-bank layout, sanitize 80STORE, preserve global video mode, suppress tty1 | 4–6 |
+| Dual-page HGR `$2000`+`$4000` | 0 copy cycles; flip `STA $C054/$C055` = **4 cyc**; render-bound (60 Hz easy) | free both pages: firm main window `$6000-$A7E7` 18,408 B (256 B `$1F00-$1FFF` unverified excluded) → move ≥15,357 B raw, ≥15,869 B with floor 512, ≥16,384 B with 1,027 free (15,101/15,613/16,128 B if unverified 256 B usable); dedicated bank required | 1 dedicated 64 KiB bank (process pool −1) | same `/bin/*`; internal banked relocations/trampolines | impossible | medium-high: large banked kernel, PAGE2 global flip preserved across IRQ/switch, no 80STORE needed | 8–12 |
+| DHGR `$2000-$3FFF` Main+Aux0 (16-colour 140×192 / 560×192 mono) | 16,384 B = 2×8,192 = ~197,298 cyc = **5.18 fps** full; dirty rows ~1,584 cyc/row (19 rows 30,096 = 34.0 fps; 48 rows 76,032 = 13.5 fps); VBL fits 2 rows | same Main page 1 relocation ≥7,677/8,192 B into dedicated kernel bank + aux0 `$2000-$3FFF` freed by evicting VCS_C0/C1 (16,384 B stores total from `$2000-$5FFF` into 24,576 B nonvideo annex, repack/page alignment; 1,282 B left after 16,384 B of 17,666 B accounted slack) + DHGR API/state/validation | 1 dedicated kernel bank required for Main relocation; shadow/process bank; if dual DHGR pages, main+aux0 `$4000-$5FFF` also freed (32 KiB video) | same `/bin/*` if syscall ABI preserved; console store relocation internal | impossible; stock 128K has one aux bank, no RamWorks, aux0 is annex/process image | high: `$C073=0` Main/LC path, 80STORE locks scanout to Page 1 / Page-2 snap hazard, AN3/80COL Rev B+, ISR/tty console, test matrix | 12–20 |
 | Dedicated kernel RamWorks bank + Main trampoline (substrate) | cold calls ~20–40 cyc overhead; not for IRQ/hot paths; frees flexible main bytes | moves arbitrary cold code up to ~60 KiB/bank (minus stub), Main keeps stack/ZP/vectors/IRQ/buffers | 1 dedicated bank (64 KiB); floor 7/8 → 8/9 banks | same `/bin/*`; internal kbind rebuild | stock 128K no | medium-high: IRQ masked across bank code or bank-aware shim; `$C073` write strobe cost; no `$C073` readback | 2–4 plus relocations |
 | Optional profile `maux-direct-gfx` | same as chosen HGR/DHGR row | two layouts: text-only 33,765 flat vs graphics relocated; both gated | same | same `/bin/*`; image must be chosen at boot/build | stock unchanged (no graphics) | medium (text-only users avoid graphics/relocation risk; profile drift risk) | +2–4 CI/image PRs |
 
@@ -867,17 +908,22 @@ while HGR/DHGR remains visible:
 
 1. **Phase 0 — decision/gates (no guest changes in this task):** accept that
    HGR page 1 is the only affordable first target; keep DHGR behind an explicit
-   Rev B+ hardware gate and console-store-eviction milestone. Record the RamWorks
-   80STORE/PAGE2 correction and the display-PAGE2 coupling in MEMMAP/CONSOLE
-   (documentation-only follow-up).
+   Rev B+ hardware gate and console-store-eviction milestone. Record the
+   corrected Apple //e IOU/MMU and RamWorks rule in MEMMAP/CONSOLE
+   (documentation-only follow-up): `DISPLAY_PAGE2 = PAGE2 AND NOT 80STORE`
+   locks scanout to Page 1 while `80STORE=1`, `PAGE2` selects CPU Main/Aux for
+   display apertures, setting `80STORE=1` while displaying Page 2 snaps scanout
+   to Page 1, exit writes `LOWSCR` (`$C054`) before `CLR80STORE` (`$C000`), and
+   RamWorks 80STORE+PAGE2 still follows the selected `$C073` bank.
 2. **Phase 1 — single-page HGR + ownership API (4–6 PRs):**
-   - Relocate flat kernel to `$4000-$BFFF`, moving at least 1,509 B (target
-    ≥2,024 B to preserve 1,027 B free, plus headroom for the new API bytes).
-    Move cold, non-IRQ, non-I/O modules first to
-     LC bank 1 island (1,075 B) and Bank 59 below `$BCB0` (2,334 B tmpfs) with
-     explicit thunks/relocation records; leave LC bank 2's 321 B untouched
-     unless necessary. If the move cannot preserve ≥512 B flat floor cleanly,
-     stop and evaluate the dedicated-bank substrate before coding graphics.
+   - Relocate flat kernel into `$4000-$A7E7` (26,600 B; `$A7E8-$BFFF` 6,168 B
+     stays Main-resident), moving at least 7,677 B (512 B floor) / 8,192 B
+     (preserve 1,027 B free) plus headroom for the new API bytes into a
+     **dedicated RamWorks kernel bank**, with explicit thunks/relocation
+     records. Existing LC island + Bank 59 + LSEG/LSEG2/KSEG floor-aware usable
+     capacity is only 1,479 B tmpfs / 2,185 B plain, so it cannot satisfy this
+     move without the dedicated bank. If the dedicated-bank move cannot preserve
+     ≥512 B flat floor cleanly, stop and redesign before coding graphics.
    - Add `SYS_GFX_ACQUIRE/RELEASE/IOCTL` (6 B dispatch tables) and 5–8 B lease
      state; implement `GFX_REAP` in exit/SIGKILL/BRK paths; sanitize 80STORE at
      syscall/IRQ entry; restore text mode in fixed order; suppress tty1/crtblank
@@ -893,15 +939,17 @@ while HGR/DHGR remains visible:
      and an a2emu65/MAME (separate Agent 6 qualification) test matrix; delay
      merged PR until agent 6 qualifies multi-bank HGR visibility with
      background daemons.
-   - Choose **unified kernel** if relocation preserves gates and cold modules
-     fit existing bank slack; otherwise keep current image as text-only default
-     and add a build-time `maux-direct-gfx` profile with duplicate gate/ROCK
-     matrix (do not do boot-time selection within one image).
+   - Choose **unified kernel with the dedicated bank** if relocation preserves
+     gates and cold modules fit the bank; otherwise keep current image as
+     text-only default and add a build-time `maux-direct-gfx` profile with
+     duplicate gate/ROCK matrix (do not do boot-time selection within one
+     image).
 3. **Phase 2 — decide animation target before DHGR:**
    - If applications need tear-free >15–20 fps HGR, implement dual-page HGR
      (`$2000`+`$4000`, 4-cycle `$C054/$C055` flip) using the dedicated-bank
-     substrate for the ≥9,445–10,472 B relocation; this is simpler and more
-     useful than DHGR for most apps.
+     substrate for the firm ≥15,869–16,384 B relocation (15,613–16,128 B only
+     if the 256 B unverified `$1F00-$1FFF` is audited usable); this is simpler
+     and more useful than DHGR for most apps.
    - DHGR only after Phase 1 is qualified and console stores are successfully
      evicted/re-packed into nonvideo annex: implement Rev B+/AN3 probe, aux0
      page-1 reservation (`$2000-$3FFF`), bank0 copy path (no 80STORE+PAGE2 from
@@ -920,17 +968,28 @@ while HGR/DHGR remains visible:
 
 - Flat `MAUXPLAY.SYSTEM` is **33,765 B** at `$2000-$A3E4`; `$2000-$3FFF` and
   `$4000-$5FFF` are fully occupied by flat kernel (8,192 B each); flat free is
-  1,027 B below `$A7E8`.
+  1,027 B below `$A7E8`; `$A7E8-$BFFF` is 6,168 B of reserved/occupied Main
+  RAM (`PT_HOLD`/boot cells, `__init`/MLI I/O, IBSS/IBUF/staging,
+  `PMLI_XFER_BUF`, ProDOS MLI global page). Firm relocation window
+  `$4000-$A7E7` = **26,600 B**.
 - `maux.a2k` is 110,592 B, 9 segments; LSEG/LSEG2/KSEG/`__init`/ZP free counts:
   156 B, 249 B, 72 B, 29 B, 3 B (gates above); LC island 3,021 B / 1,075 B
-  free; B59 free 2,334 B tmpfs (2,314 plain), fixed ABI page 48 B, stack window
-  800 B with 597 B worst chain.
+  free; Bank-59 linked image ends at `$BBBC` tmpfs (244 B free below `$BCB0`)
+  / `$B8FA` plain (950 B free), fixed ABI page 48 B, stack window 800 B with
+  597 B tmpfs / 599 B plain worst chain. Floor-aware usable code capacity
+  outside flat is only **1,479 B tmpfs / 2,185 B plain** (LC island 1,075 +
+  LSEG 89 after 67 floor + LSEG2 0 after 249 floor + KSEG 71 after 1 floor +
+  Bank 59 244/950; excludes `__init` 29 B, ZP 3 B, stack window, and 256 B
+  unverified `$1F00-$1FFF`).
 - Aux bank 0 currently has 4×4,096 B VCS stores occupying `$2000-$5FFF`;
   console `tty4.s` store addresses `VCS_C0=$2000`, `C1=$3000`, `C2=$4000`,
   `C3=$5000`; other annex objects have exact addresses in §1.3.
-- Moving the flat kernel to `$4000-$BFFF` overflows 32 KiB by 997 B; needs
-  ≥1,509 B moved for 512 B floor, ≥2,024 B to preserve 1,027 B free; dual-page
-  HGR needs ≥8,933/9,445/10,472 B moved for zero/floor/1,027 free.
+- Moving the flat kernel to `$4000-$A7E7` (26,600 B; `$A7E8-$BFFF` reserved)
+  overflows by 7,165 B raw; needs ≥7,677 B moved for 512 B floor, ≥8,192 B to
+  preserve 1,027 B free. Dual-page HGR firm window `$6000-$A7E7` (18,408 B)
+  needs ≥15,357 B raw / 15,869 B floor / 16,384 B preserve (15,101/15,613/16,128
+  B if 256 B unverified `$1F00-$1FFF` is audited usable). Existing LC/B59
+  usable capacity 1,479/2,185 B is insufficient; dedicated kernel bank required.
 - Exact bulkio island cycles measured on `a2emu65`: 8,192 B aux→Main =
   **98,649 cycles callee** (98,735 total with driver), 40 B = **792 cycles
   callee** (827 driver, 733 copy work beyond zero-call), steady x4 = 11.75
@@ -938,6 +997,7 @@ while HGR/DHGR remains visible:
 - NTSC frame budgets: 17,030 cycles/frame, 4,550-cycle VBL, 12,480 active
   cycles; full 8,192 B copy = 10.37 fps max, 21.7× VBL; ≤5 full 40 B rows fit
   VBL.
+- Rework revalidation on the same witness build (read-only): `check-banked-kernel-abi.py` PASS (flat 1,027 B free/floor 512; LSEG 156; LSEG2 249; KSEG 72; `__init` 29; ZP 3; `bank1` 1,253 instructions/3,021 B; B59 23,044 rows), `check-bank1-map.py` PASS, and `check-lc-map.py` PASS; `b59.map` has `__heap_start=$BBBC` (244 B below `$BCB0`), while the plain `$B8FA` (950 B) endpoint is the current gate-documented value in `docs/architecture/banked-kernel-abi.md` and `os/maux/direct/README.md`.
 - All symbols/addresses cited from `kbind.h/inc`, `direct.map`, `direct.lbl`,
   `b59.map`, `bank1.lbl`, `mm.annex.equ`, `tty4.s`, `sched.s`, `timer.s`,
   `entry2.s`, `bulkio.s`, `bank1_bulk.inc`, `hgrrow.inc` are from the witness
@@ -948,7 +1008,9 @@ while HGR/DHGR remains visible:
 - MAME/qualification reports A2-4150 (gh#191) and A2-4142/A2-4149: RamWorks
   `$C073` routes CPU aux writes (including 80STORE+PAGE2) to selected bank,
   scanner reads aux bank 0; 80-col N8 gate would lose prompt without `$C073=0`
-  forcing; `woz_dlores` uses Main page-1 stub + BANK_ID, avoids 80STORE+PAGE2.
+  forcing; `woz_dlores` uses Main page-1 stub + BANK_ID and avoids
+  80STORE+PAGE2 (needs `$C073=0`/Main-page-1 bracket and incurs the Page-2
+  scanout-snap hazard).
 - Existing host/emulator gates: `check-play80n` tests 80STORE bracket and N8
   aux writes; `check-fork` sabotages 80STORE bracket; `check-lc-map`,
   `check-bank1-map`, `check-banked-kernel-abi` pass on the witness build;
@@ -965,6 +1027,14 @@ while HGR/DHGR remains visible:
   `$C073` selected-bank routing for 80STORE+PAGE2 and hard-wires scanner to
   bank 0. Marked Trusted for physical hardware; MAME ramworks3 evidence is
   Tested.
+- Apple //e IOU/MMU display-page rule: `DISPLAY_PAGE2 = PAGE2 AND NOT 80STORE`.
+  With `80STORE=1` the scanner is locked to Page 1, while `PAGE2=1` selects
+  Aux for the CPU display apertures (`$0400-$07FF`, and `$2000-$3FFF` with
+  `HIRES=1`) through the selected `$C073` bank; setting `80STORE=1` while
+  displaying Page 2 snaps scanout to Page 1, and `LOWSCR` (`$C054`) must
+  precede `CLR80STORE` (`$C000`) on exit. Sourced from documented Apple //e
+  IOU/MMU behavior and in-repository 80STORE bracket tests; not directly
+  measured on physical silicon in this task.
 - Rev A //e cannot generate DHGR (no AN3/7-MHz gating); Rev B+/IIc/enhanced
   AN3 behavior and exact 16-colour palette/scanout timing are per hardware
   documentation/`dhgr-rev-a-b.md` and `dhgr.s` backlog E7; no physical
