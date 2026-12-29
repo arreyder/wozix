@@ -148,7 +148,11 @@ has no card pins and is never flashable (`NON-DEPLOYABLE-PROBE`).**
 
 `check_coproc_pnr.py` defaults are unchanged (LUT1-4 <= 4,261 = 35% of 12,176
 free; DFF* <= 2,880 = 25% of 11,523 free; BSRAM <= 5 of the 6 free blocks;
-min Fmax >= 108 MHz = 2x the 54 MHz `clk_logic` constraint):
+min Fmax >= 108 MHz = 2x the 54 MHz `clk_logic` constraint). Owner Option 1
+for PR #199 (GH #69 comment `8189410175`, 2026-12-29 08:50 CST) passes
+`--lut-pct 50` (`6,088` LUT1-4) **only** on the integrated `coproc-ring9-pnr`
+target; the 35% baseline remains on `coproc-pnr` and on this
+`coproc_raster_pnr_top` Slice-2 probe table:
 
 - **Resource-closed integrated profile (`RING_AW=9`, `make coproc-raster-pnr`):**
   Yosys + 3-seed nextpnr (`COP_RASTER_SEEDS=3`, seeds 1/2/3):
@@ -185,12 +189,12 @@ it never emits PASS and explicitly rejects standalone probe P&R as full-card
 timing.  The table adds the open-source integrated engine deltas for the
 resource-closed `RING_AW=9` profile:
 
-| Resource | Classic baseline used | + integrated engines (`RING_AW=9`) | Total | Device total | Headroom / verdict |
+| Resource | Classic baseline used | + production integrated RTL (`RING_AW=9`) | + full-width probe total | Device total | Headroom / verdict |
 |---|---:|---:|---:|---:|---|
-| LUT4 | 8,560 | 3,902 | 12,462 | 20,736 | 8,274 raw free; gate cap 4,261 -> **PASS (359 under cap)** |
-| DFF/Register | 4,227 | 1,674 | 5,901 | 15,750 | 9,849 raw free; gate cap 2,880 -> **PASS (1,206 under cap)** |
-| BSRAM | 40 | 5 (tap 2 + proactive 1 + raster 2) | **45** | **46** | **1 free (97.8% used) -> fits classic budget; PASS <=5 gate cap** |
-| DSP | 14 | 0 | 14 | 24 | **10 free; raster 0 DSP** |
+| LUT4 | 8,560 | 4,792 | 5,299 | 20,736 | raw free 7,384 (production) / 6,877 (probe); Option-1 cap 6,088 -> **probe PASS (789 under cap)**; production 1,296 under cap |
+| DFF/Register | 4,227 | 1,934 | 1,872 | 15,750 | raw free 9,589 (production); DFF* cap 2,880 -> **probe 1,872 PASS (1,008 under cap)** |
+| BSRAM | 40 | 5 (tap 2 + proactive 1 + raster 2) | 5 | **45** | **1 free (97.8% used) -> fits classic budget; PASS <=5 gate cap** |
+| DSP | 14 | 0 | 0 | 24 | **10 free; raster 0 DSP** |
 
 With shipping `RING_AW=10` instead of 9, the delta is LUT 3,566 / DFF 1,677 /
 BSRAM **7** -> total **47/46 BSRAM (1 over device)**: does **not** fit the
@@ -227,15 +231,38 @@ integration report, Gates (c)/(d), and exact commands.
   88/head 88, proactive CRC 6bc53502/hits 33/range 415, 113 MB4 writes
   interleaved with 230 BUSY samples, zero interference.
 - `make coproc-ring9-pnr` runs 8 seeds (`COP_RING9_SEEDS=8`, default) and
-  gates LUT1-4 <= 4,261, DFF* <= 2,880, BSRAM <= 5, min Fmax >= 108 MHz.
-  Final integrated Yosys `stat` (all four subsystems live, no pruning):
-  **LUT1-4 4,024 / 4,261**, **DFF* 1,687 / 2,880**, **BSRAM 5 / 5**
-  (2 DPB raster `fb` + 1 DPX9B proactive `line_lo_mem` + 2 SDPX9B passive
-  tap `ring_lo`/`ring_hi`), **DSP 0**. 8-seed nextpnr result:
-  `coproc-pnr: fit PASS (bsram=5/5 (6 free of 46 GW2AR-18) lut=4024/4261
-  dff=1687/2880)`; `coproc-pnr: timing PASS (min=112.31 median=117.92
-  max=125.58 (need >= 108.0 MHz))`; all probe results carry the
-  `NON-DEPLOYABLE-PROBE` label (never full-card timing closure).
+  gates under Owner Option 1 LUT1-4 <= 6,088 (`--lut-pct 50` on this target
+  only; default/legacy 35% preserved), DFF* <= 2,880, BSRAM <= 5, DSP == 0,
+  min Fmax >= 108.0 MHz across all 8 seeds. Production RTL v probe
+  instrumentation accounting (Yosys 0.52 `synth_gowin`, full-width
+  `rdata[7:0]`/overlay RGB fold preserved):
+
+  | Accounting | LUT1-4 | DFF* | BSRAM | DSP | MUX2_LUT5-8 |
+  |---|---:|---:|---:|---:|---:|
+  | Production `a2fpga_coproc_top` (`RING_AW=9`, `ENABLE_RASTER=1`) | 4,739 (LUT1 1,465 / LUT2 528 / LUT3 710 / LUT4 2,036) | 1,882 | 5 | 0 | 1,822 |
+  | Production standalone `a2fpga_hdmi_overlay` | 53 (LUT2 28 / LUT3 13 / LUT4 12) | 52 | 0 | 0 | 0 |
+  | **Production RTL combined** | **4,792** | **1,934** | **5** | **0** | 1,822 |
+  | **Probe instrumentation net overhead** | **+507** | **-62** | **0** | **0** | +350 |
+  | **Combined probe `coproc_ring9_overlay_pnr_top`** | **5,299** (LUT1 1,642 / LUT2 473 / LUT3 1,284 / LUT4 1,900) | **1,872** | **5** | **0** | 2,172 |
+
+  Full-width probe `stat`: 10,271 cells; DFF bytes types = DFF 252 / DFFC
+  638 / DFFCE 560 / DFFE 58 / DFFP 32 / DFFPE 32 / DFFR 75 / DFFRE 205 /
+  DFFS 13 / DFFSE 7 = **1,872**; BSRAM 5/5 (2 DPB raster `fb` + 1 DPX9B
+  proactive `line_lo_mem` + 2 SDPX9B passive tap `ring_lo`/`ring_hi`);
+  ALU 909; DSP 0. Full-width observability + timing closure (A2-4186):
+  fold both nibbles of `ov_{r,g,b}[7:0]` and `rdata[7:4]^rdata[3:0]`;
+  pipeline `rdata`/overlay outputs in `rdata_q`/`ov_*_q` before fold; drive
+  `a2_addr` from registered LFSR bits; flat 118-entry readback `case` in
+  `a2fpga_proactive.v` (identical behavior, removes priority/subtraction
+  chain); no passive-prediction functionality pruned. 8-seed nextpnr:
+  `fit PASS (bsram=5/5 (6 free of 46 GW2AR-18) lut=5299/6088 dff=1872/2880)`;
+  `timing PASS (min=119.01 median=125.65 max=131.37 (need >= 108.0 MHz))`;
+  seeds 1-8 = 126.65 / 131.37 / 123.11 / 124.64 / 126.68 / 124.15 / 127.81 /
+  119.01 MHz; all probe results carry `NON-DEPLOYABLE-PROBE` (never
+  full-card timing closure; never flash). Full-card Gowin `gw_sh` synthesis
+  and timing signoff remain mandatory before any physical deployment. LUT
+  optimization is non-blocking future work; investigate BSRAM reclamation
+  before sacrificing functionality on A2N20v2.
 - `make a2n20v2-fullcard-synth` runs `synth/run_a2n20v2_ring9_gowin.sh`:
   on hosts without `gw_sh` it prints an explicit
   `a2n20v2-fullcard-synth: SKIP (NON-DEPLOYABLE-PROBE harness; ...)` and

@@ -41,7 +41,9 @@ module coproc_ring9_overlay_pnr_top #(
     wire        sel     = lfsr[5];
     wire        we      = lfsr[6];
     wire [7:0]  wdata   = lfsr[15:8];
-    wire [15:0] a2_addr = lfsr[31:16] ^ {lfsr[7:0], lfsr[15:8]};
+    /* Drive the engine address directly from registered LFSR bits (no
+     * combinational LFSR expression on the engine input path). */
+    wire [15:0] a2_addr = lfsr[31:16];
     wire [7:0]  a2_data = lfsr[23:16];
     wire        a2_rw   = lfsr[24];
     wire        a2_io   = lfsr[25];
@@ -129,6 +131,19 @@ module coproc_ring9_overlay_pnr_top #(
         .video_r_o(ov_r), .video_g_o(ov_g), .video_b_o(ov_b)
     );
 
+    /* Pipeline the engine readback and overlay outputs before the probe's
+     * XOR fold.  This preserves 100% full 8-bit observability (no bit or
+     * logic is pruned) while breaking the long combinational path from
+     * u_top's readback mux / overlay palette mux into fold_tap/fold_raster. */
+    reg [7:0] rdata_q;
+    reg [7:0] ov_r_q, ov_g_q, ov_b_q;
+    always @(posedge clk) begin
+        rdata_q <= rdata;
+        ov_r_q  <= ov_r;
+        ov_g_q  <= ov_g;
+        ov_b_q  <= ov_b;
+    end
+
     /* Fold all blocks' observability into 4 pins through registered
      * stages so the probe's own XOR tree is not the critical path; the
      * engines' internal paths remain what P&R measures. */
@@ -144,7 +159,7 @@ module coproc_ring9_overlay_pnr_top #(
             lfsr <= {lfsr[30:0], lfsr[31] ^ lfsr[21] ^ lfsr[1]};
             fold_tap <= tap_ring_count[3:0] ^ tap_ring_head[3:0] ^
                         tap_window_base[3:0] ^
-                        rdata[7:4] ^ rdata[3:0] ^
+                        rdata_q[7:4] ^ rdata_q[3:0] ^
                         {3'b000, tap_overflow_sticky} ^ {3'b000, data_oe};
             fold_pro <= pro_crc[3:0] ^ pro_status[3:0] ^
                         pro_moved[3:0] ^ pro_hits[3:0] ^
@@ -161,9 +176,9 @@ module coproc_ring9_overlay_pnr_top #(
                            {3'b000, scan_vblank} ^
                            scan_x[3:0] ^ {1'b0, scan_y[2:0]} ^
                            {3'b000, ov_video_active} ^
-                           ov_r[7:4] ^ ov_r[3:0] ^
-                           ov_g[7:4] ^ ov_g[3:0] ^
-                           ov_b[7:4] ^ ov_b[3:0];
+                           ov_r_q[7:4] ^ ov_r_q[3:0] ^
+                           ov_g_q[7:4] ^ ov_g_q[3:0] ^
+                           ov_b_q[7:4] ^ ov_b_q[3:0];
         end
         status_out <= fold_tap ^ fold_pro ^ fold_raster;
     end

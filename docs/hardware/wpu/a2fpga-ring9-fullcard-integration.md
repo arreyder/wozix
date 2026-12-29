@@ -2,10 +2,19 @@
 
 **Status: NON-DEPLOYABLE-PROBE / simulation-first.** `RING_AW=9` is the
 owner-approved initial integrated GW2AR-18 profile (GH #69 comment
-8186368123, 2026-12-29). Nothing here is full-card timing closure or a
-deployable/flashable image; the vendor `gw_sh` flow is absent on the build
-host and its harness fails closed with an explicit `SKIP`. **No hardware
-flashing is authorized by this task** — separate owner approval is required.
+8186368123, 2026-12-29). Owner Option 1 for PR #199 (GH #69 comment
+`8189410175`, 2026-12-29 08:50 CST) sets the integrated `coproc-ring9-pnr`
+LUT ceiling to `--lut-pct 50` (`6,088` LUT1-4) **only on that target**,
+while preserving `check_coproc_pnr.py`'s 35% (`4,261`) baseline on
+`coproc-pnr` and all other gates (`BSRAM <= 5`, `DSP == 0`, `DFF <= 25%` /
+`2,880`, all 8 seeds `>= 108.0 MHz`). Nothing here is full-card timing
+closure or a deployable/flashable image; **full-card Gowin `gw_sh` synthesis
+and timing signoff remain mandatory before any physical deployment**, the
+vendor `gw_sh` flow is absent on the build host and its harness fails closed
+with an explicit `SKIP`. **Zero hardware flashing is authorized by this task**
+— separate owner approval is required. LUT optimization is recorded as
+non-blocking future work; investigate reclaiming BSRAM before sacrificing
+functionality on A2N20v2.
 
 ## 1. Integrated profile and new RTL
 
@@ -46,48 +55,81 @@ flashing is authorized by this task** — separate owner approval is required.
 
 ## 2. 8-seed open-source nextpnr sweep (`make coproc-ring9-pnr`)
 
-`COP_RING9_SEEDS ?= 8`; gates unchanged: LUT1-4 <= 4,261, DFF* <= 2,880,
-BSRAM <= 5, DSP == 0, min Fmax >= 108 MHz. All measurements are
-**NON-DEPLOYABLE-PROBE** open-source GW2A-18C estimates, **not full-card
-a2n20v2 timing closure**.
+`COP_RING9_SEEDS ?= 8`; integrated probe gates under Owner Option 1: LUT1-4
+<= 6,088 (`--lut-pct 50` on this target only), DFF* <= 2,880, BSRAM <= 5,
+DSP == 0, min Fmax >= 108.0 MHz across all 8 seeds. The legacy
+`coproc-pnr` target and `check_coproc_pnr.py` default remain 35% (4,261).
+All measurements are **NON-DEPLOYABLE-PROBE** open-source GW2A-18C estimates,
+**not full-card a2n20v2 timing closure**.
 
-Final Yosys 0.52 `stat` for `coproc_ring9_overlay_pnr_top` (all four
-subsystems live; no pruned BSRAMs):
+### Production RTL vs probe instrumentation accounting
+
+Separate Yosys 0.52 `synth_gowin` results (all outputs preserved; full-width
+fold for `rdata[7:0]` and overlay RGB `[7:0]`):
+
+| Accounting | LUT1-4 | DFF* | BSRAM | DSP | MUX2_LUT5-8 |
+|---|---:|---:|---:|---:|---:|
+| Production `a2fpga_coproc_top` (`RING_AW=9`, `ENABLE_RASTER=1`) | 4,739 (LUT1 1,465 / LUT2 528 / LUT3 710 / LUT4 2,036) | 1,882 | 5 (2 DPB + 1 DPX9B + 2 SDPX9B) | 0 | 1,822 |
+| Production standalone `a2fpga_hdmi_overlay` | 53 (LUT2 28 / LUT3 13 / LUT4 12) | 52 | 0 | 0 | 0 |
+| **Production RTL combined** | **4,792** | **1,934** | **5** | **0** | 1,822 |
+| **Probe instrumentation net overhead** (combined probe - production) | **+507** | **-62** | **0** | **0** | +350 |
+| **Combined `coproc_ring9_overlay_pnr_top` probe** | **5,299** (LUT1 1,642 / LUT2 473 / LUT3 1,284 / LUT4 1,900) | **1,872** | **5** | **0** | 2,172 |
+
+Probe instrumentation overhead is net `+507` LUT / `-62` DFF: the probe adds
+the LFSR/observability/pipeline registers, while the production top exports
+full-width direct `pro_*`/`tap_*` observability ports whereas the original
+Slice-3 probe folds only their low nibbles (the full-width `rdata[7:0]` and
+overlay RGB folds are preserved via `rdata_q`/`ov_*_q`; no palette/rdata
+logic is pruned).
+
+Final Yosys 0.52 `stat` for the combined probe `coproc_ring9_overlay_pnr_top`
+(all four subsystems live; no pruned BSRAMs; 10,271 cells):
 
 | Cell class | Count | Subsystem / accounting |
 |---|---:|---|
-| LUT1 / LUT2 / LUT3 / LUT4 | 1,246 / 361 / 817 / 1,600 | **LUT1-4 total 4,024 / 4,261 gate cap** (237 spare) |
-| DFF / DFFC / DFFCE / DFFE / DFFP / DFFPE / DFFR / DFFRE / DFFS / DFFSE | 172 / 470 / 652 / 58 / 32 / 32 / 63 / 188 / 13 / 7 | **DFF* total 1,687 / 2,880 gate cap** (1,193 spare) |
+| LUT1 / LUT2 / LUT3 / LUT4 | 1,642 / 473 / 1,284 / 1,900 | **LUT1-4 total 5,299 / 6,088 Option-1 gate cap** (789 spare) |
+| DFF / DFFC / DFFCE / DFFE / DFFP / DFFPE / DFFR / DFFRE / DFFS / DFFSE | 252 / 638 / 560 / 58 / 32 / 32 / 75 / 205 / 13 / 7 | **DFF* total 1,872 / 2,880 gate cap** (1,008 spare) |
 | DPB | 2 | `a2fpga_raster` framebuffer `fb` (2 x 128x120 bpp double buffer) |
 | DPX9B | 1 | `a2fpga_proactive` `line_lo_mem` |
 | SDPX9B | 2 | `a2fpga_passive_tap` `ring_lo` + `ring_hi` (`RING_AW=9`, 512 records each) |
 | BSRAM total | **5 / 5 gate cap** | 2 DPB + 1 DPX9B + 2 SDPX9B = **5** (40 classic + 5 = 45/46, 1 free) |
 | DSP | **0** | no multiplier/DSP cells |
-| MUX2_LUT5 / LUT6 / LUT7 / LUT8 | 1,130 / 334 / 141 / 52 | 1,657 total (integrated top cells = 8,332) |
+| MUX2_LUT5 / LUT6 / LUT7 / LUT8 | 1,492 / 449 / 178 / 53 | 2,172 total (probe top cells = 10,271; ALU 909) |
 
 All four subsystems must remain observable: the probe folds the tap,
-proactive and raster/HDMI-overlay outputs into `status_out[3:0]`.  An earlier
-`bsram=3/5` synthesis came from stray undriven overlay wires folded into
+proactive and raster/HDMI-overlay outputs into `status_out[3:0]`. Earlier
+`bsram=3/5` pruning came from stray undriven overlay wires folded into
 `fold_raster` (Yosys folded that XOR to undef/0 and pruned the two raster
-`DPB`s); the committed probe drives/folds only connected signals, restoring
-`bsram=5/5` with the raster framebuffer genuinely live.
+`DPB`s); the committed probe drives/folds only connected signals.
+
+Full-width observability and timing closure (A2-4186): `fold_raster` folds
+both nibbles of `ov_{r,g,b}[7:0]` (the Apple II palette lives in `[7:4]`,
+`[3:0]` is `4'h0`) and `fold_tap` folds `rdata[7:4] ^ rdata[3:0]`. The probe
+registers `rdata`/overlay outputs into `rdata_q`/`ov_*_q` DFFs before the XOR
+fold and drives `a2_addr` directly from registered LFSR bits, preserving
+100% full-width observability while breaking the engine-readback-to-XOR
+critical path. The `a2fpga_proactive` register readback is a flat 118-entry
+`case (reg_idx[6:0])` (identical combinational behavior, no priority
+if/else subtraction chain), which cut the worst path and lifted the minimum
+seed from 98.61 MHz to 119.01 MHz. No functional logic or passive-prediction
+reducer was removed; all four subsystems remain live.
 
 8-seed `nextpnr-himbaechel-gowin` sweep (`COP_RING9_SEEDS=8`, seeds 1-8):
 
 | Seed | Fmax (MHz) |
 |---:|---:|
-| 1 | 113.86 |
-| 2 | 117.04 |
-| 3 | 121.92 |
-| 4 | 125.58 |
-| 5 | 118.79 |
-| 6 | 115.14 |
-| 7 | 112.31 |
-| 8 | 123.66 |
+| 1 | 126.65 |
+| 2 | 131.37 |
+| 3 | 123.11 |
+| 4 | 124.64 |
+| 5 | 126.68 |
+| 6 | 124.15 |
+| 7 | 127.81 |
+| 8 | 119.01 |
 
 Gate result: `coproc-pnr: fit PASS (bsram=5/5 (6 free of 46 GW2AR-18)
-lut=4024/4261 dff=1687/2880)`; `coproc-pnr: timing PASS
-(min=112.31 median=117.92 max=125.58 (need >= 108.0 MHz))`;
+lut=5299/6088 dff=1872/2880)`; `coproc-pnr: timing PASS
+(min=119.01 median=125.65 max=131.37 (need >= 108.0 MHz))`;
 `coproc-pnr: PASS` followed by the explicit `NON-DEPLOYABLE-PROBE`
 label (never full-card timing closure; never flash).
 
@@ -147,29 +189,38 @@ before line busy (15,930 cycles total including the 2,542 line-busy cycles). No 
 
 ## 5. Gate (d) — FPGA-resident mesh + matrix-only submission feasibility
 
-Free full-card resources after the approved profile: **10 DSP blocks** and
-**1 BSRAM block** (45/46 used), plus **237 LUTs** under the 4,261 gate cap
-(8,152 raw LUT1-4 free; classic baseline 8,560 + integrated 4,024 = 12,584
-of 20,736). Fixed-point transform cost was synthesized with Yosys 0.52 GW2A
-(`synth_gowin`, `mesh_transform_feasibility_top.v`):
+Free full-card resources after the approved profile: **10 DSP blocks**,
+**1 BSRAM block** (45/46 used), and **789 LUTs** under the Option-1 6,088
+probe cap (production RTL combined 4,792 LUT leaves **1,296 LUTs** under
+that cap); raw full-card LUT1-4 headroom is **6,877** using the probe total
+(8,560 classic + 5,299 probe = 13,859 of 20,736; 7,384 raw free using the
+4,792 production RTL delta: 13,352 of 20,736), and DFF headroom under the
+25% cap (2,880) is **1,008** (probe 1,872; production combined 1,934 leaves
+9,589 raw registers free against 4,227 classic). Fixed-point transform cost
+was synthesized with Yosys 0.52 GW2A (`synth_gowin`,
+`mesh_transform_feasibility_top.v`):
 
 | Cost item (64-vertex / 128-edge mesh, matrix-only submission) | GW2AR-18 cost | Budget / headroom |
 |---|---:|---|
 | Resident mesh vertices 64x3 signed int8 (192 B) + edges 128x2 B (256 B) = 448 B; all four canonical meshes 816 B + 256-entry sin/cos LUT 256 B = 1,072 B | **1 BSRAM** (SDPX9B; 16,384-bit 512x32 probe = 2,048 B of 2,304 B) | exactly the **1 remaining free BSRAM** -> **46/46, 0 free**; fits, but consumes all BSRAM margin |
-| 3-axis int8 vertex rotation: 6 signed 8x8 multiplies/vertex x 64 = 384 multiplies/frame; projection reciprocal multiply 64/frame; time-multiplexed 16x16 MAC | **1 DSP** if mapped to vendor DSP; Yosys open flow mapped the multiply to logic: **0 DSP**, 1,468 LUT1-4 + 43 ALU + 1,025 MUX2_LUT5-8 | DSP **1/10 free** (vendor) or **0/10** (Yosys) -> 9-10 DSP remain; **1,511 cells (1,468 LUT1-4 + 43 ALU) consume the 237-LUT cap headroom and exceed the 35% gate cap by 1,274 cells (1,231 LUT1-4 alone)**, though raw full-card 8,152 free still fits (8,560 + 4,024 + 1,511 = 14,095/20,736 = 68.0%) |
-| Sin/cos + mesh fetch sequencer, 16-bit accumulators, projection reciprocal | included above: 1 BSRAM + (197 LUT1 +154 LUT2+302 LUT3+815 LUT4 = 1,468 LUT1-4) + 43 ALU, 292 DFF/DFFRE in Yosys probe | exact Yosys cell counts reproducible from the one-file probe; gate-cap fit is **NO** unless multiply moves to a DSP (~600-900 LUT estimate still exceeds the 237-LUT cap headroom by 363-663 cells and leaves no BSRAM margin) |
+| 3-axis int8 vertex rotation: 6 signed 8x8 multiplies/vertex x 64 = 384 multiplies/frame; projection reciprocal multiply 64/frame; time-multiplexed 16x16 MAC | **1 DSP** if mapped to vendor DSP; Yosys open flow mapped the multiply to logic: **0 DSP**, 1,468 LUT1-4 + 43 ALU + 1,025 MUX2_LUT5-8 | DSP **1/10 free** (vendor) or **0/10** (Yosys) -> 9-10 DSP remain; **1,511 cells (1,468 LUT1-4 + 43 ALU) consume the 789-LUT probe cap headroom and exceed the Option-1 6,088 cap by 722 cells (679 LUT1-4 alone; using production 4,792 RTL: 1,296 headroom, +1,511 exceeds by 215 cells / 172 LUT1-4)**, though raw full-card 6,877 free (probe) / 7,384 (production) still fits (probe 8,560 + 5,299 + 1,511 = 15,370/20,736 = 74.1%; production 8,560 + 4,792 + 1,511 = 14,863/20,736 = 71.7%) |
+| Sin/cos + mesh fetch sequencer, 16-bit accumulators, projection reciprocal | included above: 1 BSRAM + (197 LUT1 +154 LUT2+302 LUT3+815 LUT4 = 1,468 LUT1-4) + 43 ALU, 292 DFF/DFFRE in Yosys probe | exact Yosys cell counts reproducible from the one-file probe; gate-cap fit is **NO** unless multiply moves to a DSP (~600-900 LUT estimate still exceeds the 789-LUT probe cap headroom by 222-522 cells and leaves no BSRAM margin) |
 | Frame protocol cost | 3 angles + viewport per frame (~16 B CPU->WPU->FPGA) vs 12/64/128*6-line command stream | submission drops from 480/2,560/5,120 cycles to ~100 cycles; FPGA transform sequencer 448 cycles/frame; still requires 1 BSRAM and DSP/LUT budget above |
 
 Verdict: **feasible on raw GW2AR-18 resources only by spending the last
 free BSRAM for resident meshes and using at least one of the 10 free DSP
 blocks for the transform.** With Yosys's LUT-only multiplier the design
-exceeds the conservative 35% LUT cap (though not raw device LUTs) and
-leaves **zero BSRAM margin**; with a DSP it fits DSP/BSRAM but even a
-~600-900 LUT DSP-mapped control estimate exceeds the **237-LUT** cap
-headroom. Under the current 5-BSRAM gate cap it is **infeasible without
+exceeds the Owner-approved Option-1 50% integrated LUT cap (though not raw
+device LUTs) and leaves **zero BSRAM margin**; with a DSP it fits DSP/BSRAM
+but even a ~600-900 LUT DSP-mapped control estimate exceeds the **789-LUT**
+probe cap headroom (1,296 production headroom; 222-522 cells over the probe
+cap). Under the current 5-BSRAM gate cap it is **infeasible without
 reclaiming BSRAM or revising the gate cap**; direct line submission
 (0 DSP, 0 extra BSRAM) remains the only profile that preserves the
-1-BSRAM margin.
+1-BSRAM margin. Per Owner direction, LUT optimization is non-blocking
+future work, and BSRAM reclamation should be investigated before sacrificing
+functionality on A2N20v2. Full-card Gowin `gw_sh` synthesis and timing
+signoff remain mandatory before any physical deployment; zero flashing.
 
 ## 6. Evidence / commands
 

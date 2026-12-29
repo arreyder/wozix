@@ -721,9 +721,6 @@ module a2fpga_proactive #(
     /* Register read mux (combinational)                                  */
     /* ------------------------------------------------------------------ */
 
-    /* byte address of a DIRTY index (0x10..0x2F) */
-    wire [4:0] dirty_sel = reg_idx[4:0] - 5'h10;
-    wire [6:0] line_lo_sel = reg_idx[6:0] - R_LINE_LO0;
     /* Next reg_idx value: IDX write, DATA auto-increment, or hold.  Used
      * to prefetch the block-RAM entry one edge before it is read. */
     wire [6:0] reg_idx_next7 =
@@ -778,82 +775,128 @@ module a2fpga_proactive #(
     always @* begin
         rdata = 8'h00;
         case (reg_idx[6:0])
-            R_ID:      rdata = ID;
-            R_VER:     rdata = VER;
-            R_CAPS:    rdata = CAPS;
-            R_STATUS:  rdata = status;
+            R_ID: rdata = ID;
+            R_VER: rdata = VER;
+            R_CAPS: rdata = CAPS;
+            R_STATUS: rdata = status;
             R_ERRCODE: rdata = errcode_r;
             R_BASE_LO: rdata = base_lo;
             R_BASE_HI: rdata = base_hi;
-            R_LEN_LO:  rdata = len_lo;
-            R_LEN_HI:  rdata = len_hi;
-            R_GEN:     rdata = gen_r;
-            R_IDTAG:   rdata = idtag_r;
+            R_LEN_LO: rdata = len_lo;
+            R_LEN_HI: rdata = len_hi;
+            R_GEN: rdata = gen_r;
+            R_IDTAG: rdata = idtag_r;
+            R_CRC0: rdata = crc_rd[7:0];
+            7'h0D: rdata = crc_rd[15:8];
+            7'h0E: rdata = crc_rd[23:16];
+            R_CRC3: rdata = crc_rd[31:24];
+            R_DIRTY0: rdata = dirty_b[0];
+            7'h11: rdata = dirty_b[1];
+            7'h12: rdata = dirty_b[2];
+            7'h13: rdata = dirty_b[3];
+            7'h14: rdata = dirty_b[4];
+            7'h15: rdata = dirty_b[5];
+            7'h16: rdata = dirty_b[6];
+            7'h17: rdata = dirty_b[7];
+            7'h18: rdata = dirty_b[8];
+            7'h19: rdata = dirty_b[9];
+            7'h1A: rdata = dirty_b[10];
+            7'h1B: rdata = dirty_b[11];
+            7'h1C: rdata = dirty_b[12];
+            7'h1D: rdata = dirty_b[13];
+            7'h1E: rdata = dirty_b[14];
+            7'h1F: rdata = dirty_b[15];
+            7'h20: rdata = dirty_b[16];
+            7'h21: rdata = dirty_b[17];
+            7'h22: rdata = dirty_b[18];
+            7'h23: rdata = dirty_b[19];
+            7'h24: rdata = dirty_b[20];
+            7'h25: rdata = dirty_b[21];
+            7'h26: rdata = dirty_b[22];
+            7'h27: rdata = dirty_b[23];
+            7'h28: rdata = dirty_b[24];
+            7'h29: rdata = dirty_b[25];
+            7'h2A: rdata = dirty_b[26];
+            7'h2B: rdata = dirty_b[27];
+            7'h2C: rdata = dirty_b[28];
+            7'h2D: rdata = dirty_b[29];
+            7'h2E: rdata = dirty_b[30];
+            R_DIRTY31: rdata = dirty_b[31];
+            R_MOVED0: rdata = moved[7:0];
+            7'h31: rdata = moved[15:8];
+            7'h32: rdata = moved[23:16];
+            R_MOVED3: rdata = moved[31:24];
+            R_DROPS0: rdata = drops[7:0];
+            7'h35: rdata = drops[15:8];
+            7'h36: rdata = drops[23:16];
+            R_DROPS3: rdata = drops[31:24];
+            R_RANGE0: rdata = range[7:0];
+            7'h39: rdata = range[15:8];
+            7'h3A: rdata = range[23:16];
+            R_RANGE3: rdata = range[31:24];
+            R_SEED0: rdata = seed_r[7:0];
+            R_SEED1: rdata = seed_r[15:8];
+            R_SEED2: rdata = seed_r[23:16];
+            R_SEED3: rdata = seed_r[31:24];
             R_GEN_LAT: rdata = gen_lat_r;
-            R_ID_LAT:  rdata = id_lat_r;
-            R_FIFO:    rdata = {3'b000, fifo_count};
-            R_BANK:    rdata = bank_r;
+            R_ID_LAT: rdata = id_lat_r;
+            R_FIFO: rdata = {3'b000, fifo_count};
+            R_HITS0: rdata = hits[7:0];
+            7'h44: rdata = hits[15:8];
+            7'h45: rdata = hits[23:16];
+            R_HITS3: rdata = hits[31:24];
+            R_BANK: rdata = bank_r;
             R_WRITTEN0: rdata = wr_cnt_r[7:0];
             R_WRITTEN1: rdata = wr_cnt_r[15:8];
-            R_LATCH:   rdata = {7'b0, latched_r};
-            R_TOTAL0:  rdata = total_r[7:0];
-            R_TOTAL1:  rdata = total_r[15:8];
-            R_TOTAL2:  rdata = total_r[23:16];
-            R_TOTAL3:  rdata = total_r[31:24];
-            R_CAPS2:   rdata = 8'h01; /* CAP2_CHAIN */
+            R_LATCH: rdata = {7'b0, latched_r};
+            R_EPOCH: rdata = epoch_r;
+            R_SUM0: rdata = sum[7:0];
+            7'h4D: rdata = sum[15:8];
+            7'h4E: rdata = sum[23:16];
+            R_SUM3: rdata = sum[31:24];
+            R_XOR: rdata = xor_r;
+            R_NL0: rdata = nl_count[7:0];
+            7'h52: rdata = nl_count[15:8];
+            7'h53: rdata = nl_count[23:16];
+            R_NL3: rdata = nl_count[31:24];
+            R_ZERO0: rdata = zero_count[7:0];
+            7'h56: rdata = zero_count[15:8];
+            7'h57: rdata = zero_count[23:16];
+            R_ZERO3: rdata = zero_count[31:24];
+            R_HI0: rdata = hi_count[7:0];
+            7'h5A: rdata = hi_count[15:8];
+            7'h5B: rdata = hi_count[23:16];
+            R_HI3: rdata = hi_count[31:24];
+            R_TOTAL0: rdata = total_r[7:0];
+            R_TOTAL1: rdata = total_r[15:8];
+            R_TOTAL2: rdata = total_r[23:16];
+            R_TOTAL3: rdata = total_r[31:24];
+            R_CAPS2: rdata = 8'h01;
             R_LINE_CAPS: rdata = LINE_CAPS;
             R_LINE_FLAGS: rdata = {5'b00000, line_complete_r,
-                                   line_unsupported_r, line_overflow_r};
+                                         line_unsupported_r, line_overflow_r};
             R_LINE_COUNT: rdata = line_complete_r ? {3'b000, line_count_r} : 8'h00;
+            R_LINE_LO0: rdata = (line_complete_r && (line_count_r > 5'd0)) ? line_lo_q : 8'h00;
+            7'h66: rdata = (line_complete_r && (line_count_r > 5'd1)) ? line_lo_q : 8'h00;
+            7'h67: rdata = (line_complete_r && (line_count_r > 5'd2)) ? line_lo_q : 8'h00;
+            7'h68: rdata = (line_complete_r && (line_count_r > 5'd3)) ? line_lo_q : 8'h00;
+            7'h69: rdata = (line_complete_r && (line_count_r > 5'd4)) ? line_lo_q : 8'h00;
+            7'h6A: rdata = (line_complete_r && (line_count_r > 5'd5)) ? line_lo_q : 8'h00;
+            7'h6B: rdata = (line_complete_r && (line_count_r > 5'd6)) ? line_lo_q : 8'h00;
+            7'h6C: rdata = (line_complete_r && (line_count_r > 5'd7)) ? line_lo_q : 8'h00;
+            7'h6D: rdata = (line_complete_r && (line_count_r > 5'd8)) ? line_lo_q : 8'h00;
+            7'h6E: rdata = (line_complete_r && (line_count_r > 5'd9)) ? line_lo_q : 8'h00;
+            7'h6F: rdata = (line_complete_r && (line_count_r > 5'd10)) ? line_lo_q : 8'h00;
+            7'h70: rdata = (line_complete_r && (line_count_r > 5'd11)) ? line_lo_q : 8'h00;
+            7'h71: rdata = (line_complete_r && (line_count_r > 5'd12)) ? line_lo_q : 8'h00;
+            7'h72: rdata = (line_complete_r && (line_count_r > 5'd13)) ? line_lo_q : 8'h00;
+            7'h73: rdata = (line_complete_r && (line_count_r > 5'd14)) ? line_lo_q : 8'h00;
+            R_LINE_LO15: rdata = (line_complete_r && (line_count_r > 5'd15)) ? line_lo_q : 8'h00;
             R_LINE_HI0: rdata = line_complete_r ? line_hi_bits[7:0] : 8'h00;
             R_LINE_HI1: rdata = line_complete_r ? line_hi_bits[15:8] : 8'h00;
-            default: begin
-                if ((reg_idx[6:0] >= R_CRC0) && (reg_idx[6:0] <= R_CRC3)) begin
-                    rdata = crc_rd[({1'b0, reg_idx[3:0]} - 4'd12) * 8 +: 8];
-                end else if ((reg_idx[6:0] >= R_DIRTY0) &&
-                             (reg_idx[6:0] <= R_DIRTY31)) begin
-                    rdata = dirty_b[dirty_sel];
-                end else if ((reg_idx[6:0] >= R_MOVED0) &&
-                             (reg_idx[6:0] <= R_MOVED3)) begin
-                    rdata = moved[((reg_idx[6:0] - R_MOVED0) & 7'h03) * 8 +: 8];
-                end else if ((reg_idx[6:0] >= R_DROPS0) &&
-                             (reg_idx[6:0] <= R_DROPS3)) begin
-                    rdata = drops[((reg_idx[6:0] - R_DROPS0) & 7'h03) * 8 +: 8];
-                end else if ((reg_idx[6:0] >= R_RANGE0) &&
-                             (reg_idx[6:0] <= R_RANGE3)) begin
-                    rdata = range[((reg_idx[6:0] - R_RANGE0) & 7'h03) * 8 +: 8];
-                end else if ((reg_idx[6:0] >= R_SEED0) &&
-                             (reg_idx[6:0] <= R_SEED3)) begin
-                    rdata = seed_r[((reg_idx[6:0] - R_SEED0) & 7'h03) * 8 +: 8];
-                end else if ((reg_idx[6:0] >= R_HITS0) &&
-                             (reg_idx[6:0] <= R_HITS3)) begin
-                    rdata = hits[((reg_idx[6:0] - R_HITS0) & 7'h03) * 8 +: 8];
-                end else if (reg_idx[6:0] == R_EPOCH) begin
-                    rdata = epoch_r;
-                end else if ((reg_idx[6:0] >= R_SUM0) &&
-                             (reg_idx[6:0] <= R_SUM3)) begin
-                    rdata = sum[((reg_idx[6:0] - R_SUM0) & 7'h03) * 8 +: 8];
-                end else if (reg_idx[6:0] == R_XOR) begin
-                    rdata = xor_r;
-                end else if ((reg_idx[6:0] >= R_NL0) &&
-                             (reg_idx[6:0] <= R_NL3)) begin
-                    rdata = nl_count[((reg_idx[6:0] - R_NL0) & 7'h03) * 8 +: 8];
-                end else if ((reg_idx[6:0] >= R_ZERO0) &&
-                             (reg_idx[6:0] <= R_ZERO3)) begin
-                    rdata = zero_count[((reg_idx[6:0] - R_ZERO0) & 7'h03) * 8 +: 8];
-                end else if ((reg_idx[6:0] >= R_HI0) &&
-                             (reg_idx[6:0] <= R_HI3)) begin
-                    rdata = hi_count[((reg_idx[6:0] - R_HI0) & 7'h03) * 8 +: 8];
-                end else if ((reg_idx[6:0] >= R_LINE_LO0) &&
-                             (reg_idx[6:0] <= R_LINE_LO15)) begin
-                    rdata = (line_complete_r &&
-                             (line_lo_sel < {2'b00, line_count_r}))
-                                ? line_lo_q : 8'h00;
-                end
-            end
+            default: rdata = 8'h00;
         endcase
     end
-
     /* ------------------------------------------------------------------ */
     /* Simulation-only assertions (A2FPGA_SIM)                            */
     /* ------------------------------------------------------------------ */
