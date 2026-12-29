@@ -5,9 +5,11 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <unistd.h>
 
 #include <cogs.h>
@@ -259,8 +261,8 @@ static void test_clock_modes(void)
           "clock: maux_tick failure reports COGS_AQ_CLOCK_BAD");
     host_tick_fail = 0;
     host_ticks = 0xFFFFFFFFUL;
-    check(x->now(0) == 0xFFFFFFFFUL,
-          "clock: sentinel value is passed through by raw ticks");
+    check(x->now(0) == 0xFFFFFFFEUL,
+          "clock: valid 0xFFFFFFFF tick is clamped off the BAD sentinel");
 }
 
 /* ---- F4: PID lease liveness, reclaim, ownership unlink ----------------- */
@@ -282,6 +284,52 @@ static void test_lease_rules(void)
     check(!file_exists(rlk_path), "lease: reclaim lock removed on acquire");
     x->release(&p);
     check(!file_exists(lease_path), "lease: release unlinks our own file");
+
+    /* Closed stdin makes open() return fd 0; that must still be a valid lock
+     * fd, not misread as contention. */
+    {
+        int saved0 = dup(0);
+        check(saved0 >= 0, "lease: dup stdin before fd 0 test");
+        if (saved0 >= 0) {
+            close(0);
+            r = x->acquire(&p);
+            check(r == 0 && text_is_pid(lease_path, self),
+                  "lease: acquired lock works when open() returns fd 0");
+            x->release(&p);
+            check(!file_exists(lease_path), "lease: fd 0 lease released");
+            dup2(saved0, 0);
+            close(saved0);
+        }
+    }
+
+    /* A failed pid write must not leave a 0-byte .rlk that looks like live
+     * contention forever. RLIMIT_FSIZE=0 makes the regular-file write fail. */
+    {
+        struct rlimit oldlim, zlim;
+        void (*oldh)(int) = signal(SIGXFSZ, SIG_IGN);
+        int lim_ok = 0;
+        clean_lease_files();
+        if (getrlimit(RLIMIT_FSIZE, &oldlim) == 0) {
+            zlim = oldlim;
+            zlim.rlim_cur = 0;
+            if (setrlimit(RLIMIT_FSIZE, &zlim) == 0) {
+                lim_ok = 1;
+                errno = 0;
+                r = x->acquire(&p);
+                check(r == -1 && errno == EFBIG,
+                      "lease: failed lock-pid write propagates EFBIG");
+                check(!file_exists(rlk_path),
+                      "lease: failed lock-pid write unlinks empty .rlk");
+                check(!file_exists(lease_path),
+                      "lease: failed lock-pid write creates no lease file");
+                setrlimit(RLIMIT_FSIZE, &oldlim);
+            }
+        }
+        check(lim_ok, "lease: RLIMIT_FSIZE fault-injection available");
+        if (oldh != SIG_ERR)
+            signal(SIGXFSZ, oldh);
+        clean_lease_files();
+    }
 
     /* Live foreign owner -> EBUSY, untouched. */
     write_text(lease_path, "4242\n");
@@ -475,6 +523,17 @@ static void test_send_and_recv(void)
                   "recv: oversize poll pops at most 128 bytes");
             if (r == 1)
                 break;
+            if (polls == 1) {
+                unsigned tx_before = host_cards[1].tx_len;
+                int sync_before = (int)host_cards[1].sync;
+                check(got_len != 0,
+                      "recv: incomplete frame reports partial progress");
+                check(x->send(&p, frame, sizeof frame) == -1 && errno == EBUSY,
+                      "recv: send during partial RX frame -> EBUSY");
+                check(host_cards[1].tx_len == tx_before &&
+                          (int)host_cards[1].sync == sync_before,
+                      "recv: rejected send leaves TX FIFO/flush untouched");
+            }
             check(r == 0 && polls < 10, "recv: oversize frame still draining");
             if (polls >= 10)
                 break;

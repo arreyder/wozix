@@ -38,13 +38,13 @@ use std::collections::BTreeSet;
 pub const XT_REV: &str = "2dac8deae0474cbc45ed3f1a6fa28e5c9edb9554";
 
 pub const XT_OPEN_SHA: &str = "fcf68fd3c1eeff585056f4a36202fa97e2e69d66cb29a006af808c9f912d5f22";
-pub const XT_ASYNC_SHA: &str = "a6716ef7a0c454d92a6025f6b2eeed24d38fe49606b9e00ecd209bd24d58acee";
-pub const XT_PORT_SHA: &str = "7a72af8e8f9746e20c08ba9f146c06dfc0d44b48b035592afe6e7ac499a09d68";
-pub const XT_PORT_H_SHA: &str = "02794205d4621e75f3234551dde9bc0ccacbdc959a49b02576a5add236beb86a";
-pub const XT_COGS_H_SHA: &str = "b704f95744966b36d7447bc2dffbf7e96ac43243b423158662419a369278b379";
-pub const XT_KSTAT_H_SHA: &str = "9ee0b0141e405f4508e1476732a33073d1b1fb1667616762a420f0f9c6518a1f";
-pub const XT_MAUX_H_SHA: &str = "dcc62315359ac0298208ed5e58d53b15d01169b9f2f4f4c2af17889ff542d084";
-pub const XT_FETCH_SHA: &str = "d6297cc23724d2a510aebb35463fdbbddda7a3707225263c794baff7532e14ec";
+pub const XT_ASYNC_SHA: &str = "b96d57c7587e076f2491d7781d4a5edc9e5609abb1458c40314c014ac5a9f606";
+pub const XT_PORT_SHA: &str = "b6457573c86b098b497a3855bfe80ee246058323f3e75037e58d9ebc3a99d2d0";
+pub const XT_PORT_H_SHA: &str = "d7001f34755285047a32c51e0c5b3e7741c95ac1b4eb3e0051c2bed73880aa97";
+pub const XT_COGS_H_SHA: &str = "18816f8bb0f2054be67ad83618db46734aef033d8311ea323dd313027147bbec";
+pub const XT_KSTAT_H_SHA: &str = "6c433c8b5b02d99498d8f8007c495d3ebb633870c0093e69598e0a58224749e4";
+pub const XT_MAUX_H_SHA: &str = "f60a54a30c3833c931920be98e1e58bd5c63661fd26cce35c83826b61f2d978f";
+pub const XT_FETCH_SHA: &str = "1e70a1d4c54758407a973b888492ed594c0bafb65791d52a6c6ee2026f7ecac6";
 
 const REL_OPEN: &str = "sdk/maux/common/cogs_open.c";
 const REL_ASYNC: &str = "sdk/maux/common/cogs_async.c";

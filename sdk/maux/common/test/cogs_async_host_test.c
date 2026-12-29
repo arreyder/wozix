@@ -53,6 +53,10 @@ struct fake {
     int sn;
     int recv_err;
     int flush_on_acquire;   /* transport resync drops the stale FIFO */
+    int part_active;        /* simulated resumable >128 B frame in progress */
+    const unsigned char *part_data;
+    unsigned part_len, part_off;
+    unsigned char part_op;
 };
 
 static int fx_acquire(void *ctx)
@@ -110,6 +114,23 @@ static int fx_recv(void *ctx, unsigned char *payload, unsigned cap,
     if (f->recv_err) {
         errno = f->recv_err;
         return -1;
+    }
+    if (f->part_active) {
+        unsigned chunk = f->part_len - f->part_off;
+        if (chunk > cap)
+            chunk = cap;
+        if (chunk > 64)
+            chunk = 64;
+        memcpy(payload + f->part_off, f->part_data + f->part_off, chunk);
+        f->part_off += chunk;
+        if (f->part_off == f->part_len) {
+            f->part_active = 0;
+            *op = f->part_op;
+            *len = f->part_len;
+            return 1;
+        }
+        *len = f->part_off;   /* nonzero: partial frame owns payload */
+        return 0;
     }
     if (!f->qn)
         return 0;           /* nothing pending */
@@ -473,6 +494,54 @@ static void test_oversize_payload(void)
 }
 
 /* A2-4119 F8: filter socket-scoped events by the in-flight request's socket. */
+static void test_partial_rx_no_alias(void)
+{
+    static struct cogs_aq aq;
+    static struct fake f;
+    static unsigned char pp[200];
+    struct cogs_aq_event ev;
+    unsigned char frame[8] = { 0x20, 5, 0, 0, 'G', 'E', 'T', ' ' };
+    int i, r, polls = 0;
+
+    for (i = 0; i < (int)sizeof pp; i++)
+        pp[i] = (unsigned char)(i + 17);
+    memset(&aq, 0, sizeof aq);
+    memset(&f, 0, sizeof f);
+    check(cogs_aq_open(&aq, &XPORT, &f) == 0, "alias: open session");
+    f.part_active = 1;
+    f.part_data = pp;
+    f.part_len = (unsigned)sizeof pp;
+    f.part_off = 0;
+    f.part_op = COGS_AQ_DATA;
+
+    check(cogs_aq_poll(&aq, &ev) == 0,
+          "alias: first poll starts a partial RX frame");
+    check(f.part_off == 64 && aq.buf[0] == pp[0],
+          "alias: partial prefix is staged in aq->buf");
+    errno = 0;
+    check(cogs_aq_submit(&aq, 0x20, COGS_AQ_HTTP_DONE, "GET /", 5, 1000) == -1 &&
+              errno == EBUSY,
+          "alias: submit during partial RX fails EBUSY");
+    check(f.sn == 0 && aq.state == COGS_AQ_IDLE && aq.buf[0] == pp[0],
+          "alias: rejected submit sends nothing and preserves partial prefix");
+    errno = 0;
+    check(cogs_aq_write(&aq, frame, sizeof frame) == -1 && errno == EBUSY,
+          "alias: raw write during partial RX fails EBUSY");
+    check(f.sn == 0 && aq.buf[0] == pp[0],
+          "alias: rejected write preserves partial prefix");
+    do {
+        r = cogs_aq_poll(&aq, &ev);
+        polls++;
+    } while (r == 0 && polls < 10);
+    check(r == 1 && ev.kind == COGS_AQ_DATA && ev.len == sizeof pp &&
+              memcmp(cogs_aq_payload(&aq), pp, sizeof pp) == 0,
+          "alias: resumed partial RX frame completes with payload intact");
+    check(cogs_aq_submit(&aq, 0x20, COGS_AQ_HTTP_DONE, "GET /", 5, 1000) == 0 &&
+              f.sn == 1,
+          "alias: submit succeeds after the partial frame completes");
+    cogs_aq_close(&aq);
+}
+
 static void test_socket_demux(void)
 {
     static struct cogs_aq aq;
@@ -638,6 +707,7 @@ int main(void)
     test_clock_wrap_and_conversion();
     test_late_reply_quarantine();
     test_oversize_payload();
+    test_partial_rx_no_alias();
     test_socket_demux();
     test_raw_write_and_reopen();
     test_limits();

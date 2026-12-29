@@ -98,6 +98,7 @@ struct cogs_aq {
     unsigned char skipped;      /* events that were not this transaction's */
     unsigned char tx_sock;      /* in-flight request socket, 0xFF = untracked */
     unsigned char timed;        /* 1 while deadline is armed */
+    unsigned char rx_partial;   /* resumable transport RX owns buf */
     unsigned long deadline;     /* absolute 32-bit 60 Hz tick, 0 = none */
     unsigned char buf[COGS_AQ_FRAME_MAX];
 };

@@ -81,6 +81,7 @@ static void clear_session(struct cogs_aq *aq)
     aq->skipped = 0;
     aq->tx_sock = AQ_SOCK_NONE;
     aq->timed = 0;
+    aq->rx_partial = 0;
     aq->deadline = 0;
 }
 
@@ -124,6 +125,10 @@ int cogs_aq_submit(struct cogs_aq *aq, unsigned char op, unsigned char want_op,
         errno = EBUSY;
         return -1;
     }
+    if (aq->rx_partial) {                /* resumable RX owns buf */
+        errno = EBUSY;
+        return -1;
+    }
     if (len > COGS_AQ_FRAME_MAX - 3u || (len && !payload)) {
         errno = EINVAL;
         return -1;
@@ -149,6 +154,10 @@ int cogs_aq_submit_frame(struct cogs_aq *aq, unsigned char want_op,
         return -1;
     }
     if (aq->state == COGS_AQ_BUSY) {
+        errno = EBUSY;
+        return -1;
+    }
+    if (aq->rx_partial) {
         errno = EBUSY;
         return -1;
     }
@@ -246,8 +255,11 @@ int cogs_aq_poll(struct cogs_aq *aq, struct cogs_aq_event *ev)
         aq->deadline = 0;
         return -1;
     }
-    if (r == 0)
+    if (r == 0) {
+        aq->rx_partial = (unsigned char)(len != 0);
         return 0;                       /* bounded, non-blocking: nothing yet */
+    }
+    aq->rx_partial = 0;
     if (len > COGS_AQ_FRAME_MAX) {
         aq->last_err = (unsigned char)EMSGSIZE;
         aq->state = COGS_AQ_FAILED;
@@ -304,6 +316,10 @@ int cogs_aq_write(struct cogs_aq *aq, const void *frame, unsigned len)
         return -1;
     }
     if (aq->state == COGS_AQ_BUSY) {    /* the single-FIFO owner rule */
+        errno = EBUSY;
+        return -1;
+    }
+    if (aq->rx_partial) {
         errno = EBUSY;
         return -1;
     }

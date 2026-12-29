@@ -175,8 +175,8 @@ static __attribute__((noinline)) void wr(unsigned char slot, unsigned char reg, 
  * the flags the compiler may be holding. Same idiom as cogsctl.c. */
 #define R(h) case 0x##h: __asm__ volatile("php\n\tlda $C0" #h "\n\tplp" : "=a"(v) :: "memory"); break;
 #define W(h) case 0x##h: __asm__ volatile("sta $C0" #h :: "a"(v) : "memory"); break;
-#define SLOTR(x) R(x##0) R(x##1) R(x##2) R(x##3) R(x##4) R(x##5) R(x##6) R(x##A)
-#define SLOTW(x) W(x##0) W(x##4)
+#define SLOTR(x) R(x##1) R(x##5) R(x##6) R(x##A)
+#define SLOTW(x) W(x##4)
 
 static __attribute__((noinline)) unsigned char rd(unsigned char slot, unsigned char reg)
 {
@@ -372,7 +372,9 @@ static int cg_pid_conflict(int pid, int self)
 
 /* Reclaim lock <lease>.rlk: O_EXCL + pid write/readback. An existing lock
  * whose pid is live, unreadable or empty is contention; only a dead or
- * stale-self lock is broken. */
+ * stale-self lock is broken. Returns the lock fd (which may be 0), -2 for
+ * contention, or -1 for error. A failed pid write/readback unlinks the
+ * empty/partial .rlk we just created so it is not permanent contention. */
 static int cg_lock_acquire(const char *rpath, int self)
 {
     int round;
@@ -381,7 +383,10 @@ static int cg_lock_acquire(const char *rpath, int self)
         if (rfd >= 0) {
             if (cg_lease_write_pid(rfd, self) != 0 ||
                 cg_lease_read_pid_at(rpath) != self) {
+                if (!errno)
+                    errno = EIO;
                 close(rfd);
+                (void)cg_unlink(rpath);
                 return -1;
             }
             return rfd;
@@ -391,11 +396,11 @@ static int cg_lock_acquire(const char *rpath, int self)
         {
             int existing = cg_lease_read_pid_at(rpath);
             if (existing == 0 || cg_pid_conflict(existing, self))
-                return 0;
+                return -2;
         }
         (void)cg_unlink(rpath);
     }
-    return 0;
+    return -2;
 }
 
 static int cg_lock_release(int rfd, const char *rpath, int self)
@@ -432,8 +437,8 @@ static int cg_lease_acquire(const char *path)
         return -1;
     }
     lfd = cg_lock_acquire(rpath, self);
-    if (lfd <= 0)
-        return lfd;
+    if (lfd < 0)
+        return lfd == -2 ? 0 : -1;
     fd = open(path, O_RDWR | O_CREAT | O_EXCL, 0644);
     if (fd < 0) {
         if (errno != EEXIST) {
@@ -549,6 +554,10 @@ static int port_send(void *ctx, const unsigned char *frame, unsigned len)
         errno = ENODEV;
         return -1;
     }
+    if (p->rx_stage == 2 || (p->rx_stage == 1 && p->rx_have)) {
+        errno = EBUSY;          /* a resumable RX frame owns aq->buf */
+        return -1;
+    }
     if (!p->clean) {
         if (!flush_card(slot)) {
             errno = EIO;
@@ -576,11 +585,13 @@ static int port_recv(void *ctx, unsigned char *payload, unsigned cap,
     struct cogs_port *p = (struct cogs_port *)ctx;
     const struct cogs_slot_ops *ops = p->ops;
     unsigned budget = COGS_RX_BUDGET;
+    int ret = 0;
 
     if (!ops || !ops->rx_burst) {
         errno = ENODEV;
         return -1;
     }
+    *len = 0;
     if (p->rx_stage == 0) {
         p->rx_have = 0;
         p->rx_off = 0;
@@ -596,11 +607,11 @@ static int port_recv(void *ctx, unsigned char *payload, unsigned cap,
                 want = budget;
             got = ops->rx_burst(&p->rx_hdr[p->rx_have], (unsigned char)want);
             if (!got)
-                return 0;
+                break;
             p->rx_have += got;
             budget -= got;
             if (p->rx_have < 3u)
-                return 0;
+                break;
             p->rx_op = p->rx_hdr[0];
             p->rx_len = (unsigned)p->rx_hdr[1] |
                         ((unsigned)p->rx_hdr[2] << 8);
@@ -610,7 +621,8 @@ static int port_recv(void *ctx, unsigned char *payload, unsigned cap,
                 *op = p->rx_op;
                 *len = 0;
                 p->rx_stage = 0;
-                return 1;
+                ret = 1;
+                break;
             }
         }
         if (p->rx_stage == 2) {
@@ -620,7 +632,7 @@ static int port_recv(void *ctx, unsigned char *payload, unsigned cap,
             unsigned char *dst;
             unsigned char got;
             if (!take)
-                return 0;
+                break;
             if (p->rx_off < limit) {
                 unsigned store = limit - p->rx_off;
                 if (take > store)
@@ -634,19 +646,22 @@ static int port_recv(void *ctx, unsigned char *payload, unsigned cap,
                 got = ops->rx_burst(discard, (unsigned char)take);
             }
             if (!got)
-                return 0;
+                break;
             p->rx_off += got;
             budget -= got;
             if (p->rx_off == p->rx_len) {
                 *op = p->rx_op;
                 *len = p->rx_len;
                 p->rx_stage = 0;
-                return 1;
+                ret = 1;
+                break;
             }
             continue;
         }
     }
-    return 0;
+    if (!ret)
+        *len = p->rx_len ? p->rx_len : p->rx_have;
+    return ret;
 }
 
 /* Raw 32-bit 60 Hz ticks. Modes 1 (mouse VBL) and 2 (Mockingboard VIA) tick;
@@ -659,7 +674,12 @@ static unsigned long port_now(void *ctx)
         return COGS_AQ_CLOCK_BAD;
     if (t.mode != 1 && t.mode != 2)
         return COGS_AQ_CLOCK_BAD;
-    return (unsigned long)(uint32_t)t.ticks;
+    {
+        uint32_t ticks = (uint32_t)t.ticks;
+        if (ticks == 0xFFFFFFFFUL)
+            ticks = 0xFFFFFFFEUL;       /* reserve BAD for errors/frozen */
+        return (unsigned long)ticks;
+    }
 }
 
 int cogs_port_bind(struct cogs_port *p, unsigned char slot)
