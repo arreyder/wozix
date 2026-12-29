@@ -36,7 +36,16 @@ def ensure_sdk():
                if not p.exists()]
     if not missing:
         return
-    r = run(["make", "-j4", "A2_MAKE_JOBS=4", "maux-sdk", WAITLIB], timeout=600)
+    raw_jobs = os.environ.get("A2_MAKE_JOBS", "4")
+    try:
+        jobs = int(raw_jobs)
+    except ValueError:
+        jobs = 4
+    if jobs < 1:
+        jobs = 4
+    jobs = str(jobs)
+    r = run(["make", "-C", str(ROOT), f"-j{jobs}", f"A2_MAKE_JOBS={jobs}",
+             "maux-sdk", WAITLIB], timeout=600)
     if r.returncode:
         sys.stderr.write(r.stdout[-2000:] + r.stderr[-2000:])
         raise SystemExit("SDK build failed")
