@@ -1,9 +1,9 @@
 /* maux SDK: <pthread_wait.h> — fiber-aware I/O readiness (GH #75, A2-4082).
  *
  * Opt-in layer over the cooperative <pthread.h> runtime. It lives in its
- * own libmaux.a member (pthread_wait.o): programs that never call these
- * functions link 0 extra bytes, and the resident kernel is unchanged
- * (only SYS_POLL / maux_poll and maux_tick are used).
+ * own opt-in archive (pthread_wait.o in libmaux_wait.a): programs that
+ * never call these functions link 0 extra bytes, and the resident kernel
+ * is unchanged (only SYS_POLL / maux_poll and maux_tick are used).
  *
  * Semantics:
  *   - Only the calling fiber parks. While any other fiber is runnable
@@ -20,12 +20,22 @@
  *   - Device completions that are NOT SYS_POLL-pollable (WPU, CoGS, ...)
  *     use pthread_wait_probe(): a caller callback probed at most once
  *     per interval_ticks; device ABI never enters the scheduler.
+ *   - F5 (A2-4118): Wozix SYS_POLL / maux_poll reports read readiness
+ *     only. PTHREAD_WAIT_OUT is kept for POSIX-style source
+ *     compatibility, but pthread_wait_fd[_until]() rejects any events
+ *     other than PTHREAD_WAIT_IN with EINVAL (no poll, park, or hang).
+ *     Write-readiness polling (e.g. NETOP_SSTAT) MUST use
+ *     pthread_wait_probe() with a nonblocking probe callback.
+ *   - F10 (A2-4118): EINTR from maux_poll() (readiness poll or aggregated
+ *     idle sleep) is propagated immediately as -1/errno == EINTR; parked
+ *     waiters are interrupted and never silently re-park.
  *   - errno is per fiber (saved/restored by the pthread switch).
  *
  * Return values: > 0 ready (fd: kernel ready mask bit set => events;
  * probe: callback value), 0 deadline reached (errno = ETIMEDOUT),
  * -1 error with errno (EINVAL bad fd/args, EBADF fd closed/reused
- * invalid while parked, probe < 0 => its errno is kept).
+ * invalid while parked, EINTR interrupted by signal, probe < 0 => its
+ * errno is kept).
  * A ready result is a hint: nonblocking I/O must still recheck and on
  * EAGAIN re-wait with the SAME absolute deadline (_until variants) so
  * spurious readiness never burns or extends the deadline. */
@@ -35,6 +45,10 @@
 #include <stdint.h>
 
 #define PTHREAD_WAIT_IN   0x01
+/* POSIX-style flag kept for source compatibility only: Wozix SYS_POLL is
+ * read-only, so passing this (or anything other than PTHREAD_WAIT_IN) to
+ * pthread_wait_fd[_until]() returns -1 with errno = EINVAL.  Use
+ * pthread_wait_probe() to poll write readiness (e.g. NETOP_SSTAT). */
 #define PTHREAD_WAIT_OUT  0x04
 #define PTHREAD_WAIT_FOREVER 0xFFFFFFFFul  /* timeout_ticks: no deadline */
 
