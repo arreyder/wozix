@@ -236,7 +236,7 @@ static void test_check(void)
     header(h, 0x2000, 0x100, 0x2000, 1);
     h[4] = 2;                       /* version 2 without LC segments: fine */
     CHECK(a2k_check(h, 64, 200, 1) == MX_OK, "version 2");
-    h[4] = 3;                       /* version 3, literal bank still fine */
+    h[4] = A2K_VERSION_3;           /* version 3, literal bank still fine */
     CHECK(a2k_check(h, 64, 200, 1) == MX_OK, "version 3");
     header(h, 0x2000, 0x100, 0x2000, 1);
     h[5] = 0;
@@ -291,6 +291,24 @@ static void test_banks(void)
           A2K_PARK_BANK(4) == 2, "4 banks: VFS 3, no tmpfs, park 2");
     CHECK(A2K_VFS_BANK(6) == 5 && A2K_TMPFS_BANK(6) == A2K_TMPFS_NONE,
           "6 banks: no tmpfs");
+    CHECK(A2K_KEXT_MIN_BANKS == 9, "KEXT floor is 9 banks");
+    CHECK(A2K_KEXT_BANK(4) == A2K_KEXT_NONE &&
+          A2K_KEXT_BANK(7) == A2K_KEXT_NONE &&
+          A2K_KEXT_BANK(8) == A2K_KEXT_NONE, "KEXT skipped below 9 banks");
+    CHECK(A2K_KEXT_BANK(9) == 5 && A2K_KEXT_BANK(16) == 12 &&
+          A2K_KEXT_BANK(64) == 60 && A2K_KEXT_BANK(128) == 124,
+          "KEXT bank is banks-4 at 9/16/64/128");
+    CHECK(A2K_KEXT_BANK(8) == A2K_KEXT_NONE &&
+          A2K_KEXT_BANK(9) != A2K_VFS_BANK(9) &&
+          A2K_KEXT_BANK(9) != A2K_PARK_BANK(9) &&
+          A2K_KEXT_BANK(9) != A2K_TMPFS_BANK(9) &&
+          A2K_KEXT_BANK(64) != A2K_VFS_BANK(64) &&
+          A2K_KEXT_BANK(64) != A2K_PARK_BANK(64) &&
+          A2K_KEXT_BANK(64) != A2K_TMPFS_BANK(64),
+          "KEXT never collides with VFS/park/tmpfs");
+    CHECK(A2K_KEXT_NONE > 0x7F && A2K_KEXT_NONE != 0 &&
+          A2K_KEXT_NONE != 2 && A2K_KEXT_NONE != 4 &&
+          A2K_KEXT_NONE != 6, "no-KEXT sentinel is not a P1 index");
     /* A2-1122: the disabled value must not collide with the P1 vector
      * indices (COPYIN 0, COPYOUT 2, SPREAD 4, SPWRITE 6) nor look like a
      * bank number -- bulkio's `cpx $53` is how the crash happened. */
@@ -299,7 +317,7 @@ static void test_banks(void)
           "the no-tmpfs sentinel is not a P1 vector index");
 
     header(h, 0x2000, 0x100, 0x2000, 0);
-    h[4] = A2K_VERSION;
+    h[4] = A2K_VERSION_3;
     h[5] = 3;                               /* main, VFS, then the tmpfs */
     h[25] = A2K_AUX_VFS;
     h[32] = A2K_AUX;
@@ -323,10 +341,20 @@ static void test_banks(void)
     h[4] = 2;
     CHECK(a2k_check(h, 64, 200, 1) == MX_EBADK, "v2 literal bank 63");
     header(h, 0x2000, 0x100, 0x2000, 62);
-    h[4] = A2K_VERSION;
+    h[4] = A2K_VERSION_3;
     CHECK(a2k_check(h, 64, 200, 1) == MX_EBADK, "v3 code 62");
     /* the tmpfs is last: a2boot_image.py rejects any segment after it, so
      * the loader only ever sees a tmpfs it can stop at */
+}
+
+static int bank_with_byte(u16 at, u8 val)
+{
+    int b;
+
+    for (b = 0; b < 128; b++)
+        if (aux[b][at] == val)
+            return b;
+    return -1;
 }
 
 /* Version 3 loading into a private volume.  zone[k] = k+1 maps file sector
@@ -345,7 +373,7 @@ static void test_top_load(void)
 
     memset(h, 0, sizeof h);
     memcpy(h, "A2K1", 4);
-    h[4] = A2K_VERSION;
+    h[4] = A2K_VERSION_3;
     h[5] = 3;
     put16(h + 6, 0x2000);
     h[16] = A2K_MAIN;
@@ -390,6 +418,175 @@ static void test_top_load(void)
     CHECK(a2k_load(&f, 4, &entry, moves, data, meta, 1) == MX_OK, "4-bank load");
     CHECK(aux[3][0x0200] == 0x22, "VFS in the top bank of 4");
     CHECK(!aux[1][0x0400] && !aux[2][0x0400], "tmpfs left out on 4 banks");
+    volume = save;
+    volume_len = save_len;
+}
+
+/* Version 4's dedicated kernel bank (A2-4230): top-relative banks-4,
+ * loaded only at A2K_KEXT_MIN_BANKS (9) and up, last, and skipped without
+ * disturbing 4/7/8-bank boots. */
+static void test_kext(void)
+{
+    u8 h[512];
+    struct mxfile f;
+    struct a2k_move moves[A2K_MAXSEG + 1];
+    u8 data[512], meta[512];
+    u8 *save = volume;
+    long save_len = volume_len;
+    u16 entry = 0;
+    unsigned i;
+    static const u8 okbanks[] = { 4, 7, 8, 9, 16, 64 };
+
+    memset(h, 0, sizeof h);
+    memcpy(h, "A2K1", 4);
+    h[4] = A2K_VERSION;
+    h[5] = 4;
+    put16(h + 6, 0x2000);
+    h[16] = A2K_MAIN;
+    put16(h + 18, 0x2000);
+    put16(h + 20, 0x100);
+    h[24] = A2K_AUX;
+    h[25] = A2K_AUX_VFS;
+    put16(h + 26, 0x0200);
+    put16(h + 28, 0x100);
+    h[32] = A2K_AUX;
+    h[33] = A2K_AUX_TMPFS;
+    put16(h + 34, 0x0400);
+    put16(h + 36, 0x100);
+    h[40] = A2K_AUX;
+    h[41] = A2K_AUX_KEXT;
+    put16(h + 42, 0x0600);
+    put16(h + 44, 0x100);
+    for (i = 0; i < sizeof okbanks / sizeof okbanks[0]; i++)
+        CHECK(a2k_check(h, okbanks[i], 5, 1) == MX_OK,
+              "v4 header on %u banks", okbanks[i]);
+    CHECK(a2k_check(h, 3, 5, 1) == MX_EBADK, "v4 still needs 4 banks");
+    h[4] = A2K_VERSION_3;
+    CHECK(a2k_check(h, 64, 5, 1) == MX_EBADK, "v3 rejects KEXT code 3");
+    h[4] = A2K_VERSION;
+    h[41] = 4;
+    CHECK(a2k_check(h, 64, 5, 1) == MX_EBADK, "v4 code 4");
+    h[41] = A2K_AUX_KEXT;
+    put16(h + 42, 0x01F0);
+    CHECK(a2k_check(h, 64, 5, 1) == MX_EBADK, "KEXT below $0200");
+    put16(h + 42, 0xBF80);
+    CHECK(a2k_check(h, 64, 5, 1) == MX_EBADK, "KEXT past $C000");
+    put16(h + 42, 0x0600);
+    h[33] = A2K_AUX_KEXT;             /* two KEXT records; first is not last */
+    CHECK(a2k_check(h, 64, 5, 1) == MX_EBADK, "duplicate KEXT");
+    h[33] = A2K_AUX_TMPFS;
+    {
+        h[33] = A2K_AUX_KEXT;         /* swap tmpfs and KEXT: KEXT not last */
+        put16(h + 34, 0x0600);
+        h[41] = A2K_AUX_TMPFS;
+        put16(h + 42, 0x0400);
+        CHECK(a2k_check(h, 64, 5, 1) == MX_EBADK, "KEXT must be last");
+    }
+    h[33] = A2K_AUX_TMPFS;
+    h[41] = A2K_AUX_KEXT;
+    put16(h + 34, 0x0400);
+    put16(h + 42, 0x0600);
+
+    volume = calloc(8, 512);
+    volume_len = 8 * 512;
+    memcpy(volume + 1024, h, 512);
+    for (i = 0; i < 512; i++) {
+        volume[1536 + i] = 0x11;
+        volume[2048 + i] = 0x22;
+        volume[2560 + i] = 0x33;
+        volume[3072 + i] = 0x44;
+    }
+    f.mode = 0x8000;
+    f.sectors = 5;
+    f.last = 512;
+    memset(f.zone, 0, sizeof f.zone);
+    f.zone[0] = 1;
+    f.zone[1] = 2;
+    f.zone[2] = 3;
+
+    memset(aux, 0, sizeof aux);
+    CHECK(a2k_load(&f, 4, &entry, moves, data, meta, 1) == MX_OK,
+          "4-bank v4 load");
+    CHECK(entry == 0x2000 && moves[0].src == 0x0800 &&
+          moves[0].dst == 0x2000 && moves[0].len == 0x100 && !moves[1].len,
+          "4-bank parking");
+    CHECK(bank_with_byte(0x0200, 0x22) == 3 &&
+          bank_with_byte(0x0800, 0x11) == 2 &&
+          bank_with_byte(0x0400, 0x33) < 0 &&
+          bank_with_byte(0x0600, 0x44) < 0,
+          "4 banks: VFS 3, park 2, no tmpfs/KEXT");
+
+    memset(aux, 0, sizeof aux);
+    CHECK(a2k_load(&f, 7, &entry, moves, data, meta, 1) == MX_OK,
+          "7-bank v4 load");
+    CHECK(bank_with_byte(0x0200, 0x22) == 6 &&
+          bank_with_byte(0x0800, 0x11) == 5 &&
+          bank_with_byte(0x0400, 0x33) < 0 &&
+          bank_with_byte(0x0600, 0x44) < 0,
+          "7 banks: VFS 6, park 5, no tmpfs/KEXT");
+
+    memset(aux, 0, sizeof aux);
+    CHECK(a2k_load(&f, 8, &entry, moves, data, meta, 1) == MX_OK,
+          "8-bank v4 load");
+    CHECK(bank_with_byte(0x0200, 0x22) == 7 &&
+          bank_with_byte(0x0400, 0x33) == 5 &&
+          bank_with_byte(0x0800, 0x11) == 6 &&
+          bank_with_byte(0x0600, 0x44) < 0,
+          "8 banks: VFS 7, tmpfs 5, park 6, KEXT skipped");
+
+    memset(aux, 0, sizeof aux);
+    CHECK(a2k_load(&f, 9, &entry, moves, data, meta, 1) == MX_OK,
+          "9-bank v4 load");
+    CHECK(bank_with_byte(0x0200, 0x22) == 8 &&
+          bank_with_byte(0x0400, 0x33) == 6 &&
+          bank_with_byte(0x0600, 0x44) == 5 &&
+          bank_with_byte(0x0800, 0x11) == 7,
+          "9 banks: VFS 8, tmpfs 6, KEXT 5, park 7");
+    CHECK(aux[5][0x0600] == 0x44 && aux[5][0x06FF] == 0x44 &&
+          !aux[5][0x0700], "KEXT image loaded in bank 5");
+
+    memset(aux, 0, sizeof aux);
+    CHECK(a2k_load(&f, 16, &entry, moves, data, meta, 1) == MX_OK,
+          "16-bank v4 load");
+    CHECK(bank_with_byte(0x0200, 0x22) == 15 &&
+          bank_with_byte(0x0400, 0x33) == 13 &&
+          bank_with_byte(0x0600, 0x44) == 12 &&
+          bank_with_byte(0x0800, 0x11) == 14,
+          "16 banks: VFS 15, tmpfs 13, KEXT 12, park 14");
+
+    memset(aux, 0, sizeof aux);
+    CHECK(a2k_load(&f, 64, &entry, moves, data, meta, 1) == MX_OK,
+          "64-bank v4 load");
+    CHECK(bank_with_byte(0x0200, 0x22) == 63 &&
+          bank_with_byte(0x0400, 0x33) == 61 &&
+          bank_with_byte(0x0600, 0x44) == 60 &&
+          bank_with_byte(0x0800, 0x11) == 62,
+          "64 banks: VFS 63, tmpfs 61, KEXT 60, park 62");
+
+    /* Plain version 4 (no tmpfs): KEXT becomes the optional last record
+     * and is still skipped on 4..8 banks. */
+    h[5] = 3;
+    h[33] = A2K_AUX_KEXT;
+    put16(h + 34, 0x0600);
+    memcpy(volume + 1024, h, 512);
+    memset(volume + 2560, 0x44, 512);
+    f.sectors = 4;
+    memset(aux, 0, sizeof aux);
+    CHECK(a2k_check(h, 8, 4, 1) == MX_OK &&
+          a2k_load(&f, 8, &entry, moves, data, meta, 1) == MX_OK,
+          "plain v4 8-bank load");
+    CHECK(bank_with_byte(0x0200, 0x22) == 7 &&
+          bank_with_byte(0x0800, 0x11) == 6 &&
+          bank_with_byte(0x0600, 0x44) < 0,
+          "plain v4: 8 banks skip KEXT");
+    memset(aux, 0, sizeof aux);
+    CHECK(a2k_load(&f, 9, &entry, moves, data, meta, 1) == MX_OK,
+          "plain v4 9-bank load");
+    CHECK(bank_with_byte(0x0200, 0x22) == 8 &&
+          bank_with_byte(0x0600, 0x44) == 5 &&
+          bank_with_byte(0x0800, 0x11) == 7,
+          "plain v4: 9 banks load KEXT 5");
+
     volume = save;
     volume_len = save_len;
 }
@@ -478,7 +675,7 @@ static void test_one_bank(void)
     CHECK(a2k_check(h, 1, 200, 1) == MX_OK, "one bank: main + LC bank 1");
     CHECK(a2k_check(h, 1, 200, 0) == MX_EBADK, "one bank: LC needs the probe");
     CHECK(a2k_check(h, 4, 200, 1) == MX_OK, "four banks: the same image");
-    h[4] = 3;
+    h[4] = A2K_VERSION_3;
     CHECK(a2k_check(h, 1, 200, 1) == MX_EBADK, "one bank: version 3 needs four");
     h[4] = 2;
     h[24] = A2K_AUX;
@@ -574,6 +771,7 @@ int main(int argc, char **argv)
     test_check();
     test_banks();
     test_top_load();
+    test_kext();
     test_select(w128, w128_len);
     test_one_bank();
     test_load(stub);

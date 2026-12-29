@@ -163,7 +163,9 @@
  *
  * The STATE line also gives typed= the cycle the last keys were consumed and
  * the SmartPort blocks read and written since then (the card here is instant:
- * count real disk time from these).
+ * count real disk time from these).  kext= reports main zero page $55, the
+ * placement plane's dedicated kernel-bank byte published by jump_kernel
+ * (A2-4230: banks-4 at 9+ banks, $FF below).
  *     --trap ADDR       after $A800, stop when PC gets there and print how
  *     --trap-sp VAL     likewise when the kernel's stack drops below $01VAL
  *
@@ -2932,10 +2934,10 @@ int main(int argc, char **argv)
     screen(s);
     printf("STATE cols=%d rd=%d wr=%d zp=%d bank=%d 80store=%d pc=%04X "
            "cycles=%llu typed=%d/%d rebooted=%d minsp=%02X "
-           "ssc=%02X/%02X consumed=%llu spr=%lu spw=%lu card=%llu\n", col80 ? 80 : 40, ramrd,
-           ramwrt, altzp, bank, store80, vrEmu6502GetPC(cpu), cycles, next,
-           nonk, rebooted, minsp, ssc_cmd, ssc_ctl, consumed, sp_reads,
-           sp_writes, card_cycles);
+           "ssc=%02X/%02X consumed=%llu spr=%lu spw=%lu card=%llu kext=%02X\n",
+           col80 ? 80 : 40, ramrd, ramwrt, altzp, bank, store80,
+           vrEmu6502GetPC(cpu), cycles, next, nonk, rebooted, minsp, ssc_cmd,
+           ssc_ctl, consumed, sp_reads, sp_writes, card_cycles, mainm[0x55]);
     for (i = 0; i < nctr; i++) {
         int v;
 

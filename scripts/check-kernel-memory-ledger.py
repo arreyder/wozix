@@ -628,7 +628,7 @@ def parse_a2k1(data, problems):
         raise LedgerError(['maux.a2k: missing A2K1 header'])
     version = data[4]
     count = data[5]
-    if version not in (2, 3) or not 1 <= count <= 12:
+    if version not in (2, 3, 4) or not 1 <= count <= 12:
         raise LedgerError(['maux.a2k: invalid header version=%d count=%d'
                            % (version, count)])
     offset = 512
@@ -765,6 +765,12 @@ def build_direct_profile(root):
         data = load_file(root, rel, artifacts, problems)
         if data is not None:
             blobs[rel] = data
+    # A2-4230: optional dedicated KEXT bank artifact (version-4 direct image).
+    kext_rel = 'build/direct/obj/kext.bin'
+    if (root / kext_rel).exists():
+        data = load_file(root, kext_rel, artifacts, problems)
+        if data is not None:
+            blobs[kext_rel] = data
     # Drivers are discovered from the driver directory.
     drv_dir = root / 'build/direct/drv'
     if not drv_dir.is_dir():
@@ -852,6 +858,9 @@ def build_direct_profile(root):
         ('bank1', 2, 0, 0xD000, blobs['build/direct/obj/bank1.bin']),
         ('b58', 1, 2, 0x0200, blobs['build/direct/obj/b58.bin']),
     ]
+    if 'build/direct/obj/kext.bin' in blobs:
+        expected_records.append(
+            ('kext', 1, 3, 0x0200, blobs['build/direct/obj/kext.bin']))
     used = set()
     for label, kind, bank, addr, payload in expected_records:
         hits = find_record(a2k['records'], kind=kind, addr=addr,

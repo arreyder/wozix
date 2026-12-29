@@ -193,7 +193,8 @@ vfs_stamp=$(
     } | sha256sum | cut -d' ' -f1
 )
 vfs_outputs=("$O/copyin.lc" "$O/copyin.page" "$O/bulkio.lc" "$O/p1code.bin" \
-    "$O/b59.bin" "$O/b59.bin.elf" "$O/direct.res" "$O/direct.init" "$O/bank1.bin" "$O/bank1.lst")
+    "$O/b59.bin" "$O/b59.bin.elf" "$O/direct.res" "$O/direct.init" "$O/bank1.bin" "$O/bank1.lst" \
+    "$O/kext.bin" "$O/kext.lst" "$O/kext.lbl" "$O/kext.map")
 [ -z "$TMPFS" ] || vfs_outputs+=("$O/b58.bin" "$O/b58.bin.elf")
 if cache_hit "$O/.stamp-vfs" "$vfs_stamp" "${vfs_outputs[@]}"; then
     echo "== VFS and LC banks: stamp ${vfs_stamp:0:12} unchanged, reusing the build (A2-1191) =="
@@ -338,6 +339,16 @@ echo "== Apple LC bank 1 island (A2-1085) =="
 "$TC/ld65" -C os/maux/direct/bank1.cfg -m "$O/bank1.map" -Ln "$O/bank1.lbl" \
     -o "$O/bank1.bin" "$O/bank1.o"
 
+echo "== dedicated KEXT bank (A2-4230) =="
+# Option C PR1: an initially empty kernel extension bank with only the
+# fixed $0200 IRQ-safe call gate.  a2boot stages it in banks-4 on 9+ bank
+# machines and skips the optional kext: record below 9 banks.
+"$TC/ca65" -g --cpu 65C02 -l "$O/kext.lst" -o "$O/kext.o" os/maux/direct/kext.s
+"$TC/ld65" -C os/maux/direct/kext.cfg -m "$O/kext.map" -Ln "$O/kext.lbl" \
+    -o "$O/kext.bin" "$O/kext.o"
+test "$(stat -c %s "$O/kext.bin")" -le 32 || {
+    echo "kext.bin exceeds the PR1 32-byte stub slot" >&2; exit 1; }
+
 python3 -I - "$O/copyin.lc" "$O/kbind.inc" <<'PY'
 import re, sys
 lc, kbind = sys.argv[1:3]
@@ -373,8 +384,61 @@ python3 -I scripts/a2boot_image.py kernel --out "$O/maux.a2k" --entry 0xA800 \
     "main:0x2000:$K/build/MAUXPLAY.SYSTEM" "${lseg[@]}" \
     "main:0x1000:$O/direct.res" "main:0xA800:$O/direct.init" \
     "main:0xB400:$K/build/MAUXPLAY_KSEG" "main:0x0A00:$O/copyin.page" \
-    "top1:0x0200:$O/b59.bin" "lcb1:0xD000:$O/bank1.bin" "${ramfs[@]}"
+    "top1:0x0200:$O/b59.bin" "lcb1:0xD000:$O/bank1.bin" "${ramfs[@]}" \
+    "kext:0x0200:$O/kext.bin"
 python3 -I -B scripts/check-lc-map.py --obj-dir "$O"
+
+echo "== live memory ledger (A2-4230) =="
+python3 -I - "$K" "$O" "$L" <<'PY'
+import collections, os, re, subprocess, sys
+root, obj = sys.argv[1], sys.argv[2]
+llvm = sys.argv[3]
+listing = open(os.path.join(root, 'build', 'MAUXPLAY.SYSTEM_Output.txt'), errors='replace').read()
+sym = {n: int(v, 16) for n, v in re.findall(r'^ *(\w+) += +\$([0-9A-F]+) *$', listing, re.M)}
+for need in ('PT_HOLD', 'KSEG_LOW', 'LSEG_END', 'LSEG2_END', 'KSEG_END'):
+    if need not in sym:
+        raise SystemExit('memory ledger: %s missing from the listing' % need)
+flat_end = 0x2000 + os.path.getsize(os.path.join(root, 'build', 'MAUXPLAY.SYSTEM'))
+assert flat_end == sym['KSEG_LOW'], 'flat binary/listing length disagrees'
+print('  flat: $2000-$%04X, %d B free below PT_HOLD $%04X (floor 512)' %
+      (flat_end - 1, sym['PT_HOLD'] - flat_end, sym['PT_HOLD']))
+print('  LSEG: %d B free to $1B00; LSEG2: %d B free to $D400; KSEG: %d B free to $E000' %
+      (0x1B00 - sym['LSEG_END'], 0xD400 - sym['LSEG2_END'], 0xE000 - sym['KSEG_END']))
+bank1 = os.path.getsize(os.path.join(obj, 'bank1.bin'))
+print('  bank-1 island: %d B used ($D000-$%04X), %d B free to $E000 (T2)' %
+      (bank1, 0xD000 + bank1 - 1, 0x1000 - bank1))
+nm = subprocess.check_output([os.path.join(llvm, 'llvm-nm'), '-n',
+                              os.path.join(obj, 'b59.bin.elf')], text=True)
+m = re.search(r'^([0-9a-fA-F]+)\s+\w\s+__bank59_end$', nm, re.M)
+assert m, 'b59.bin.elf has no __bank59_end'
+b59_end = int(m.group(1), 16)
+print('  bank-59 VFS: ends $%04X, %d B below fixed page $BCB0' %
+      (b59_end, 0xBCB0 - b59_end))
+kext = os.path.getsize(os.path.join(obj, 'kext.bin'))
+print('  KEXT bank (banks-4, N>=9): %d B used ($0200-$%04X), %d B free to $C000' %
+      (kext, 0x0200 + kext - 1, 0xC000 - 0x0200 - kext))
+
+# T3: sized Code/Data rows of the live flat kernel listing in $2000-$5FFF.
+occ = collections.Counter()
+for line in listing.splitlines():
+    f = line.split('|', 7)
+    if len(f) < 8 or f[2].strip() not in ('Code', 'Data') or ' : ' not in f[6]:
+        continue
+    left = f[6].split(' : ', 1)[0].strip()
+    if '/' not in left:
+        continue
+    pc = int(left.split('/')[-1], 16)
+    if not 0x2000 <= pc < 0x6000:
+        continue
+    length = int(f[5].strip() or 0)
+    fields = f[1].split()
+    path = fields[1] if len(fields) > 2 else '?'
+    occ[path.rsplit('/', 1)[-1]] += length
+print('  occupants $2000-$5FFF (sized rows): %d B across %d modules (T3)' %
+      (sum(occ.values()), len(occ)))
+for name, length in occ.most_common():
+    print('    %-24s %5d B' % (name, length))
+PY
 
 echo "== root file system =="
 rm -rf "$O/root"

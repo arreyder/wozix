@@ -70,7 +70,8 @@ typedef unsigned long u32;
  * Sector 0 is the header; the segments follow in order from sector 1, each
  * padded to 512 bytes.
  *   0  'A' '2' 'K' '1'
- *   4  version, 1 or 2 (2 = the image carries an LC bank 1 segment)
+ *   4  version, 1..4 (2 = LC bank 1 segment; 3 = top-relative VFS/tmpfs;
+ *      4 = version 3 plus the top-relative dedicated kernel bank)
  *   5  segment count, 1..A2K_MAXSEG
  *   6  u16 entry address (main)
  *  16  segments, 8 bytes each: type (0 main, 1 aux, 2 LC bank 1), bank, u16
@@ -88,15 +89,24 @@ typedef unsigned long u32;
  * The entry is jumped to with interrupts off, decimal clear, the stack at
  * $FF, main memory, ZP and stack selected, RamWorks bank 0, ROM at
  * $D000-$FFFF, text mode in BI_COLS columns. */
-#define A2K_VERSION   3
+#define A2K_VERSION   4
 #define A2K_VERSION_1 1     /* accepted: no LC bank 1 segments */
 #define A2K_VERSION_2 2     /* accepted: LC bank 1 segments */
+#define A2K_VERSION_3 3     /* accepted: top-relative VFS/tmpfs aux banks */
+#define A2K_VERSION_4 4     /* accepted: version 3 + dedicated kernel bank */
 /* Version 3 adds top-relative aux banks.  An aux segment's bank byte is
  * 1: the VFS, the top bank (banks-1); or 2: the tmpfs, banks-3 -- left out
  * entirely, and only there, below A2K_TMPFS_BANKS.  Main segments park in
  * banks-2 until the jump, so no aux segment may name that bank.  An older
  * stage refuses a version-3 image, and a version-1/2 image keeps its
- * literal banks, so /boot/maux.old rollback stays clean. */
+ * literal banks, so /boot/maux.old rollback stays clean.
+ *
+ * Version 4 adds the dedicated kernel extension bank (A2-4230, Option C
+ * PR1): bank byte 3 names banks-4, loaded only on cards with at least
+ * A2K_KEXT_MIN_BANKS (9) banks and skipped like the tmpfs below that floor.
+ * It is the last segment; an old stage refuses the version and 4..8 bank
+ * machines simply stop after the required segments, so existing boots stay
+ * byte-for-byte compatible. */
 /* A2K_MIN_BANKS is the STRUCTURAL floor: below it the placement (VFS at
  * banks-1, parking at banks-2, tmpfs at banks-3) has no room for the
  * annex, the pid bank and the VFS at once.  A card this small loads and
@@ -106,6 +116,7 @@ typedef unsigned long u32;
  * to Wozix-128's process swapping. */
 #define A2K_MIN_BANKS 4     /* 256 KiB: the structural floor (loads, no shell) */
 #define A2K_TMPFS_BANKS 8   /* 512 KiB: VFS + tmpfs + room for processes */
+#define A2K_KEXT_MIN_BANKS 9 /* 576 KiB: VFS + tmpfs + KEXT + 3 process banks */
 /* The loader leaves the placement in main zero page for the kernel: the
  * VFS bank, the tmpfs bank and the live bulk-copy bank, which a Bank-58
  * call swaps to the tmpfs bank for its duration (A2-1108).  A missing
@@ -115,7 +126,9 @@ typedef unsigned long u32;
 #define A2K_ZP_VFS    0x54
 #define A2K_ZP_TMPFS  0x53
 #define A2K_ZP_CUR    0x52
+#define A2K_ZP_KEXT   0x55
 #define A2K_TMPFS_NONE 0xFF /* no tmpfs: no real bank number, no P1 index */
+#define A2K_KEXT_NONE  0xFF /* no dedicated kernel bank below 9 banks */
 /* The placement itself: the VFS is the top bank, the tmpfs two below it
  * (or none below A2K_TMPFS_BANKS), and the main segments park in banks-2.
  * Every image parks from $0800 (A2-2094): the $0200-$07FF text window must
@@ -125,11 +138,13 @@ typedef unsigned long u32;
  * Keep these the only copy of the arithmetic. */
 #define A2K_VFS_BANK(banks)   ((u8)((banks) - 1))
 #define A2K_TMPFS_BANK(banks) ((banks) >= A2K_TMPFS_BANKS ? (u8)((banks) - 3) : A2K_TMPFS_NONE)
+#define A2K_KEXT_BANK(banks)  ((banks) >= A2K_KEXT_MIN_BANKS ? (u8)((banks) - 4) : A2K_KEXT_NONE)
 #define A2K_PARK_BANK(banks)  ((u8)((banks) == 1 ? 0 : (banks) - 2))
 #define A2K_STAGE_LO(banks)   ((u16)0x0800)  /* always above the text window */
 #define A2K_AUX_VFS     1   /* version 3 aux bank byte: the VFS */
 #define A2K_AUX_TMPFS   2   /* version 3 aux bank byte: the tmpfs */
-#define A2K_MAXSEG    12    /* 9 used by the direct image; headroom */
+#define A2K_AUX_KEXT    3   /* version 4 aux bank byte: dedicated kernel bank */
+#define A2K_MAXSEG    12    /* 10 used by the direct image; headroom */
 #define A2K_SEGS      16
 #define A2K_SEGSIZE   8
 #define A2K_MAIN      0

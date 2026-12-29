@@ -2,6 +2,7 @@
 """Check direct-image ABI boundaries after build-direct-minix-image.sh."""
 from pathlib import Path
 import re
+import struct
 import subprocess
 import sys
 
@@ -323,6 +324,33 @@ def bank59(sym):
     print(f'  B59: {count} disassembly rows, page-one switches and resident IRQ gap checked')
 
 
+def kext(image, a2k):
+    """A2-4230: the dedicated KEXT bank substrate. PR1 carries only the
+    reviewed 6-byte call gate at $0200 (JMP ping, LDA #$4B, RTS), no I/O or
+    IRQ opcodes, and the image ends with exactly one version-4 kext record
+    (type 1, top-relative code 3, bank N-4)."""
+    require(image == bytes.fromhex('4c0302 a94b 60'), 'kext call-gate bytes')
+    require(len(image) <= 0x20, 'kext PR1 stub extent')
+    if len(a2k) < 512 or a2k[:4] != b'A2K1' or a2k[4] != 4:
+        raise SystemExit('banked ABI: FAIL KEXT image is not A2K1 version 4')
+    recs = []
+    offset = 512
+    for i in range(a2k[5]):
+        kind, bank, addr, length = struct.unpack_from('<BBHH', a2k, 16 + 8 * i)
+        require(length and offset + length <= len(a2k),
+                'truncated A2K1 record %d' % i)
+        recs.append((kind, bank, addr, length, a2k[offset:offset + length]))
+        offset += (length + 511) & ~511
+    krecs = [r for r in recs if r[0] == 1 and r[1] == 3]
+    require(len(krecs) == 1, 'exactly one KEXT record')
+    kind, bank, addr, length, blob = krecs[0]
+    require(addr == 0x0200 and blob == image, 'KEXT record address/bytes')
+    require(recs[-1] is krecs[0] or recs[-1] == krecs[0],
+            'KEXT record must be last')
+    print('  KEXT: %d B call gate at $0200 (JMP $0203 / LDA #$4B / RTS), '
+          'bank N-4 record last' % len(image))
+
+
 def self_test_synthetic():
     """A2-1438 synthetic controls (no build artifacts needed): the CODE
     offset follows the vector count, `.res` rows advance the walk, and
@@ -387,7 +415,7 @@ def self_test_synthetic():
     print('  self-test synthetic: vector-derived offset, .res, .byte, bne@label PASS')
 
 
-def self_test(sym, flat, image, listing):
+def self_test(sym, flat, image, listing, kext_image, a2k):
     """A2-1085 negative controls: each mutation must fail its gate."""
     def expect_fail(fn, label):
         try:
@@ -396,6 +424,9 @@ def self_test(sym, flat, image, listing):
             return
         raise SystemExit('banked ABI: self-test %s did not fail' % label)
 
+    bad = bytearray(kext_image)
+    bad[0] = 0xEA                                   # call gate -> nop
+    expect_fail(lambda: kext(bytes(bad), a2k), 'kext call gate')
     bad = bytearray(flat)
     bad[sym['B1_CALL'] - 0x2000 + 0x2A] ^= 0xFF     # the $C08B select
     expect_fail(lambda: b1call(sym, bytes(bad)), 'B1_CALL bank select')
@@ -439,9 +470,12 @@ def main():
     audit_listing(sym, text)
     bank1(sym, (OBJ / 'bank1.bin').read_bytes(), (OBJ / 'bank1.lst').read_text())
     bank59(sym)
+    kext_image = (OBJ / 'kext.bin').read_bytes()
+    a2k = (OBJ / 'maux.a2k').read_bytes()
+    kext(kext_image, a2k)
     if '--self-test' in sys.argv:
         self_test(sym, flat, (OBJ / 'bank1.bin').read_bytes(),
-                  (OBJ / 'bank1.lst').read_text())
+                  (OBJ / 'bank1.lst').read_text(), kext_image, a2k)
     print('check-banked-kernel-abi: PASS')
 
 

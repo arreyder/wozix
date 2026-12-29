@@ -67,7 +67,7 @@ def main():
         dumps = [('main', 0x0300, 100), ('main', 0x03E0, 3),
                  ('main', 0x0C00, 4),
                  ('main', 0x0400, 1024),
-                 ('main', 0x0052, 3),
+                 ('main', 0x0052, 4),
                  ('aux0', 0x0400, 1024), ('main', 0x2000, len(stub)),
                  ('aux1', 0x4000, len(auxseg)), ('lcb1', 0xD000, len(lc1seg)),
                  # A2-2094: the park bank (A2K_PARK_BANK(64) = 62) -- the
@@ -160,10 +160,11 @@ def main():
                  'MAUX STUB RUNNING'):
         if line not in text:
             bad.append('screen lacks %r' % line)
-    # A2-1108: the placement plane, published by jump_kernel: $52 the live
-    # bulk bank, $53 the tmpfs, $54 the VFS -- 63/61/63 of 64 banks here.
-    if mem['main', 0x0052] != bytes([63, 61, 63]):
-        bad.append('placement zero page is %s, want 63/61/63' %
+    # A2-1108/A2-4230: the placement plane, published by jump_kernel: $52
+    # the live bulk bank, $53 the tmpfs, $54 the VFS, $55 the dedicated KEXT
+    # bank -- 63/61/63/60 of 64 banks here.
+    if mem['main', 0x0052] != bytes([63, 61, 63, 60]):
+        bad.append('placement zero page is %s, want 63/61/63/60' %
                    mem['main', 0x0052].hex())
     if mem['main', 0x2000] != stub:
         bad.append('main segment differs from the image')

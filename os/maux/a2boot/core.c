@@ -242,12 +242,12 @@ u8 a2k_check(const u8 *hdr, u8 banks, u16 sectors, u8 lc)
     if (hdr[0] != 'A' || hdr[1] != '2' || hdr[2] != 'K' || hdr[3] != '1' ||
         hdr[4] < A2K_VERSION_1 || hdr[4] > A2K_VERSION ||
         !n || n > A2K_MAXSEG ||
-        /* A version-3 image places its VFS and tmpfs top-relative and
+        /* A version-3/4 image places its VFS and tmpfs top-relative and
          * needs four banks; a literal image (version 1/2) can boot one
          * aux bank, which is how /boot/wozix128 runs on a stock 128 KB
          * enhanced //e (P6.10). */
-        (hdr[4] >= A2K_VERSION ? banks < A2K_MIN_BANKS :
-                                 banks != 1 && banks < A2K_MIN_BANKS))
+        (hdr[4] >= A2K_VERSION_3 ? banks < A2K_MIN_BANKS :
+                                   banks != 1 && banks < A2K_MIN_BANKS))
         return MX_EBADK;
     for (; n; n--, s += A2K_SEGSIZE) {
         u16 addr = get16(s + 2), len = get16(s + 4);
@@ -269,11 +269,13 @@ u8 a2k_check(const u8 *hdr, u8 banks, u16 sectors, u8 lc)
             parked += len;
             if (entry >= addr && entry < (u16)(addr + len))
                 inside = 1;
-        } else if (s[0] != A2K_AUX || addr < A2K_AUX_LO) {
-            return MX_EBADK;
-        } else if (s[0] != A2K_AUX ||
-                   (hdr[4] >= A2K_VERSION ?
-                        (u8)(s[1] - A2K_AUX_VFS) > 1 :
+        } else if (s[0] != A2K_AUX || addr < A2K_AUX_LO ||
+                   /* Version 3: 1 VFS, 2 tmpfs; version 4 adds the last
+                    * record, 3, the dedicated kernel bank (A2-4230). */
+                   (hdr[4] >= A2K_VERSION_3 ?
+                        ((u8)(s[1] - A2K_AUX_VFS) >
+                             (hdr[4] >= A2K_VERSION_4 ? 2 : 1) ||
+                         (s[1] == A2K_AUX_KEXT && n != 1)) :
                         s[1] >= park)) {
             return MX_EBADK;
         }
@@ -316,13 +318,20 @@ u8 a2k_load(const struct mxfile *f, u8 banks, u16 *entry,
             park += left;
         } else if (s[0] == A2K_LC1) {
             bank = 0xFF;            /* aux_copy latches $C08B */
-        } else if (version >= A2K_VERSION) {
+        } else if (version >= A2K_VERSION_3) {
             /* Top-relative (A2-1108): 1 the VFS (the top bank, banks-1),
-             * 2 the tmpfs (banks-3).  The tmpfs is the last segment, so a
-             * card without room simply stops here. */
-            if (banks < A2K_TMPFS_BANKS && s[1] == A2K_AUX_TMPFS)
-                break;
-            bank = (u8)(banks - 1 - (s[1] == A2K_AUX_TMPFS ? 2 : 0));
+             * 2 the tmpfs (banks-3), 3 the dedicated kernel bank (banks-4,
+             * version 4, A2K_KEXT_MIN_BANKS floor).  The optional segments
+             * are last, so a card without room simply stops here. */
+            if (s[1] == A2K_AUX_KEXT) {
+                if (banks < A2K_KEXT_MIN_BANKS)
+                    break;
+                bank = (u8)(banks - 4);
+            } else {
+                if (banks < A2K_TMPFS_BANKS && s[1] == A2K_AUX_TMPFS)
+                    break;
+                bank = (u8)(banks - 1 - (s[1] == A2K_AUX_TMPFS ? 2 : 0));
+            }
         }
         while (left) {
             u16 now = left < 512 ? left : 512;
