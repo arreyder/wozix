@@ -33,9 +33,7 @@ struct cogs_port {
     unsigned char clean;    /* the parser has been resynchronized this session */
     const char *lease;      /* the lease file, or 0 for COGS_PORT_LEASE */
     const struct cogs_slot_ops *ops;  /* slot-bound constant-address ops */
-    unsigned char rx_stage; /* 0 idle, 1 frame header, 2 payload */
-    unsigned char rx_have;  /* header bytes collected (0..3) */
-    unsigned char rx_op;    /* opcode of the frame being received */
+    unsigned char rx_have;  /* 0 idle, 1..2 header, 3 payload */
     unsigned char rx_hdr[3];
     unsigned rx_len;        /* payload length of the frame being received */
     unsigned rx_off;        /* payload bytes consumed so far */

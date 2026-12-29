@@ -39,6 +39,7 @@
 #include <kstat.h>
 #include <cogs.h>
 #include <cogs_port.h>
+#include "cogs_lease.h"
 #ifndef COGS_PORT_HOST_TEST
 #include "internal.h"
 #endif
@@ -127,17 +128,16 @@ static void txb_##k(const unsigned char *p, unsigned nbytes) { \
         swdata_##k(p[i]); \
 } \
 static unsigned char rxb_##k(unsigned char *dst, unsigned char n) { \
-    unsigned char got = 0, lo, hi, cnt; \
+    unsigned char cnt; \
     if (!n || !(sst_##k() & ST_RX)) \
         return 0; \
-    lo = srxlo_##k(); \
-    hi = srxhi_##k(); \
-    cnt = hi ? 255 : lo; \
-    if (cnt > n) \
+    cnt = srxlo_##k(); \
+    if (srxhi_##k() || cnt > n) \
         cnt = n; \
-    while (got < cnt) \
-        dst[got++] = sdata_##k(); \
-    return got; \
+    n = cnt; \
+    while (cnt--) \
+        *dst++ = sdata_##k(); \
+    return n; \
 }
 
 SLOT_OPS(1)
@@ -195,6 +195,28 @@ static __attribute__((noinline)) void wr(unsigned char slot, unsigned char reg, 
 }
 #endif
 
+/* Read-only presence test shared by bind and acquire. */
+static __attribute__((noinline)) int cg_presence(unsigned char slot)
+{
+    unsigned char i, v = 0;
+    for (i = 0; i < 4; ++i) {
+        unsigned char now;
+        if (rd(slot, ID) != 0xA2) {
+            errno = ENODEV;
+            return -1;
+        }
+        now = rd(slot, VERSION);
+        if (i == 0)
+            v = now;
+        if (now != v || v == 0 || v == 0xFF || v == 0xA2 ||
+            rd(slot, STATUS) == 0xFF) {
+            errno = ENODEV;
+            return -1;
+        }
+    }
+    return 0;
+}
+
 /* CONTROL bit 3 flushes what we sent, bit 2 what the card queued; SYNC moves
  * when the parser has re-armed (registers before 4 have no SYNC). The leased
  * session is the only owner and no ISR touches the CoGS slot (cogs-abi.md),
@@ -214,112 +236,6 @@ static int flush_card(unsigned char slot)
 }
 
 /* ---- PID-owned lease with stale-owner reclaim (A2-4120 F4) ------------- */
-
-/* Read an owner pid from path: >0 pid, 0 empty, -1 open/read/format error.
- * Existing leases/locks with -1 are contention, never stale. */
-static int cg_lease_read_pid_at(const char *path)
-{
-#ifdef COGS_PORT_HOST_TEST
-    int fd = open(path, O_RDONLY);
-    ssize_t n;
-    char buf[16];
-    int v = 0, i;
-    if (fd < 0)
-        return -1;
-    n = read(fd, buf, sizeof buf - 1);
-    close(fd);
-    if (n < 0)
-        return -1;
-    if (n == 0)
-        return 0;
-    buf[n] = '\0';
-    for (i = 0; buf[i] >= '0' && buf[i] <= '9'; i++) {
-        if (v > (2147483647 - (buf[i] - '0')) / 10)
-            return -1;
-        v = v * 10 + (buf[i] - '0');
-    }
-    if (i == 0 || v == 0)
-        return -1;
-    return v;
-#else
-    char buf[8];
-    int fd, n, i;
-    unsigned char v = 0;
-    fd = open(path, O_RDONLY);
-    if (fd < 0)
-        return -1;
-    n = (int)read(fd, buf, sizeof buf - 1);
-    close(fd);
-    if (n < 0 || n > 4)
-        return -1;
-    if (n == 0)
-        return 0;
-    buf[n] = '\0';
-    for (i = 0; i < 3; i++) {
-        unsigned char c = (unsigned char)buf[i];
-        if (c < '0' || c > '9')
-            break;
-        if (v > 25 || (v == 25 && (unsigned char)(c - '0') > 5))
-            return -1;
-        v = (unsigned char)(v * 10 + (unsigned char)(c - '0'));
-    }
-    if (i == 0 || v == 0)
-        return -1;
-    return (int)v;
-#endif
-}
-
-static int cg_lease_write_pid(int fd, int pid)
-{
-    char buf[16];
-    int n = 0;
-#ifdef COGS_PORT_HOST_TEST
-    int i;
-    int rn = 0;
-    if (pid <= 0)
-        pid = 1;
-    while (pid > 0 && rn < 8) {
-        buf[8 + rn] = (char)('0' + pid % 10);
-        pid /= 10;
-        rn++;
-    }
-    for (i = rn - 1; i >= 0; i--)
-        buf[n++] = buf[8 + i];
-#else
-    unsigned char p = (unsigned char)pid;
-    unsigned char d = 0;
-    if (p == 0)
-        p = 1;
-    if (p >= 200) {
-        buf[n++] = '2';
-        p = (unsigned char)(p - 200);
-    } else if (p >= 100) {
-        buf[n++] = '1';
-        p = (unsigned char)(p - 100);
-    }
-    if (p >= 80) {
-        d += 8;
-        p = (unsigned char)(p - 80);
-    }
-    if (p >= 40) {
-        d += 4;
-        p = (unsigned char)(p - 40);
-    }
-    if (p >= 20) {
-        d += 2;
-        p = (unsigned char)(p - 20);
-    }
-    if (p >= 10) {
-        d += 1;
-        p = (unsigned char)(p - 10);
-    }
-    if (n != 0 || d != 0)
-        buf[n++] = (char)('0' + d);
-    buf[n++] = (char)('0' + p);
-#endif
-    buf[n++] = '\n';
-    return write(fd, buf, (size_t)n) == n ? 0 : -1;
-}
 
 static const char *cg_reclaim_path(const char *path, char *buf, size_t cap)
 {
@@ -360,14 +276,14 @@ static int cg_pid_live(int pid)
 
 static int cg_unlink(const char *path)
 {
-    return unlink(path);
+    return maux_lease_unlink(path);
 }
 
 static int cg_pid_conflict(int pid, int self)
 {
-    if (pid < 0)
-        return 1;
-    return pid > 0 && pid != self && cg_pid_live(pid);
+    if (pid <= 0)
+        return pid < 0;
+    return pid != self && cg_pid_live(pid);
 }
 
 /* Reclaim lock <lease>.rlk: O_EXCL + pid write/readback. An existing lock
@@ -381,8 +297,8 @@ static int cg_lock_acquire(const char *rpath, int self)
     for (round = 0; round < 4; round++) {
         int rfd = open(rpath, O_RDWR | O_CREAT | O_EXCL, 0644);
         if (rfd >= 0) {
-            if (cg_lease_write_pid(rfd, self) != 0 ||
-                cg_lease_read_pid_at(rpath) != self) {
+            if (maux_lease_write_pid(rfd, self) != 0 ||
+                maux_lease_read_pid_at(rpath) != self) {
                 if (!errno)
                     errno = EIO;
                 close(rfd);
@@ -394,30 +310,13 @@ static int cg_lock_acquire(const char *rpath, int self)
         if (errno != EEXIST)
             return -1;
         {
-            int existing = cg_lease_read_pid_at(rpath);
+            int existing = maux_lease_read_pid_at(rpath);
             if (existing == 0 || cg_pid_conflict(existing, self))
                 return -2;
         }
         (void)cg_unlink(rpath);
     }
     return -2;
-}
-
-static int cg_lock_release(int rfd, const char *rpath, int self)
-{
-    int owned;
-    close(rfd);
-    owned = cg_lease_read_pid_at(rpath) == self;
-    if (owned)
-        (void)cg_unlink(rpath);
-    return owned;
-}
-
-static void cg_lease_cleanup(int fd, const char *path, int self)
-{
-    close(fd);
-    if (cg_lease_read_pid_at(path) == self)
-        (void)cg_unlink(path);
 }
 
 /* Returns 1 acquired fresh, 2 acquired by reclaiming stale/empty/self,
@@ -442,31 +341,31 @@ static int cg_lease_acquire(const char *path)
     fd = open(path, O_RDWR | O_CREAT | O_EXCL, 0644);
     if (fd < 0) {
         if (errno != EEXIST) {
-            (void)cg_lock_release(lfd, rpath, self);
+            (void)maux_lock_release(lfd, rpath, self);
             return -1;
         }
-        if (cg_pid_conflict(cg_lease_read_pid_at(path), self)) {
-            (void)cg_lock_release(lfd, rpath, self);
+        if (cg_pid_conflict(maux_lease_read_pid_at(path), self)) {
+            (void)maux_lock_release(lfd, rpath, self);
             return 0;
         }
         (void)cg_unlink(path);
         fd = open(path, O_RDWR | O_CREAT | O_EXCL, 0644);
         if (fd < 0) {
             int err = errno;
-            (void)cg_lock_release(lfd, rpath, self);
+            (void)maux_lock_release(lfd, rpath, self);
             errno = err;
             return err == EEXIST ? 0 : -1;
         }
         reclaimed = 1;
     }
-    if (cg_lease_write_pid(fd, self) != 0 ||
-        cg_lease_read_pid_at(path) != self) {
-        cg_lease_cleanup(fd, path, self);
-        (void)cg_lock_release(lfd, rpath, self);
+    if (maux_lease_write_pid(fd, self) != 0 ||
+        maux_lease_read_pid_at(path) != self) {
+        maux_lease_cleanup(fd, path, self);
+        (void)maux_lock_release(lfd, rpath, self);
         return -1;
     }
-    if (!cg_lock_release(lfd, rpath, self)) {
-        cg_lease_cleanup(fd, path, self);
+    if (!maux_lock_release(lfd, rpath, self)) {
+        maux_lease_cleanup(fd, path, self);
         return -1;
     }
     close(fd);
@@ -476,7 +375,7 @@ static int cg_lease_acquire(const char *path)
 static void cg_lease_release(const char *path)
 {
     int self = (int)getpid();
-    if (cg_lease_read_pid_at(path) == self)
+    if (maux_lease_read_pid_at(path) == self)
         (void)cg_unlink(path);
 }
 
@@ -486,26 +385,10 @@ static int port_acquire(void *ctx)
 {
     struct cogs_port *p = (struct cogs_port *)ctx;
     const char *path = p->lease ? p->lease : COGS_PORT_LEASE;
-    unsigned char i, v = 0;
     int lr;
 
-    /* Read-only presence test (Technical Reference): ID must read $A2,
-     * VERSION a steady value other than $00/$FF/$A2, STATUS not $FF. */
-    for (i = 0; i < 4; ++i) {
-        unsigned char now;
-        if (rd(p->slot, ID) != 0xA2) {
-            errno = ENODEV;
-            return -1;
-        }
-        now = rd(p->slot, VERSION);
-        if (i == 0)
-            v = now;
-        if (now != v || v == 0 || v == 0xFF || v == 0xA2 ||
-            rd(p->slot, STATUS) == 0xFF) {
-            errno = ENODEV;
-            return -1;
-        }
-    }
+    if (cg_presence(p->slot) != 0)
+        return -1;
     lr = cg_lease_acquire(path);
     if (lr <= 0) {
         if (lr == 0 || errno == EEXIST)
@@ -513,7 +396,6 @@ static int port_acquire(void *ctx)
         return -1;
     }
     p->clean = 0;
-    p->rx_stage = 0;
     p->rx_have = 0;
     p->rx_off = 0;
     p->rx_len = 0;
@@ -526,11 +408,6 @@ static void port_release(void *ctx)
     struct cogs_port *p = (struct cogs_port *)ctx;
     const char *path = p->lease ? p->lease : COGS_PORT_LEASE;
 
-    p->rx_stage = 0;
-    p->rx_have = 0;
-    p->rx_off = 0;
-    p->rx_len = 0;
-    p->rx_cap = 0;
     p->clean = 0;
     cg_lease_release(path);
 }
@@ -550,11 +427,11 @@ static int port_send(void *ctx, const unsigned char *frame, unsigned len)
         errno = EINVAL;
         return -1;
     }
-    if (!ops || !ops->tx_burst || !ops->status) {
+    if (!ops) {
         errno = ENODEV;
         return -1;
     }
-    if (p->rx_stage == 2 || (p->rx_stage == 1 && p->rx_have)) {
+    if (p->rx_have) {
         errno = EBUSY;          /* a resumable RX frame owns aq->buf */
         return -1;
     }
@@ -565,10 +442,6 @@ static int port_send(void *ctx, const unsigned char *frame, unsigned len)
             return -1;
         }
         p->clean = 1;
-        p->rx_stage = 0;
-        p->rx_have = 0;
-        p->rx_off = 0;
-        p->rx_len = 0;
     }
     if (!(ops->status() & ST_TX)) {
         errno = EBUSY;          /* the card never had room for a byte */
@@ -584,84 +457,67 @@ static int port_recv(void *ctx, unsigned char *payload, unsigned cap,
 {
     struct cogs_port *p = (struct cogs_port *)ctx;
     const struct cogs_slot_ops *ops = p->ops;
-    unsigned budget = COGS_RX_BUDGET;
-    int ret = 0;
+    unsigned char budget = COGS_RX_BUDGET;
 
-    if (!ops || !ops->rx_burst) {
+    if (!ops) {
         errno = ENODEV;
         return -1;
     }
     *len = 0;
-    if (p->rx_stage == 0) {
-        p->rx_have = 0;
+    if (p->rx_have == 0) {
         p->rx_off = 0;
         p->rx_len = 0;
         p->rx_cap = cap;
-        p->rx_stage = 1;
     }
-    while (budget > 0) {
-        if (p->rx_stage == 1) {
-            unsigned want = 3u - p->rx_have;
-            unsigned char got;
-            if (want > budget)
-                want = budget;
-            got = ops->rx_burst(&p->rx_hdr[p->rx_have], (unsigned char)want);
-            if (!got)
-                break;
-            p->rx_have += got;
-            budget -= got;
-            if (p->rx_have < 3u)
-                break;
-            p->rx_op = p->rx_hdr[0];
-            p->rx_len = (unsigned)p->rx_hdr[1] |
-                        ((unsigned)p->rx_hdr[2] << 8);
-            p->rx_off = 0;
-            p->rx_stage = 2;
-            if (p->rx_len == 0) {
-                *op = p->rx_op;
-                *len = 0;
-                p->rx_stage = 0;
-                ret = 1;
-                break;
-            }
-        }
-        if (p->rx_stage == 2) {
-            unsigned remain = p->rx_len - p->rx_off;
-            unsigned limit = p->rx_cap < cap ? p->rx_cap : cap;
-            unsigned take = remain < budget ? remain : budget;
-            unsigned char *dst;
-            unsigned char got;
-            if (!take)
-                break;
-            if (p->rx_off < limit) {
-                unsigned store = limit - p->rx_off;
-                if (take > store)
-                    take = store;
-                dst = payload + p->rx_off;
-                got = ops->rx_burst(dst, (unsigned char)take);
-            } else {
-                unsigned char discard[16];
-                if (take > sizeof discard)
-                    take = sizeof discard;
-                got = ops->rx_burst(discard, (unsigned char)take);
-            }
-            if (!got)
-                break;
-            p->rx_off += got;
-            budget -= got;
-            if (p->rx_off == p->rx_len) {
-                *op = p->rx_op;
-                *len = p->rx_len;
-                p->rx_stage = 0;
-                ret = 1;
-                break;
-            }
-            continue;
-        }
+    if (p->rx_have < 3u) {
+        unsigned char want = (unsigned char)(3u - p->rx_have);
+        unsigned char got;
+        if (want > budget)
+            want = budget;
+        got = ops->rx_burst(&p->rx_hdr[p->rx_have], want);
+        if (!got)
+            goto partial;
+        p->rx_have += got;
+        budget -= got;
+        if (p->rx_have < 3u)
+            goto partial;
+        p->rx_len = (unsigned)p->rx_hdr[1] |
+                    ((unsigned)p->rx_hdr[2] << 8);
+        p->rx_off = 0;
+        if (p->rx_len == 0)
+            goto complete;
     }
-    if (!ret)
-        *len = p->rx_len ? p->rx_len : p->rx_have;
-    return ret;
+    while (budget) {
+        unsigned remain = p->rx_len - p->rx_off;
+        unsigned limit = p->rx_cap < cap ? p->rx_cap : cap;
+        unsigned char take = remain < budget ? (unsigned char)remain : budget;
+        unsigned char got;
+        if (p->rx_off < limit) {
+            unsigned store = limit - p->rx_off;
+            if (take > store)
+                take = (unsigned char)store;
+            got = ops->rx_burst(payload + p->rx_off, take);
+        } else {
+            unsigned char discard[16];
+            if (take > sizeof discard)
+                take = (unsigned char)sizeof discard;
+            got = ops->rx_burst(discard, take);
+        }
+        if (!got)
+            break;
+        p->rx_off += got;
+        budget -= got;
+        if (p->rx_off == p->rx_len)
+            goto complete;
+    }
+partial:
+    *len = p->rx_len ? p->rx_len : p->rx_have;
+    return 0;
+complete:
+    *op = p->rx_hdr[0];
+    *len = p->rx_len;
+    p->rx_have = 0;
+    return 1;
 }
 
 /* Raw 32-bit 60 Hz ticks. Modes 1 (mouse VBL) and 2 (Mockingboard VIA) tick;
@@ -684,8 +540,6 @@ static unsigned long port_now(void *ctx)
 
 int cogs_port_bind(struct cogs_port *p, unsigned char slot)
 {
-    unsigned char i, v = 0;
-
     if (!p || slot < 1 || slot > 7) {
         errno = EINVAL;
         return -1;
@@ -693,27 +547,7 @@ int cogs_port_bind(struct cogs_port *p, unsigned char slot)
     p->slot = slot;
     p->clean = 0;
     p->ops = &slot_ops[slot];
-    p->rx_stage = 0;
-    p->rx_have = 0;
-    p->rx_off = 0;
-    p->rx_len = 0;
-    p->rx_cap = 0;
-    for (i = 0; i < 4; ++i) {
-        unsigned char now;
-        if (rd(slot, ID) != 0xA2) {
-            errno = ENODEV;
-            return -1;
-        }
-        now = rd(slot, VERSION);
-        if (i == 0)
-            v = now;
-        if (now != v || v == 0 || v == 0xFF || v == 0xA2 ||
-            rd(slot, STATUS) == 0xFF) {
-            errno = ENODEV;
-            return -1;
-        }
-    }
-    return 0;
+    return cg_presence(slot);
 }
 
 /* A2-1499: the one xport whose lifetime is the whole program. The port

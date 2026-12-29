@@ -125,10 +125,12 @@ def main():
                             os.path.join(TEST, "cogs_open_host_test.c")])
         run_unit(tmp, "cogs_port_host_test",
                  [os.path.join(COMMON, "cogs_port.c"),
+                  os.path.join(COMMON, "cogs_lease.c"),
                   os.path.join(TEST, "cogs_port_host_test.c")],
                  defs=("-DCOGS_PORT_HOST_TEST",))
         run_unit_sanitized(tmp, "cogs_port_host_test",
                            [os.path.join(COMMON, "cogs_port.c"),
+                            os.path.join(COMMON, "cogs_lease.c"),
                             os.path.join(TEST, "cogs_port_host_test.c")],
                            defs=("-DCOGS_PORT_HOST_TEST",))
         check_header_contract()

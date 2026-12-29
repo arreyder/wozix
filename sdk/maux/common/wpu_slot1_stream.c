@@ -23,6 +23,7 @@
 
 #include <wpu_slot1_stream.h>
 #include "wpu_gate.h"
+#include "cogs_lease.h"
 
 #ifndef WPU_S1_HOST_TEST
 /* Memory-mapped Slot-1 window: every STATUS/DATA access must reach the
@@ -116,7 +117,6 @@ static int s1_ctx_foreign(int owner_pid)
  * guest branch keeps the call results in .bss too so no live imaginary
  * register has to be saved across open/read/close. */
 #ifdef WPU_S1_HOST_TEST
-static char s1_pidbuf[16];
 static wpu_s1_test_hook_fn s1_test_hook;
 static void s1_test_phase(int phase)
 {
@@ -129,111 +129,8 @@ void wpu_s1_stream_set_test_hook(wpu_s1_test_hook_fn fn)
 }
 #define S1_TEST_PHASE(phase) s1_test_phase(phase)
 #else
-static char s1_pidbuf[8];
-static int s1_pidfd, s1_pidn;
 #define S1_TEST_PHASE(phase) ((void)0)
 #endif
-
-/* Read an owner pid from path: >0 pid, 0 for a present but empty file
- * (owner killed between create and pid write), -1 for an open/read/format
- * failure.  Existing leases/locks with -1 are CONTENTION, never stale. */
-static int s1_lease_read_pid_at(const char *path)
-{
-#ifdef WPU_S1_HOST_TEST
-    int fd = open(path, O_RDONLY);
-    ssize_t n;
-    int v = 0, i;
-    if (fd < 0)
-        return -1;
-    n = read(fd, s1_pidbuf, sizeof s1_pidbuf - 1);
-    close(fd);
-    if (n < 0)
-        return -1;
-    if (n == 0)
-        return 0;
-    s1_pidbuf[n] = '\0';
-    for (i = 0; s1_pidbuf[i] >= '0' && s1_pidbuf[i] <= '9'; i++)
-        v = v * 10 + (s1_pidbuf[i] - '0');
-    if (i == 0 || v == 0)
-        return -1;
-    return v;
-#else
-    int i;
-    unsigned char v = 0;
-    s1_pidfd = open(path, O_RDONLY);
-    if (s1_pidfd < 0)
-        return -1;
-    s1_pidn = (int)read(s1_pidfd, s1_pidbuf, sizeof s1_pidbuf - 1);
-    close(s1_pidfd);
-    if (s1_pidn < 0 || s1_pidn > 4)
-        return -1;
-    if (s1_pidn == 0)
-        return 0;
-    s1_pidbuf[s1_pidn] = '\0';
-    for (i = 0; i < 3; i++) {
-        unsigned char c = (unsigned char)s1_pidbuf[i];
-        if (c < '0' || c > '9')
-            break;
-        if (v > 25 || (v == 25 && (unsigned char)(c - '0') > 5))
-            return -1;
-        v = (unsigned char)(v * 10 + (unsigned char)(c - '0'));
-    }
-    if (i == 0 || v == 0)
-        return -1;
-    return (int)v;
-#endif
-}
-
-static int s1_lease_write_pid(int fd, int pid)
-{
-    int n = 0, i;
-#ifdef WPU_S1_HOST_TEST
-    int rn = 0;
-    if (pid <= 0)
-        pid = 1;
-    while (pid > 0 && rn < 8) {
-        s1_pidbuf[8 + rn] = (char)('0' + pid % 10);
-        pid /= 10;
-        rn++;
-    }
-    for (i = rn - 1; i >= 0; i--)
-        s1_pidbuf[n++] = s1_pidbuf[8 + i];
-#else
-    /* Guest pid is 1..255: at most three decimal digits. */
-    unsigned char p = (unsigned char)pid;
-    unsigned char d = 0;
-    if (p == 0)
-        p = 1;
-    if (p >= 200) {
-        s1_pidbuf[n++] = '2';
-        p = (unsigned char)(p - 200);
-    } else if (p >= 100) {
-        s1_pidbuf[n++] = '1';
-        p = (unsigned char)(p - 100);
-    }
-    if (p >= 80) {
-        d += 8;
-        p = (unsigned char)(p - 80);
-    }
-    if (p >= 40) {
-        d += 4;
-        p = (unsigned char)(p - 40);
-    }
-    if (p >= 20) {
-        d += 2;
-        p = (unsigned char)(p - 20);
-    }
-    if (p >= 10) {
-        d += 1;
-        p = (unsigned char)(p - 10);
-    }
-    if (n != 0 || d != 0)
-        s1_pidbuf[n++] = (char)('0' + d);
-    s1_pidbuf[n++] = (char)('0' + p);
-#endif
-    s1_pidbuf[n++] = '\n';
-    return write(fd, s1_pidbuf, (size_t)n) == n ? 0 : -1;
-}
 
 #ifdef WPU_S1_HOST_TEST
 static const char *s1_reclaim_path(char *buf, size_t cap)
@@ -271,8 +168,8 @@ static int s1_lock_acquire(const char *rpath, int self)
     for (round = 0; round < 4; round++) {
         int rfd = open(rpath, O_RDWR | O_CREAT | O_EXCL, 0644);
         if (rfd >= 0) {
-            if (s1_lease_write_pid(rfd, self) != 0 ||
-                s1_lease_read_pid_at(rpath) != self) {
+            if (maux_lease_write_pid(rfd, self) != 0 ||
+                maux_lease_read_pid_at(rpath) != self) {
                 close(rfd);
                 return -1;    /* path replaced under us: software route */
             }
@@ -281,34 +178,13 @@ static int s1_lock_acquire(const char *rpath, int self)
         if (errno != EEXIST)
             return -1;
         {
-            int existing = s1_lease_read_pid_at(rpath);
+            int existing = maux_lease_read_pid_at(rpath);
             if (existing == 0 || s1_pid_conflict(existing, self))
                 return 0;     /* empty/live/unreadable lock: CONTENTION (LEASE-07) */
         }
         (void)unlink(rpath);  /* orphaned dead/self lock: break */
     }
     return 0;
-}
-
-/* Close then unlink only if the path still records us: an orphan-lock
- * breaker with a stale read must not make us unlink its new lock.  Returns
- * true when we owned the lock and removed it. */
-static int s1_lock_release(int rfd, const char *rpath, int self)
-{
-    int owned;
-    close(rfd);
-    owned = s1_lease_read_pid_at(rpath) == self;
-    if (owned)
-        (void)unlink(rpath);
-    return owned;
-}
-
-/* Close a lease fd and unlink the path only if it still records us. */
-static void s1_lease_cleanup(int fd, int self)
-{
-    close(fd);
-    if (s1_lease_read_pid_at(S1_LEASE_PATH) == self)
-        (void)unlink(S1_LEASE_PATH);
 }
 
 static int s1_lease_acquire(int *fd_out)
@@ -332,11 +208,11 @@ static int s1_lease_acquire(int *fd_out)
     fd = open(S1_LEASE_PATH, O_RDWR | O_CREAT | O_EXCL, 0644);
     if (fd < 0) {
         if (errno != EEXIST) {
-            (void)s1_lock_release(lfd, rpath, self);
+            (void)maux_lock_release(lfd, rpath, self);
             return -1;
         }
-        if (s1_pid_conflict(s1_lease_read_pid_at(S1_LEASE_PATH), self)) {
-            (void)s1_lock_release(lfd, rpath, self);
+        if (s1_pid_conflict(maux_lease_read_pid_at(S1_LEASE_PATH), self)) {
+            (void)maux_lock_release(lfd, rpath, self);
             return 0;          /* unreadable/live owner: CONTENTION */
         }
         /* Stale lease: empty (owner killed between create and pid
@@ -348,23 +224,23 @@ static int s1_lease_acquire(int *fd_out)
         fd = open(S1_LEASE_PATH, O_RDWR | O_CREAT | O_EXCL, 0644);
         if (fd < 0) {
             int err = errno;
-            (void)s1_lock_release(lfd, rpath, self);
+            (void)maux_lock_release(lfd, rpath, self);
             return err == EEXIST ? 0 : -1;
         }
         reclaimed = 1;
     }
     S1_TEST_PHASE(WPU_S1_HOOK_AFTER_LEASE_CREATE);
-    if (s1_lease_write_pid(fd, self) != 0 ||
-        s1_lease_read_pid_at(S1_LEASE_PATH) != self) {
-        s1_lease_cleanup(fd, self);
-        (void)s1_lock_release(lfd, rpath, self);
+    if (maux_lease_write_pid(fd, self) != 0 ||
+        maux_lease_read_pid_at(S1_LEASE_PATH) != self) {
+        maux_lease_cleanup(fd, S1_LEASE_PATH, self);
+        (void)maux_lock_release(lfd, rpath, self);
         return -1;
     }
     /* Final lock-ownership verification and safe release: an orphan-lock
      * breaker must not let us return a lease without still holding the
      * reclaim lock, nor make us unlink another owner's lock on failure. */
-    if (!s1_lock_release(lfd, rpath, self)) {
-        s1_lease_cleanup(fd, self);
+    if (!maux_lock_release(lfd, rpath, self)) {
+        maux_lease_cleanup(fd, S1_LEASE_PATH, self);
         return -1;
     }
     *fd_out = fd;

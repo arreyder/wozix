@@ -153,7 +153,7 @@ $(BIN)/host/bench: $(BENCH_DEPS)
 MAUX_SDK := $(BUILD)/sdk/maux
 MAUX_HDRS := $(shell find sdk/maux/include -name '*.h')
 MAUX_SDK_SRC := $(wildcard sdk/maux/cc65/*.s sdk/maux/common/*.c sdk/maux/common/*.h) sdk/maux/cc65/maux.cfg $(MAUX_HDRS)
-MAUX_SDK_C := fileio osmaperrno fdstat fdops envinit getenv env proc spawn_alloc pid dir stat fs posixproc ptime tty getopt str strerror getline bankmem net net_raw net_txbuf regex fmemopen fnmatch libgen kstat poll pollfd nonblock fileno fcntl posixextra at net_udp net_listen net_ping net_resolve ksock tui stub_link stub_symlink stub_readlink stub_chown stub_sync stub_utime pwd grp pwd_parse vfs_sys slab pty resolve route mount cogs_async hwcap random prio wpu_offload wpu_svc wpu_slot1_stream wpu_rt offload tz
+MAUX_SDK_C := fileio osmaperrno fdstat fdops envinit getenv env proc spawn_alloc pid dir stat fs posixproc ptime tty getopt str strerror getline bankmem net net_raw net_txbuf regex fmemopen fnmatch libgen kstat poll pollfd nonblock fileno fcntl posixextra at net_udp net_listen net_ping net_resolve ksock tui stub_link stub_symlink stub_readlink stub_chown stub_sync stub_utime pwd grp pwd_parse vfs_sys slab pty resolve route mount cogs_async cogs_lease hwcap random prio wpu_offload wpu_svc wpu_slot1_stream wpu_rt offload tz
 # A2-1384: modules that need inline asm with operands (the CoGS port layer's
 # absolute DATA/STATUS accesses and its interrupt mask), so LLVM-MOS only --
 # cc65 would not compile them. cogsctl is LLVM-only for the same reason.
@@ -186,9 +186,10 @@ $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o $(MAUX_SDK)/crt0-lc.o &: $(MAUX_SDK_SRC
 	$(LLVM)/mos-common-clang $(MAUX_LLVM_CFLAGS) -c -o $(MAUX_SDK)/crt0-lc.o sdk/maux/llvm-mos/crt0-lc.S
 	rm -f $(MAUX_SDK)/libmaux.a.tmp
 	# A2-3718: wpu_slot1_stream's lease/liveness code stays -Oz so
-	# sha256sum keeps its soft-stack/heap room.
+	# sha256sum keeps its soft-stack/heap room. A2-4141: cogs_port and
+	# cogs_async join the -Oz set for the same flat $BF00 stack room gate.
 	for c in $(MAUX_SDK_C) $(MAUX_LLVM_ONLY_C); do \
-	  opt=""; { [ "$$c" = regex ] || [ "$$c" = tui ] || [ "$$c" = tz ] || [ "$$c" = wpu_slot1_stream ] || [ "$$c" = wpu_rt ]; } && opt="-Oz"; \
+	  opt=""; { [ "$$c" = regex ] || [ "$$c" = tui ] || [ "$$c" = tz ] || [ "$$c" = wpu_slot1_stream ] || [ "$$c" = wpu_rt ] || [ "$$c" = cogs_port ] || [ "$$c" = cogs_async ]; } && opt="-Oz"; \
 	  $(LLVM)/mos-common-clang $(MAUX_LLVM_CFLAGS) $$opt -ffunction-sections -fdata-sections -c -o $(MAUX_SDK)/llvm/$$c.o sdk/maux/common/$$c.c || exit 1; done
 	$(LLVM)/mos-common-clang $(MAUX_LLVM_CFLAGS) -Oz -ffunction-sections -fdata-sections -c -o $(MAUX_SDK)/llvm/rw.o sdk/maux/llvm-mos/rw.c
 	$(LLVM)/mos-common-clang $(MAUX_LLVM_CFLAGS) -Oz -ffunction-sections -fdata-sections -c -o $(MAUX_SDK)/llvm/ministdio.o sdk/maux/llvm-mos/ministdio.c
@@ -686,10 +687,10 @@ $(KSOCKCLI_BINS): $(BIN)/maux-llvm/%.bin: apps/maux/%.c $(MAUX_APP_HDRS) $(MAUX_
 # The engine is linked as LC copies (.lc.text at $D000) instead, and the flat
 # libmaux.a members are never pulled, so the process keeps its $BE00
 # headroom. Only callers that cannot afford the flat engine use these.
-COGS_LC_OBJS := $(MAUX_SDK)/lc/cogs_async.o $(MAUX_SDK)/lc/cogs_port.o $(MAUX_SDK)/lc/cogs_open.o
-$(COGS_LC_OBJS) &: sdk/maux/common/cogs_async.c sdk/maux/common/cogs_port.c sdk/maux/common/cogs_open.c sdk/maux/include/cogs.h sdk/maux/include/cogs_port.h $(LLVM_STAMP)
+COGS_LC_OBJS := $(MAUX_SDK)/lc/cogs_async.o $(MAUX_SDK)/lc/cogs_port.o $(MAUX_SDK)/lc/cogs_open.o $(MAUX_SDK)/lc/cogs_lease.o
+$(COGS_LC_OBJS) &: sdk/maux/common/cogs_async.c sdk/maux/common/cogs_port.c sdk/maux/common/cogs_open.c sdk/maux/common/cogs_lease.c sdk/maux/include/cogs.h sdk/maux/include/cogs_port.h $(LLVM_STAMP)
 	@mkdir -p $(@D)
-	for c in cogs_async cogs_port cogs_open; do \
+	for c in cogs_async cogs_port cogs_open cogs_lease; do \
 	  $(LLVM)/mos-common-clang $(MAUX_LLVM_CFLAGS) -Oz -DCOGS_LC -ffunction-sections -fdata-sections -c -o $(MAUX_SDK)/lc/$$c.o sdk/maux/common/$$c.c || exit 1; done
 
 # A2-1429: the workstation image's /bin/sha256sum is the sbase port (with the

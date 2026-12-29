@@ -28,6 +28,7 @@ $CC $SAN -std=c99 -Wall -Wextra -Wno-unused-function -g \
     -DPKG_WPU_HOST_TEST -DWPU_HOST_TEST -DWPU_S1_HOST_TEST \
     -o "$OUT/pkg_slot1_host_test" \
     apps/maux/pkg_slot1_host_test.c \
+    sdk/maux/common/cogs_lease.c \
     sdk/maux/common/wpu_slot1_stream.c \
     sdk/maux/common/offload.c
 "$OUT/pkg_slot1_host_test"
