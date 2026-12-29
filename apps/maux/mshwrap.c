@@ -23,6 +23,11 @@
  * relaying resumes -- the real msh never knows, its line state and
  * termios are untouched, and no child is left behind.
  *
+ * A2-4135: at timeout expiry the wrapper defers blanking when $C01A
+ * RDTEXT shows a graphics mode, or when /tmp/crtblank.inhibit exists
+ * (empty = manual inhibit; PID = live-process inhibit, stale/malformed
+ * files are removed).  SIGUSR1 resets the idle clock without a key.
+ *
  * 0 kernel bytes, 0 msh bytes: userland wrapper only.
  */
 #include <errno.h>
@@ -196,6 +201,48 @@ static int mw_passthrough(int argc, char **argv)
  * this the console ^C swept an empty fg set and killed nothing. */
 static volatile unsigned char mw_intr;
 static void mw_on_int(int sig) { (void)sig; mw_intr = 1; }
+
+/* A2-4135: remote scripts poke mshwrap with SIGUSR1 to reset the idle
+ * clock cleanly instead of racing the blanker spawn. */
+static volatile sig_atomic_t mw_keepalive;
+static void mw_on_usr1(int sig) { (void)sig; mw_keepalive = 1; }
+
+/* A2-4135: /tmp/crtblank.inhibit defers blanking while present.  An
+ * empty/whitespace file is a manual inhibit; a PID file is probed with
+ * kill(pid, 0) and stale (ESRCH) or malformed files are removed so a
+ * crashed process or junk file cannot disable phosphor protection
+ * forever.  Returns 1 to defer, 0 to proceed with blanking.  Only
+ * called at timeout expiry, so normal idle keeps 0% CPU overhead. */
+static int mw_blank_inhibited(void)
+{
+    char buf[32];
+    int fd, n = 0, pid = 0, r;
+
+    fd = open(CI_INHIBIT_PATH, O_RDONLY);
+    if (fd < 0)
+        return 0;
+    while (n < (int)sizeof buf) {
+        int w = (int)read(fd, buf + n, (unsigned)(sizeof buf - (unsigned)n));
+        if (w <= 0)
+            break;
+        n += w;
+    }
+    close(fd);
+    r = ci_parse_inhibit_pid(buf, (unsigned)n, &pid);
+    if (r == 0)
+        return 1;               /* manual inhibit */
+    if (r < 0) {
+        (void)unlink(CI_INHIBIT_PATH);
+        return 0;               /* malformed: never wedge protection */
+    }
+    if (kill((pid_t)pid, 0) == 0 || errno == EPERM)
+        return 1;
+    if (errno == ESRCH) {
+        (void)unlink(CI_INHIBIT_PATH);
+        return 0;               /* stale PID: let the saver run */
+    }
+    return 1;                   /* unexpected probe error: stay safe */
+}
 
 /* A2-1616: LOGIN_REQUIRED=YES sends the bare console to login instead of
  * the unauthenticated msh$.  One exec, so the console fds pass through and
@@ -442,13 +489,18 @@ int main(int argc, char **argv)
         fg[1] = (unsigned char)getpid();
         (void)maux_syscall(17, fg);      /* console's fg job: this wrapper */
         signal(SIGINT, mw_on_int);
+        signal(SIGUSR1, mw_on_usr1);
     }
     for (;;) {
         struct pollfd pfd[2];
-        unsigned long now = mw_now();
+        unsigned long now;
         unsigned long deadline = 0;
         int r;
 
+        if (mw_keepalive) {              /* A2-4135: reset idle clock */
+            mw_keepalive = 0;
+            last_key = mw_now();
+        }
         if (mw_intr) {                   /* console ^C: relay it to the pair */
             mw_intr = 0;
             if (pend_len < MW_PEND_MAX)
@@ -456,6 +508,7 @@ int main(int argc, char **argv)
             last_key = mw_now();
             at_prompt = 0;
         }
+        now = mw_now();
         if (mw_pend_flush(master, pend, &pend_len) < 0)
             break;
         /* Reap-check without blocking; a dead shell ends the relay. */
@@ -468,6 +521,13 @@ int main(int argc, char **argv)
 
         if (at_prompt && now && last_key) {
             if (ci_expired(timeout_s, last_key, now)) {
+                /* A2-4135: never cover a graphics display, and honor the
+                 * inhibit file; both checks run only at timeout expiry. */
+                if (ci_is_graphics_mode(*(volatile unsigned char *)0xC01Au) ||
+                    mw_blank_inhibited()) {
+                    last_key = mw_now();
+                    continue;
+                }
                 /* Idle at a clean prompt: blank now.  The saver owns
                  * the console until the wake key; then redraw the
                  * prompt (the real msh is still blocked reading its

@@ -9,7 +9,8 @@
  * bounds (80x24 and degenerate geometries: the last cell of a row and the
  * last row are never touched, so no autowrap and no scroll), the console
  * byte sequences (clear/move/MouseText glyph/HH:MM) and the small-buffer
- * refusals.  Exit 0 iff every check passes.
+ * refusals, plus the A2-4135 --inhibit/--allow/--status CLI actions with
+ * the existing flags untouched.  Exit 0 iff every check passes.
  */
 #include <stdio.h>
 #include <string.h>
@@ -61,9 +62,14 @@ static void test_parse(void)
     const char *bad[] = { "-z" };
     const char *bad2[] = { "--bogus" };
     const char *pos[] = { "foo" };
+    const char *inh[] = { "--inhibit" };
+    const char *alw[] = { "--allow" };
+    const char *sta[] = { "--status" };
+    const char *mix[] = { "--inhibit", "-n", "-m", "-c", "-t", "5" };
 
     check(parse(0, NULL, &c) == 0 && c.timeout == CB_DEFAULT_TIMEOUT &&
-          !c.immediate && c.flags == CB_BLANK, "defaults: 300 s, blank, no -n");
+          !c.immediate && c.flags == CB_BLANK && c.action == CB_ACT_RUN,
+          "defaults: 300 s, blank, no -n, run action");
     check(parse(2, t10, &c) == 0 && c.timeout == 10, "-t 10");
     check(parse(2, tmax, &c) == 0 && c.timeout == CB_MAX_TIMEOUT, "-t 86400");
     check(parse(2, tover, &c) == -1, "-t 86401 rejected");
@@ -81,6 +87,16 @@ static void test_parse(void)
     check(parse(1, help, &c) == -2 && parse(1, help2, &c) == -2, "-h/--help -> usage");
     check(parse(1, bad, &c) == -1 && parse(1, bad2, &c) == -1 && parse(1, pos, &c) == -1,
           "unknown option and positional rejected");
+    check(parse(1, inh, &c) == 0 && c.action == CB_ACT_INHIBIT &&
+          c.timeout == CB_DEFAULT_TIMEOUT && !c.immediate && c.flags == CB_BLANK,
+          "--inhibit action, other defaults intact");
+    check(parse(1, alw, &c) == 0 && c.action == CB_ACT_ALLOW,
+          "--allow action");
+    check(parse(1, sta, &c) == 0 && c.action == CB_ACT_STATUS,
+          "--status action");
+    check(parse(6, mix, &c) == 0 && c.action == CB_ACT_INHIBIT &&
+          c.immediate && c.flags == (CB_GLYPH | CB_CLOCK) && c.timeout == 5,
+          "--inhibit combines with existing flags");
 }
 
 static void test_seconds(void)

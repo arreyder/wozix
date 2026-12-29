@@ -2,6 +2,7 @@
  * P2-CRT-SCREENSAVER).
  *
  *   crtblank [-n] [-t seconds] [-m|--mousetext] [-c|--clock]
+ *   crtblank --inhibit | --allow | --status
  *
  * Waits for console input with maux_poll() tick-slept deadlines (no busy
  * spin, no CPU while idle), then protects the phosphor: the default mode
@@ -16,6 +17,9 @@
  *
  * -n starts the saver immediately (deterministic scripted runs, e.g. the
  * MAME smoke) and prints "crtblank: awake" after the wake.
+ * --inhibit writes the empty manual inhibit file /tmp/crtblank.inhibit;
+ * --allow removes it; --status reports inhibited (manual or live PID) or
+ * active (A2-4135).
  *
  * The maux console documents ESC[2J, ESC[H and ESC[r;cH only: there is no
  * cursor hide/show and no save/restore, so "restore" is clear+home.  The
@@ -25,6 +29,7 @@
  * SYS_TTYMODE; the direct kernel's console is pollable per A2-885).
  */
 #include <errno.h>
+#include <fcntl.h>
 #include <kstat.h>
 #include <maux.h>
 #include <poll.h>
@@ -34,6 +39,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "crtidle_core.h"
 #include "crtblank_core.h"
 
 #define CB_STDIN  0
@@ -79,10 +85,14 @@ static void cb_usage(int fd)
 {
     cb_write_str(fd,
         "usage: crtblank [-n] [-t seconds] [-m|--mousetext] [-c|--clock]\n"
+        "       crtblank --inhibit | --allow | --status\n"
         "  -t SECONDS  idle time before the saver starts (default 300, 1..86400)\n"
         "  -n          start the saver at once (test mode; wake on a key)\n"
         "  -m          MouseText mode: a moving Apple glyph ($40 $41)\n"
         "  -c          clock mode: a moving HH:MM clock\n"
+        "  --inhibit   create /tmp/crtblank.inhibit (manual inhibit)\n"
+        "  --allow     remove /tmp/crtblank.inhibit\n"
+        "  --status    report inhibited or active\n"
         "  -h          this help\n"
         "Any key (or Shift/Open-Apple/Closed-Apple) wakes; the screen is\n"
         "cleared and the terminal restored.\n");
@@ -104,6 +114,40 @@ static unsigned long cb_clock_secs(void)
     if (t != (time_t)-1)
         return (unsigned long)t;
     return cb_now() / 60UL;
+}
+
+/* A2-4135: one-shot inhibit file actions. */
+static int cb_inhibit_write(void)
+{
+    int fd = open(CB_INHIBIT_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+
+    if (fd < 0)
+        return -1;
+    close(fd);
+    return 0;
+}
+
+static int cb_inhibit_active(void)
+{
+    char buf[32];
+    int fd, n = 0, pid = 0, r;
+
+    fd = open(CB_INHIBIT_PATH, O_RDONLY);
+    if (fd < 0)
+        return 0;
+    while (n < (int)sizeof buf) {
+        int w = (int)read(fd, buf + n, (unsigned)(sizeof buf - (unsigned)n));
+        if (w <= 0)
+            break;
+        n += w;
+    }
+    close(fd);
+    r = ci_parse_inhibit_pid(buf, (unsigned)n, &pid);
+    if (r == 0)
+        return 1;               /* manual inhibit */
+    if (r < 0)
+        return 0;               /* malformed -> active */
+    return kill((pid_t)pid, 0) == 0 || errno == EPERM;
 }
 
 /* Enhanced //e modifier-key inputs (PB0/PB1/PB2, read-only; reading
@@ -290,6 +334,24 @@ int main(int argc, char **argv)
     if (rc != 0) {
         cb_usage(CB_STDERR);
         return 2;
+    }
+
+    if (cfg.action != CB_ACT_RUN) {
+        if (cfg.action == CB_ACT_INHIBIT) {
+            if (cb_inhibit_write() < 0)
+                return 1;
+            cb_write_str(CB_STDOUT, "crtblank: inhibited\n");
+            return 0;
+        }
+        if (cfg.action == CB_ACT_ALLOW) {
+            if (unlink(CB_INHIBIT_PATH) < 0 && errno != ENOENT)
+                return 1;
+            cb_write_str(CB_STDOUT, "crtblank: allowed\n");
+            return 0;
+        }
+        cb_write_str(CB_STDOUT, cb_inhibit_active()
+                     ? "crtblank: inhibited\n" : "crtblank: active\n");
+        return 0;
     }
 
     if (maux_ttygeo(CB_STDIN, &geo) == 0 && geo.cols && geo.rows) {

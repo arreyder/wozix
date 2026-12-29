@@ -11,8 +11,9 @@
  * high-bit guest text, EOF-terminated value), the local-console gate
  * (console device bytes $80-$83 only; serial $85 and PTY $86-$8D are
  * bypassed, as are pipes/files/sockets), and the idle deadline
- * (expiry, poll budget, tick wrap, disabled-is-never-due).  Exit 0 iff
- * every check passes.
+ * (expiry, poll budget, tick wrap, disabled-is-never-due), the $C01A
+ * graphics-mode bit-7 guard (floating bus ignored), and the inhibit-file
+ * PID parser (A2-4135).  Exit 0 iff every check passes.
  */
 #include <stdio.h>
 #include <string.h>
@@ -200,6 +201,55 @@ static void test_should_blank(void)
     check(!ci_should_blank(300, 0x80, base, now), "not yet idle enough");
 }
 
+/* A2-4135: Apple //e $C01A RDTEXT bit 7 = 1 in text, 0 in every graphics
+ * mode.  Bits 0..6 are the floating bus and must be ignored. */
+static void test_graphics_mode(void)
+{
+    check(ci_is_graphics_mode(0x00) == 1, "RDTEXT $00 (Lo-Res) is graphics");
+    check(ci_is_graphics_mode(0x20) == 1, "RDTEXT $20 (high bits floating) is graphics");
+    check(ci_is_graphics_mode(0x7F) == 1, "RDTEXT $7F (all low bits set) is graphics");
+    check(ci_is_graphics_mode(0x80) == 0, "RDTEXT $80 is text");
+    check(ci_is_graphics_mode(0xA0) == 0, "RDTEXT $A0 (floating bits) is text");
+    check(ci_is_graphics_mode(0xFF) == 0, "RDTEXT $FF is text");
+}
+
+/* A2-4135: /tmp/crtblank.inhibit parser.  0 = manual inhibit
+ * (empty/whitespace), 1 = PID-scoped inhibit 1..32767, -1 = malformed. */
+static void test_inhibit_pid(void)
+{
+    int pid = 999;
+    static const char no_nul[3] = { '4', '2', '\n' };
+
+    check(ci_parse_inhibit_pid("", 0, &pid) == 0 && pid == 0,
+          "inhibit: empty -> manual (0)");
+    check(ci_parse_inhibit_pid(" \t\r\n", 4, &pid) == 0 && pid == 0,
+          "inhibit: whitespace-only -> manual (0)");
+    check(ci_parse_inhibit_pid("42\n", 3, &pid) == 1 && pid == 42,
+          "inhibit: 42 with newline -> PID 42");
+    check(ci_parse_inhibit_pid("12345", 5, &pid) == 1 && pid == 12345,
+          "inhibit: 12345 -> PID 12345");
+    check(ci_parse_inhibit_pid("32767\n", 6, &pid) == 1 && pid == 32767,
+          "inhibit: max PID 32767");
+    check(ci_parse_inhibit_pid(" 42\r\n", 5, &pid) == 1 && pid == 42,
+          "inhibit: surrounding whitespace accepted");
+    check(ci_parse_inhibit_pid(no_nul, 3, &pid) == 1 && pid == 42,
+          "inhibit: explicit length without NUL");
+    check(ci_parse_inhibit_pid("0", 1, &pid) == -1,
+          "inhibit: 0 is not a valid PID");
+    check(ci_parse_inhibit_pid("-1", 2, &pid) == -1,
+          "inhibit: negative is malformed");
+    check(ci_parse_inhibit_pid("99999", 5, &pid) == -1,
+          "inhibit: out-of-range PID is malformed");
+    check(ci_parse_inhibit_pid("32768", 5, &pid) == -1,
+          "inhibit: 32768 rejected");
+    check(ci_parse_inhibit_pid("abc", 3, &pid) == -1,
+          "inhibit: junk is malformed");
+    check(ci_parse_inhibit_pid("12x\n", 4, &pid) == -1,
+          "inhibit: trailing junk is malformed");
+    check(ci_parse_inhibit_pid(NULL, 0, &pid) == -1, "inhibit: NULL buffer");
+    check(ci_parse_inhibit_pid("42", 2, NULL) == -1, "inhibit: NULL out");
+}
+
 static void test_prompt(void)
 {
     check(ci_tail_is_prompt("abc msh$ ", 9, "msh$ "), "tail ends with prompt");
@@ -277,6 +327,8 @@ int main(void)
     test_deadline();
     test_poll_ms();
     test_should_blank();
+    test_graphics_mode();
+    test_inhibit_pid();
     printf("crtidle_host_test: %d checks, %d failures\n", checks, fails);
     return fails ? 1 : 0;
 }

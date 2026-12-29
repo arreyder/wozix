@@ -31,6 +31,56 @@
 #define CI_FDST_CON0 0x80
 #define CI_FDST_CON3 0x83
 
+/* ---- graphics-mode guard and inhibit file (A2-4135) -------------------- */
+
+#define CI_INHIBIT_PATH "/tmp/crtblank.inhibit"
+
+/* Apple //e $C01A RDTEXT: bit 7 is 1 in text mode and 0 in every
+ * graphics mode (Lo-Res, Double Lo-Res, HGR, DHGR).  Bits 0..6 are
+ * the floating bus and must be ignored. */
+static int ci_is_graphics_mode(uint8_t rdtext_byte)
+{
+    return (rdtext_byte & 0x80u) == 0u;
+}
+
+/* Parse /tmp/crtblank.inhibit contents (explicit length, no NUL needed).
+ * Returns 0 for an empty/whitespace-only file (manual inhibit; *pid_out
+ * 0), 1 for a valid decimal PID 1..32767 with optional surrounding
+ * whitespace (*pid_out set), and -1 for malformed content (so a junk
+ * file cannot silently wedge phosphor protection forever). */
+static int ci_parse_inhibit_pid(const char *buf, unsigned len, int *pid_out)
+{
+    unsigned i = 0;
+    int pid = 0, digits = 0;
+
+    if (pid_out)
+        *pid_out = 0;
+    if (!buf || !pid_out)
+        return -1;
+    while (i < len && (buf[i] == ' ' || buf[i] == '\t' ||
+                       buf[i] == '\r' || buf[i] == '\n'))
+        ++i;
+    if (i == len)
+        return 0;
+    while (i < len && buf[i] >= '0' && buf[i] <= '9') {
+        int d = buf[i] - '0';
+        if (pid > 32767 / 10 || (pid == 32767 / 10 && d > 32767 % 10))
+            return -1;
+        pid = pid * 10 + d;
+        ++digits;
+        ++i;
+    }
+    if (!digits || pid < 1)
+        return -1;
+    while (i < len) {
+        char c = buf[i++];
+        if (c != ' ' && c != '\t' && c != '\r' && c != '\n')
+            return -1;
+    }
+    *pid_out = pid;
+    return 1;
+}
+
 /* ---- value parsing ----------------------------------------------------- */
 
 /* "SECONDS" as digits only (leading zeros allowed).  0 is valid and means

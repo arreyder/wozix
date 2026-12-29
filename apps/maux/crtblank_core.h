@@ -28,16 +28,24 @@
 #define CB_GLYPH_LEN       2           /* $40 $41 */
 #define CB_CLOCK_LEN       5           /* HH:MM */
 #define CB_GLYPH_CLOCK_LEN 8           /* glyph, space, clock */
+#define CB_INHIBIT_PATH    "/tmp/crtblank.inhibit"
 
 /* Saver modes: the default (0) is a clean blank; glyph and clock combine. */
 #define CB_BLANK 0
 #define CB_GLYPH 1
 #define CB_CLOCK 2
 
+/* One-shot CLI actions (A2-4135); CB_ACT_RUN runs the saver. */
+#define CB_ACT_RUN     0
+#define CB_ACT_INHIBIT 1
+#define CB_ACT_ALLOW   2
+#define CB_ACT_STATUS  3
+
 struct cb_cfg {
     unsigned long timeout;   /* idle seconds before the saver starts */
     int immediate;           /* -n: start the saver at once */
     int flags;               /* CB_GLYPH | CB_CLOCK; 0 = blank */
+    int action;              /* CB_ACT_*: run saver or one-shot flag */
 };
 
 /* The saver anchor: a width-cell window that walks each row left to right
@@ -97,12 +105,25 @@ static int cb_parse(int argc, char **argv, struct cb_cfg *cfg)
     cfg->timeout = CB_DEFAULT_TIMEOUT;
     cfg->immediate = 0;
     cfg->flags = 0;
+    cfg->action = CB_ACT_RUN;
 
     for (i = 1; i < argc; ++i) {
         const char *a = argv[i];
 
         if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0)
             return -2;
+        if (strcmp(a, "--inhibit") == 0) {
+            cfg->action = CB_ACT_INHIBIT;
+            continue;
+        }
+        if (strcmp(a, "--allow") == 0) {
+            cfg->action = CB_ACT_ALLOW;
+            continue;
+        }
+        if (strcmp(a, "--status") == 0) {
+            cfg->action = CB_ACT_STATUS;
+            continue;
+        }
         if (strcmp(a, "-n") == 0) {
             cfg->immediate = 1;
             continue;
