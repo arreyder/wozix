@@ -171,7 +171,10 @@ def direct_glue(direct):
     bulk = (obj / "bulkio.lc").read_bytes()
     if len(stage) != bulk_end - start or stage[bulk_start - start:] != bulk.ljust(bulk_size, b"\0"):
         raise ValueError("staged bulk I/O page differs from the linked binary")
-    scratch = int(re.search(r"^al ([0-9A-F]{6}) \.pages$", (obj / "bulkio.lbl").read_text(), re.M)[1], 16)
+    # Old bulkio kept its count scratch as a .byte after the code (.pages);
+    # current bulkio holds it in ZP (BULK_PAGES), so the whole page is code.
+    pages = re.search(r"^al ([0-9A-F]{6}) \.pages$", (obj / "bulkio.lbl").read_text(), re.M)
+    scratch = int(pages[1], 16) if pages else bulk_start + len(bulk)
     result.append(summarize("LC bulk I/O", (bulk_start, bulk_end),
                             [(bulk_start, scratch - bulk_start, "code"),
                              (scratch, bulk_start + len(bulk) - scratch, "static_ram")], banked=True))
