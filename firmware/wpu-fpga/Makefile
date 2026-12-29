@@ -139,6 +139,7 @@ RTL_GEN    := test/gen_rtl_vectors.c
 MOS_MAUX   := ../../sdk/maux/bin/mos-maux-clang
 A2EMU65    ?= $(shell command -v a2emu65 2>/dev/null)
 
+.PHONY: raster-check raster-synth
 .PHONY: all test test-asan bench rtl-check tap-gate flight-recorder-gate flight-recorder-synth flight-recorder-pnr synth-gate par-gate parity-gate synth-gowin coproc-check coproc-pnr gh18-closeout fullcard-timing clean multired-check chain-check chained-workload-check wc-crc-check
 
 all: test
@@ -1175,3 +1176,41 @@ build/test_flight_recorder_asan: $(FLIGHT_SRC) $(FLIGHT_HDR) $(TAP_SRC) \
 
 clean:
 	rm -rf build
+
+# A2-4116 (GitHub #69) Slot-4 wireframe rasterizer Slice 1 (NON-DEPLOYABLE,
+# simulation first): C reference (plain + ASan/UBSan) generates the command
+# program + golden frames, iverilog runs rtl/tb_a2fpga_raster.v, and every
+# pixel of every dumped frame is compared; verilator lint; PPM + SHA-256.
+RASTER_RTL := rtl/a2fpga_raster.v
+RASTER_TB  := rtl/tb_a2fpga_raster.v
+RASTER_REF := test/raster_ref.c
+raster-check: $(RASTER_RTL) $(RASTER_TB) $(RASTER_REF)
+	@command -v iverilog >/dev/null 2>&1 || { echo "raster-check: iverilog not installed (required)" >&2; exit 2; }
+	mkdir -p build/raster
+	$(CC) $(CFLAGS) -Wno-unused-function -o build/raster/raster_ref $(RASTER_REF)
+	$(CC) $(ASAN_CFLAGS) -Wno-unused-function -o build/raster/raster_ref_asan $(RASTER_REF)
+	./build/raster/raster_ref_asan gen build/raster/prog_asan.hex build/raster/ref_asan.txt
+	./build/raster/raster_ref gen build/raster/prog.hex build/raster/ref.txt
+	cmp build/raster/prog.hex build/raster/prog_asan.hex
+	cmp build/raster/ref.txt build/raster/ref_asan.txt
+	iverilog -g2005 -o build/raster/tb.vvp $(RASTER_RTL) $(RASTER_TB)
+	vvp -n build/raster/tb.vvp +prog=build/raster/prog.hex +dump=build/raster/rtl.txt | tee build/raster/tb.log | grep -v WARNING
+	grep -q "TB_RASTER PASS" build/raster/tb.log
+	./build/raster/raster_ref_asan cmp build/raster/ref.txt build/raster/rtl.txt build/raster/frame
+	sha256sum build/raster/frame0.ppm build/raster/frame1.ppm build/raster/frame2.ppm
+	@if command -v verilator >/dev/null 2>&1; then \
+	  verilator --lint-only -Wall $(RASTER_RTL) && echo "raster-check: verilator lint OK"; \
+	else echo "raster-check: optional verilator lint not run (verilator absent)"; fi
+	@echo "raster-check: PASS"
+
+# Standalone Yosys GW2A stat gate: <= 2 BSRAM, 0 DSP.  Standalone counts do
+# NOT prove an integrated HDMI + MB4 + tap + rasterizer fit (Slice 2 gate).
+raster-synth: $(RASTER_RTL)
+	@command -v yosys >/dev/null 2>&1 || { echo "raster-synth: yosys not installed -- skipped"; exit 0; }
+	mkdir -p build/raster
+	yosys -p "read_verilog $(RASTER_RTL); synth_gowin -top a2fpga_raster -family gw2a; stat" > build/raster/yosys.log 2>&1
+	@awk '/^3\. Printing statistics/{f=1} f' build/raster/yosys.log | grep -E "^ +(Number of cells|ALU|DFF|LUT|MUX2|DPB|SDPB|DPX9B|SDPX9B|MULT|DSP)"
+	@b=$$(awk '/^3\. Printing statistics/{f=1} f && $$1 ~ /^(DPB|SDPB|DPX9B|SDPX9B|SP|SPX9)$$/ {n+=$$2} END{print n+0}' build/raster/yosys.log); \
+	 d=$$(awk '/^3\. Printing statistics/{f=1} f && $$1 ~ /^(MULT|MULTALU|MULTADDALU|ALU54D|PADD)/ {n+=$$2} END{print n+0}' build/raster/yosys.log); \
+	 echo "raster-synth: bsram=$$b dsp=$$d (standalone; not an integrated-fit proof)"; \
+	 test $$b -le 2 && test $$d -eq 0
