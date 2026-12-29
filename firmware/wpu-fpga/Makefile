@@ -65,6 +65,7 @@ COP_RING9_SEEDS  ?= 8
 FR_SEEDS   ?= 3
 YOSYS   ?= $(shell command -v yosys 2>/dev/null)
 NEXTPNR ?= $(shell command -v nextpnr-himbaechel-gowin 2>/dev/null)
+VERILATOR ?= $(shell command -v verilator 2>/dev/null)
 
 # A2-1872 (GitHub #18 Phase 3) 65C02 guest CLI + live-bus drain parity.
 TAPCTL_SRC  := guest/a2tapctl.c
@@ -199,7 +200,11 @@ test: build/test_plain build/test_bridge build/test_fuzz build/a2trace \
 	sh test/run_rtl_tb.sh --selftest
 	python3 -I -B test/check-probe-labels.py
 	sh test/check-fullcard-timing.sh --selftest
-	$(MAKE) --no-print-directory coproc-shim-check
+	@if [ -n "$(VERILATOR)" ]; then \
+	  $(MAKE) --no-print-directory coproc-shim-check; \
+	else \
+	  echo "coproc-shim-check: optional Verilator lint/TB not run (verilator absent; explicit target requires it)"; \
+	fi
 	sh test/run_cli_e2e.sh ./build/a2trace build/cli
 
 test-asan: build/test_asan build/test_bridge_asan build/test_fuzz_asan \
@@ -400,6 +405,10 @@ coproc-raster-pnr:
 # A2-4182 (PR #199 rework): Verilator lint + stub-interface timing sim
 # for a2n20v2_coproc_shim.sv (phi0_posedge read launch; phi0_negedge
 # write-data capture/passive snoop; 0-cycle ENABLE_RASTER=0 overlay bypass).
+# The explicit target is fail-closed when verilator is absent; `make test`
+# invokes it only when $(VERILATOR) is found, matching the existing optional
+# verilator-lint policy in rtl-check/raster-check so portable CI images (which
+# intentionally omit optional verilator) still run the baseline test suite.
 COPROC_SHIM_RTL := rtl/a2fpga_passive_tap.v rtl/a2fpga_tap_mmio.v \
                    rtl/a2fpga_proactive.v rtl/a2fpga_raster.v \
                    rtl/a2fpga_hdmi_overlay.v rtl/a2fpga_coproc_top.v
@@ -410,10 +419,10 @@ COPROC_SHIM_VFLAGS := -Wall -Wno-DECLFILENAME -Wno-PINMISSING \
                       -Wno-PINCONNECTEMPTY -Wno-UNDRIVEN
 
 coproc-shim-check: $(COPROC_SHIM_RTL) $(COPROC_SHIM_STUB) $(COPROC_SHIM_SRC) $(COPROC_SHIM_TB)
-	@command -v verilator >/dev/null 2>&1 || { echo "coproc-shim-check: verilator not installed (required)" >&2; exit 2; }
+	@[ -n "$(VERILATOR)" ] || { echo "coproc-shim-check: verilator not installed (required)" >&2; exit 2; }
 	mkdir -p build/shim
-	verilator --lint-only $(COPROC_SHIM_VFLAGS) --top-module a2n20v2_coproc_shim $(COPROC_SHIM_STUB) $(COPROC_SHIM_RTL) $(COPROC_SHIM_SRC) --Mdir build/shim/lint
-	verilator --binary --timing --timescale 1ns/1ps $(COPROC_SHIM_VFLAGS) --top-module tb_a2n20v2_coproc_shim $(COPROC_SHIM_STUB) $(COPROC_SHIM_RTL) $(COPROC_SHIM_SRC) $(COPROC_SHIM_TB) --Mdir build/shim/sim -o tb_a2n20v2_coproc_shim
+	"$(VERILATOR)" --lint-only $(COPROC_SHIM_VFLAGS) --top-module a2n20v2_coproc_shim $(COPROC_SHIM_STUB) $(COPROC_SHIM_RTL) $(COPROC_SHIM_SRC) --Mdir build/shim/lint
+	"$(VERILATOR)" --binary --timing --timescale 1ns/1ps $(COPROC_SHIM_VFLAGS) --top-module tb_a2n20v2_coproc_shim $(COPROC_SHIM_STUB) $(COPROC_SHIM_RTL) $(COPROC_SHIM_SRC) $(COPROC_SHIM_TB) --Mdir build/shim/sim -o tb_a2n20v2_coproc_shim
 	./build/shim/sim/tb_a2n20v2_coproc_shim | tee build/shim/sim.log
 	grep -q "TB_COPROC_SHIM PASS" build/shim/sim.log
 	@echo "coproc-shim-check: PASS (Verilator lint + stub-interface phi0_negedge write/snoop, phi0_posedge read launch, 0-cycle bypass)"
@@ -424,7 +433,7 @@ coproc-shim-check: $(COPROC_SHIM_RTL) $(COPROC_SHIM_STUB) $(COPROC_SHIM_SRC) $(C
 # Yosys GW2A synth 0 BSRAM/0 DSP.
 hdmi-overlay-check: $(RASTER_RTL) $(RASTER_REF) rtl/a2fpga_hdmi_overlay.v rtl/tb_a2fpga_hdmi_overlay.v coproc-shim-check
 	@command -v iverilog >/dev/null 2>&1 || { echo "hdmi-overlay-check: iverilog not installed (required)" >&2; exit 2; }
-	@command -v verilator >/dev/null 2>&1 || { echo "hdmi-overlay-check: verilator not installed (required)" >&2; exit 2; }
+	@[ -n "$(VERILATOR)" ] || { echo "hdmi-overlay-check: verilator not installed (required)" >&2; exit 2; }
 	@command -v yosys >/dev/null 2>&1 || { echo "hdmi-overlay-check: yosys not installed (required)" >&2; exit 2; }
 	mkdir -p build/raster
 	$(CC) $(CFLAGS) -Wno-unused-function -o build/raster/raster_ref $(RASTER_REF)
@@ -433,8 +442,8 @@ hdmi-overlay-check: $(RASTER_RTL) $(RASTER_REF) rtl/a2fpga_hdmi_overlay.v rtl/tb
 	vvp -n build/raster/a2-4176_hdmi.vvp +prog=build/raster/a2-4176_prog.hex +dump=build/raster/a2-4176_hdmi_dump.txt | tee build/raster/a2-4176_hdmi.log | grep -v WARNING
 	grep -q "TB_HDMI_OVERLAY PASS" build/raster/a2-4176_hdmi.log
 	./build/raster/raster_ref cmp build/raster/a2-4176_ref.txt build/raster/a2-4176_hdmi_dump.txt build/raster/a2-4176_hdmi_frame
-	verilator --lint-only -Wall rtl/a2fpga_hdmi_overlay.v
-	verilator --lint-only -Wall -GSRC_W=160 -GSRC_H=96 rtl/a2fpga_hdmi_overlay.v
+	"$(VERILATOR)" --lint-only -Wall rtl/a2fpga_hdmi_overlay.v
+	"$(VERILATOR)" --lint-only -Wall -GSRC_W=160 -GSRC_H=96 rtl/a2fpga_hdmi_overlay.v
 	yosys -Q -p "read_verilog rtl/a2fpga_hdmi_overlay.v; synth_gowin -family gw2a -top a2fpga_hdmi_overlay; stat" > build/raster/a2-4176_overlay_synth.log 2>&1
 	@b=$$(awk '/^3\. Printing statistics/{f=1} f && $$1 ~ /^(DPB|SDPB|DPX9B|SDPX9B|SP|SPX9)$$/ {n+=$$2} END{print n+0}' build/raster/a2-4176_overlay_synth.log); 	 d=$$(awk '/^3\. Printing statistics/{f=1} f && $$1 ~ /^(MULT|MULTALU|MULTADDALU|ALU54D|PADD)$$/ {n+=$$2} END{print n+0}' build/raster/a2-4176_overlay_synth.log); 	 l=$$(awk '/^3\. Printing statistics/{f=1} f && $$1 ~ /^LUT[1-4]$$/ {n+=$$2} END{print n+0}' build/raster/a2-4176_overlay_synth.log); 	 echo "hdmi-overlay-check: yosys bsram=$$b dsp=$$d lut=$$l"; 	 test "$$l" -gt 0 && test "$$b" -eq 0 && test "$$d" -eq 0
 	@echo "hdmi-overlay-check: PASS (46,080/46,080 HDMI pixels, palette/bypass/160x96, tap+proactive+MB4 coexistence, 0 BSRAM/0 DSP)"
