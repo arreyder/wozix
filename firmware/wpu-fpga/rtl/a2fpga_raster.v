@@ -48,7 +48,11 @@
  * overlay_pixel and overlay_color are registered (1 clk after scan_x/y).
  * With OVERLAY_ENABLE=0 (reset) overlay_active and overlay_pixel are
  * strictly 0: 100% stock //e video bypass.  SWAP_ON_VBLANK flips
- * front/back on the next rising edge of scan_vblank.
+ * front/back on the next rising edge of scan_vblank.  DRAW_LINE steals
+ * port B for one cycle in two (S_LRD); on a stolen cycle the scanout
+ * metadata (byte in scan_hold, bit index sbit_q, valid sin_q) is held
+ * together, so the output coherently repeats the previous pixel instead
+ * of pairing the held byte with the new cycle's bit/row (RTL-03).
  */
 `default_nettype none
 
@@ -165,8 +169,15 @@ module a2fpga_raster (
             overlay_pixel <= 1'b0;
             overlay_color <= 4'd0;
         end else begin
-            sbit_q <= scan_x[2:0];
-            sin_q <= overlay_en && !scan_vblank && (scan_y < 7'd120);
+            /* Hold scanout metadata with the byte on a stolen cycle:
+             * sq falls back to scan_hold (previous scan byte), so
+             * sbit_q/sin_q must hold too, repeating the previous pixel
+             * coherently.  eng_rd here is the cycle whose pb_addr read
+             * (and qb_scan/sq pairing) is being registered on this edge. */
+            if (!eng_rd) begin
+                sbit_q <= scan_x[2:0];
+                sin_q <= overlay_en && !scan_vblank && (scan_y < 7'd120);
+            end
             overlay_active <= 1'b0;
             overlay_pixel <= 1'b0;
             overlay_color <= 4'd0;

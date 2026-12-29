@@ -114,6 +114,17 @@ module tb_a2fpga_raster;
     integer pc, i, x, y, fd, mark_start [0:3], lit, n_act;
     reg [8*256-1:0] progf, dumpf;
     reg ovl;
+    integer bx, by, bp, pat_i;
+    reg stolen_q, cur_out, cur_act, last_out, last_act, out_m1, out_m2,
+        act_m1, act_m2;
+
+    /* Front pattern used by the busy-scanout check (RTL-03). */
+    function pat;
+        input [6:0] px, py;
+        begin
+            pat = (px[0] == 1'b0);   /* vertical stripes: lit iff x even */
+        end
+    endfunction
 
     initial begin
         if (!$value$plusargs("prog=%s", progf)) begin
@@ -233,6 +244,55 @@ module tb_a2fpga_raster;
         rd(4'h1, d, oe); check(d[5] && !d[0], "y0=128 rejected (ERR, not BUSY)");
         wr(4'h5, 8'd40); wr(4'h7, 8'hF6); wr(4'h0, 8'h0A);
         rd(4'h1, d, oe); check(d[5] && !d[0], "y1=246 rejected (ERR, not BUSY)");
+
+        /* ---- scanout during DRAW_LINE BUSY must stay coherent (RTL-03) ----
+         * Front pattern: vertical stripes, lit iff x is even, in every row
+         * (drawn as 64 vertical lines).  Adjacent pixels always differ, so
+         * pairing the held byte with the current bit (the RTL-03 defect)
+         * flips the pixel on every stolen cycle, at byte and row
+         * crossings alike.  Start a long line into the back buffer, then
+         * present a new scan coordinate every clock across byte (x 7->8,
+         * 127->0) and row boundaries while BUSY=1.  Contract: a
+         * presentation whose cycle is stolen by the engine read port
+         * (dut.eng_rd) coherently repeats the previous presented pixel
+         * (byte+bit+valid held); every other presentation emerges 2 cycles
+         * later, checked against pat() at that lag for both outputs. */
+        wr(4'h0, 8'h80); wr(4'h0, 8'h08);
+        wr(4'h0, 8'h09); wait_idle;              /* clear back */
+        for (pat_i = 0; pat_i < 128; pat_i = pat_i + 2)
+            line(pat_i[7:0], 8'd0, pat_i[7:0], 8'd119, 8'h01);
+        wr(4'h0, 8'h0C); vblank_pulse;           /* pattern now front */
+        scan(7'd4, 7'd0, act, pix);   check(act && pix,  "busy-scan pattern (4,0) lit");
+        scan(7'd5, 7'd0, act, pix);   check(act && !pix, "busy-scan pattern (5,0) dark");
+        scan(7'd9, 7'd9, act, pix);   check(act && !pix, "busy-scan pattern (9,9) dark");
+        scan(7'd10, 7'd9, act, pix);  check(act && pix,  "busy-scan pattern (10,9) lit");
+        scan(7'd100, 7'd119, act, pix); check(act && pix, "busy-scan pattern (100,119) lit");
+        /* flush the scanout pipeline on a known lit pixel (0,0) */
+        @(negedge clk); scan_x = 7'd0; scan_y = 7'd0;
+        repeat (5) @(negedge clk);
+        wr(4'h4, 8'd0); wr(4'h5, 8'd60);
+        wr(4'h6, 8'd127); wr(4'h7, 8'd60);
+        wr(4'h8, 8'h01); wr(4'h0, 8'h0A);         /* long DRAW_LINE, back buf */
+        check(busy, "busy-scan line is drawing");
+        bx = 7; by = 0;
+        last_out = 1'b1; last_act = 1'b1;         /* flushed (0,0) pixel */
+        out_m1 = 1'b1; out_m2 = 1'b1; act_m1 = 1'b1; act_m2 = 1'b1;
+        for (bp = 0; bp < 400; bp = bp + 1) begin
+            @(negedge clk);
+            check(overlay_active == act_m2, "busy scanout active coherent");
+            check(overlay_pixel == out_m2, "busy scanout pixel coherent");
+            stolen_q = dut.eng_rd;
+            scan_x = bx[6:0]; scan_y = by[6:0];
+            cur_out = stolen_q ? last_out :
+                      ((by < 120) ? pat(bx[6:0], by[6:0]) : 1'b0);
+            cur_act = stolen_q ? last_act : (by < 120);
+            out_m2 = out_m1; act_m2 = act_m1;
+            out_m1 = cur_out; act_m1 = cur_act;
+            last_out = cur_out; last_act = cur_act;
+            bx = bx + 1;
+            if (bx == 128) begin bx = 0; by = by + 1; if (by == 120) by = 0; end
+        end
+        wait_idle;
 
         /* ---- program from the C reference ---- */
         wr(4'h0, 8'h80);
