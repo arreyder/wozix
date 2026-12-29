@@ -34,6 +34,7 @@
 /* ---- graphics-mode guard and inhibit file (A2-4135) -------------------- */
 
 #define CI_INHIBIT_PATH "/tmp/crtblank.inhibit"
+#define CI_INHIBIT_MAX_BYTES 32u
 
 /* Apple //e $C01A RDTEXT: bit 7 is 1 in text mode and 0 in every
  * graphics mode (Lo-Res, Double Lo-Res, HGR, DHGR).  Bits 0..6 are
@@ -44,10 +45,13 @@ static int ci_is_graphics_mode(uint8_t rdtext_byte)
 }
 
 /* Parse /tmp/crtblank.inhibit contents (explicit length, no NUL needed).
- * Returns 0 for an empty/whitespace-only file (manual inhibit; *pid_out
- * 0), 1 for a valid decimal PID 1..32767 with optional surrounding
- * whitespace (*pid_out set), and -1 for malformed content (so a junk
- * file cannot silently wedge phosphor protection forever). */
+ * Raw fd reads are Apple II maux text: fds >= 3 are not normalized, so
+ * every byte is masked with 0x7F before matching whitespace or digits
+ * (e.g. $B4 $B2 $8D is "42\n").  Returns 0 for an empty/whitespace-only
+ * file (manual inhibit; *pid_out 0), 1 for a valid decimal PID 1..32767
+ * with optional surrounding whitespace (*pid_out set), and -1 for
+ * malformed or oversize (> CI_INHIBIT_MAX_BYTES) content (so a junk file
+ * cannot silently wedge phosphor protection forever). */
 static int ci_parse_inhibit_pid(const char *buf, unsigned len, int *pid_out)
 {
     unsigned i = 0;
@@ -55,15 +59,22 @@ static int ci_parse_inhibit_pid(const char *buf, unsigned len, int *pid_out)
 
     if (pid_out)
         *pid_out = 0;
-    if (!buf || !pid_out)
+    if (!buf || !pid_out || len > CI_INHIBIT_MAX_BYTES)
         return -1;
-    while (i < len && (buf[i] == ' ' || buf[i] == '\t' ||
-                       buf[i] == '\r' || buf[i] == '\n'))
+    while (i < len) {
+        unsigned char c = (unsigned char)buf[i] & 0x7Fu;
+        if (c != ' ' && c != '\t' && c != '\r' && c != '\n')
+            break;
         ++i;
+    }
     if (i == len)
         return 0;
-    while (i < len && buf[i] >= '0' && buf[i] <= '9') {
-        int d = buf[i] - '0';
+    while (i < len) {
+        unsigned char c = (unsigned char)buf[i] & 0x7Fu;
+        int d;
+        if (c < '0' || c > '9')
+            break;
+        d = c - '0';
         if (pid > 32767 / 10 || (pid == 32767 / 10 && d > 32767 % 10))
             return -1;
         pid = pid * 10 + d;
@@ -73,7 +84,7 @@ static int ci_parse_inhibit_pid(const char *buf, unsigned len, int *pid_out)
     if (!digits || pid < 1)
         return -1;
     while (i < len) {
-        char c = buf[i++];
+        unsigned char c = (unsigned char)buf[i++] & 0x7Fu;
         if (c != ' ' && c != '\t' && c != '\r' && c != '\n')
             return -1;
     }

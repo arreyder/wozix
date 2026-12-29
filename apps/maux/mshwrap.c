@@ -45,6 +45,7 @@
 #include <unistd.h>
 
 #include "crtidle_core.h"
+#include "crtinhibit.h"
 #include "profile_core.h"   /* /etc/profile KEY=VALUE lines (A2-1814) */
 #include "pty_relay_core.h"  /* pr_to_master: Enter -> $8D commit */
 #include "rc_login.h"        /* LOGIN_REQUIRED (A2-1616) */
@@ -209,39 +210,24 @@ static void mw_on_usr1(int sig) { (void)sig; mw_keepalive = 1; }
 
 /* A2-4135: /tmp/crtblank.inhibit defers blanking while present.  An
  * empty/whitespace file is a manual inhibit; a PID file is probed with
- * kill(pid, 0) and stale (ESRCH) or malformed files are removed so a
- * crashed process or junk file cannot disable phosphor protection
+ * raw SYS_KILL(pid, 0) (crtinhibit.h, shared with crtblank --status) and
+ * stale (ERR_SRCH), malformed, oversize or read-error files are removed
+ * so a crashed process or junk file cannot disable phosphor protection
  * forever.  Returns 1 to defer, 0 to proceed with blanking.  Only
  * called at timeout expiry, so normal idle keeps 0% CPU overhead. */
 static int mw_blank_inhibited(void)
 {
-    char buf[32];
-    int fd, n = 0, pid = 0, r;
-
-    fd = open(CI_INHIBIT_PATH, O_RDONLY);
-    if (fd < 0)
-        return 0;
-    while (n < (int)sizeof buf) {
-        int w = (int)read(fd, buf + n, (unsigned)(sizeof buf - (unsigned)n));
-        if (w <= 0)
-            break;
-        n += w;
-    }
-    close(fd);
-    r = ci_parse_inhibit_pid(buf, (unsigned)n, &pid);
-    if (r == 0)
-        return 1;               /* manual inhibit */
-    if (r < 0) {
-        (void)unlink(CI_INHIBIT_PATH);
-        return 0;               /* malformed: never wedge protection */
-    }
-    if (kill((pid_t)pid, 0) == 0 || errno == EPERM)
+    switch (ci_inhibit_probe()) {
+    case CI_INHIBIT_MANUAL:
+    case CI_INHIBIT_LIVE:
         return 1;
-    if (errno == ESRCH) {
+    case CI_INHIBIT_STALE:
+    case CI_INHIBIT_BAD:
         (void)unlink(CI_INHIBIT_PATH);
-        return 0;               /* stale PID: let the saver run */
+        return 0;
+    default:
+        return 0;
     }
-    return 1;                   /* unexpected probe error: stay safe */
 }
 
 /* A2-1616: LOGIN_REQUIRED=YES sends the bare console to login instead of

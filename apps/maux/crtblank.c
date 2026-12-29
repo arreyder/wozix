@@ -40,6 +40,7 @@
 #include <unistd.h>
 
 #include "crtidle_core.h"
+#include "crtinhibit.h"
 #include "crtblank_core.h"
 
 #define CB_STDIN  0
@@ -119,7 +120,7 @@ static unsigned long cb_clock_secs(void)
 /* A2-4135: one-shot inhibit file actions. */
 static int cb_inhibit_write(void)
 {
-    int fd = open(CB_INHIBIT_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    int fd = open(CI_INHIBIT_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0644);
 
     if (fd < 0)
         return -1;
@@ -129,25 +130,9 @@ static int cb_inhibit_write(void)
 
 static int cb_inhibit_active(void)
 {
-    char buf[32];
-    int fd, n = 0, pid = 0, r;
+    int r = ci_inhibit_probe();
 
-    fd = open(CB_INHIBIT_PATH, O_RDONLY);
-    if (fd < 0)
-        return 0;
-    while (n < (int)sizeof buf) {
-        int w = (int)read(fd, buf + n, (unsigned)(sizeof buf - (unsigned)n));
-        if (w <= 0)
-            break;
-        n += w;
-    }
-    close(fd);
-    r = ci_parse_inhibit_pid(buf, (unsigned)n, &pid);
-    if (r == 0)
-        return 1;               /* manual inhibit */
-    if (r < 0)
-        return 0;               /* malformed -> active */
-    return kill((pid_t)pid, 0) == 0 || errno == EPERM;
+    return r == CI_INHIBIT_MANUAL || r == CI_INHIBIT_LIVE;
 }
 
 /* Enhanced //e modifier-key inputs (PB0/PB1/PB2, read-only; reading
@@ -344,7 +329,7 @@ int main(int argc, char **argv)
             return 0;
         }
         if (cfg.action == CB_ACT_ALLOW) {
-            if (unlink(CB_INHIBIT_PATH) < 0 && errno != ENOENT)
+            if (unlink(CI_INHIBIT_PATH) < 0 && errno != ENOENT)
                 return 1;
             cb_write_str(CB_STDOUT, "crtblank: allowed\n");
             return 0;

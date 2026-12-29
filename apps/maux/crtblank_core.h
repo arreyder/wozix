@@ -28,7 +28,6 @@
 #define CB_GLYPH_LEN       2           /* $40 $41 */
 #define CB_CLOCK_LEN       5           /* HH:MM */
 #define CB_GLYPH_CLOCK_LEN 8           /* glyph, space, clock */
-#define CB_INHIBIT_PATH    "/tmp/crtblank.inhibit"
 
 /* Saver modes: the default (0) is a clean blank; glyph and clock combine. */
 #define CB_BLANK 0

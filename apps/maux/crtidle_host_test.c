@@ -219,6 +219,14 @@ static void test_inhibit_pid(void)
 {
     int pid = 999;
     static const char no_nul[3] = { '4', '2', '\n' };
+    static const char hb_lf[3] = { (char)0xB4, (char)0xB2, (char)0x8A };
+    static const char hb_cr[3] = { (char)0xB4, (char)0xB2, (char)0x8D };
+    static const char hb_cr_ascii[3] = { '4', '2', (char)0x8D };
+    static const char hb_cr_only[1] = { (char)0x8D };
+    static const char hb_blank_cr[2] = { (char)0xA0, (char)0x8D };
+    static const char hb_blank_pid[5] = { (char)0xA0, (char)0xA0, '4', '2', (char)0x8D };
+    static const char hb_space_pid[5] = { ' ', (char)0xB4, (char)0xB2, (char)0x8D, ' ' };
+    static const char overlong[] = "                                 ";
 
     check(ci_parse_inhibit_pid("", 0, &pid) == 0 && pid == 0,
           "inhibit: empty -> manual (0)");
@@ -234,6 +242,22 @@ static void test_inhibit_pid(void)
           "inhibit: surrounding whitespace accepted");
     check(ci_parse_inhibit_pid(no_nul, 3, &pid) == 1 && pid == 42,
           "inhibit: explicit length without NUL");
+    check(ci_parse_inhibit_pid(hb_lf, 3, &pid) == 1 && pid == 42,
+          "inhibit: high-bit digits + high-bit LF -> PID 42");
+    check(ci_parse_inhibit_pid(hb_cr, 3, &pid) == 1 && pid == 42,
+          "inhibit: high-bit digits + $8D CR -> PID 42");
+    check(ci_parse_inhibit_pid(hb_cr_ascii, 3, &pid) == 1 && pid == 42,
+          "inhibit: ASCII digits + $8D CR -> PID 42");
+    check(ci_parse_inhibit_pid(hb_cr_only, 1, &pid) == 0 && pid == 0,
+          "inhibit: lone $8D is manual inhibit");
+    check(ci_parse_inhibit_pid(hb_blank_cr, 2, &pid) == 0 && pid == 0,
+          "inhibit: high-bit space + $8D is manual inhibit");
+    check(ci_parse_inhibit_pid(hb_blank_pid, 5, &pid) == 1 && pid == 42,
+          "inhibit: high-bit leading spaces + PID 42");
+    check(ci_parse_inhibit_pid(hb_space_pid, 5, &pid) == 1 && pid == 42,
+          "inhibit: mixed 7-bit/high-bit digits and spaces");
+    check(ci_parse_inhibit_pid(overlong, 33, &pid) == -1,
+          "inhibit: >32 bytes rejected (no truncated-prefix parse)");
     check(ci_parse_inhibit_pid("0", 1, &pid) == -1,
           "inhibit: 0 is not a valid PID");
     check(ci_parse_inhibit_pid("-1", 2, &pid) == -1,
