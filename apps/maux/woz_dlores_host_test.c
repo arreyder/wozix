@@ -47,10 +47,18 @@ static void test_colors(void)
     }
     CHECK(sizeof(woz_ascii_lores_shared) == 1944u, "shared union stays 1944 B");
     CHECK(offsetof(union woz_ascii_lores_shared, dlores.aux) == 0, "aux aliases union base");
-    CHECK(offsetof(union woz_ascii_lores_shared, dlores.main) == 800, "main offset 800");
+    CHECK(offsetof(union woz_ascii_lores_shared, dlores.main_fb) == 800, "main_fb offset 800");
+    CHECK(offsetof(union woz_ascii_lores_shared, dlores_raw) == 0 &&
+          sizeof(((union woz_ascii_lores_shared *)0)->dlores_raw) == 1600u,
+          "dlores_raw is the 1600 B whole-shadow subobject at offset 0");
     CHECK(sizeof(((union woz_ascii_lores_shared *)0)->dlores) == 1600u, "shadow 1600 B <= 1944");
     CHECK((const uint8_t *)woz_dlores_aux == (const uint8_t *)woz_lores_fb, "aux aliases fb");
-    CHECK((const uint8_t *)woz_dlores_main == (const uint8_t *)woz_ascii_buf + 800, "main aliases upper half");
+    CHECK((const uint8_t *)woz_dlores_main ==
+          (const uint8_t *)woz_dlores_raw + 800, "main_fb aliases upper half of dlores_raw");
+    CHECK((const uint8_t *)woz_dlores_raw == (const uint8_t *)woz_dlores_aux &&
+          (const uint8_t *)woz_dlores_raw + 800 ==
+          (const uint8_t *)woz_dlores_main,
+          "raw 1600 B overlays aux + main_fb via in-bounds subobjects");
 }
 
 static void test_softswitches(void)
@@ -188,8 +196,11 @@ static void test_pixels_hud_blit_holes(void)
     memcpy(shadow_aux, woz_dlores_aux, 800);
     memcpy(shadow_main, woz_dlores_main, 800);
     CHECK(memcmp(shadow_aux, woz_ascii_lores_shared.dlores.aux, 800) == 0 &&
-          memcmp(shadow_main, woz_ascii_lores_shared.dlores.main, 800) == 0,
+          memcmp(shadow_main, woz_ascii_lores_shared.dlores.main_fb, 800) == 0,
           "shadow banks are union fields (0 extra BSS)");
+    CHECK(memcmp(shadow_aux, woz_ascii_lores_shared.dlores_raw, 800) == 0 &&
+          memcmp(shadow_main, woz_ascii_lores_shared.dlores_raw + 800, 800) == 0,
+          "dlores_raw aliases both 800 B shadow banks in bounds");
 }
 
 int main(void)

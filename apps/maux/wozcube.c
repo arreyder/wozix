@@ -39,12 +39,16 @@
  * staging buffer is flushed at row boundaries when full (A2-4127 size
  * budget: exact same byte stream, 128 B instead of a full 2176 B frame). */
 static char outbuf[128];
-/* Compact dirty-row cache (A2-4142): same row-diff semantics as
- * tui_diff_take but stores length + two independent 16-bit hashes per row
- * (~150 B) instead of 24x81 previous bytes (~1.9 KiB BSS).  This frees
- * headroom so the Double Lo-Res backend fits under $BE00 with 0 extra
- * shadow BSS; ASCII output remains deterministic (identical rows suppress,
- * changed rows emit CUP+row+ESC[K). */
+/* Compact dirty-row cache (A2-4142/A2-4149): same row-diff semantics as
+ * tui_diff_take but stores length + two independent non-periodic 16-bit
+ * positional hashes per row (~150 B) instead of 24x81 previous bytes
+ * (~1.9 KiB BSS).  h1 is a CRC-16-CCITT style LFSR seeded 0xFFFF and h2 is
+ * a running weighted sum of each h1 state + character, so shifting a
+ * character (or equal-char pair) by 16/32/48/64 columns cannot cancel
+ * (old rotate-left XOR sum had exact period 16 inside an 80-col row).
+ * This frees headroom so the Double Lo-Res backend fits under $BE00 with
+ * 0 extra shadow BSS; ASCII output remains deterministic (identical rows
+ * suppress, changed rows emit CUP+row+ESC[K). */
 typedef struct {
     uint16_t h1[WOZ_ROWS], h2[WOZ_ROWS];
     uint8_t len[WOZ_ROWS], valid[WOZ_ROWS];
@@ -73,15 +77,15 @@ static void woz_diff_begin(woz_diff_t *d, int row0, int col0)
 
 static int woz_diff_take(woz_diff_t *d, int r, const char *line)
 {
-    uint16_t h1 = 0, h2 = 0;
+    uint16_t h1 = 0xFFFFu, h2 = 0;
     uint8_t n = 0;
 
     if (r < 0 || r >= WOZ_ROWS)
         return 1;
     while (line[n] && n < WOZ_COLS) {
         uint8_t c = (uint8_t)line[n];
-        h1 = (uint16_t)(h1 + c);
-        h2 = (uint16_t)((uint16_t)((h2 << 1) | (h2 >> 15)) ^ c);
+        h1 = (uint16_t)((h1 << 1) ^ ((h1 & 0x8000u) ? 0x1021u : 0u) ^ c);
+        h2 = (uint16_t)(h2 + h1 + c);
         ++n;
     }
     if (d->valid[r] && d->len[r] == n &&

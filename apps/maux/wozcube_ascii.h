@@ -14,25 +14,16 @@
  * framebuffer, 20x40 = 800 B), and backend #3 (Double Lo-Res shadow,
  * Aux[800] + Main[800] = 1,600 B) are mutually exclusive display
  * backends.  Share one static union so Lo-Res and Double Lo-Res reuse
- * woz_ascii_buf with 0 extra BSS bytes (A2-4132/A2-4142).  The macros
- * keep the existing woz_ascii_buf[...] API and name both double shadow
- * banks; fb aliases the first 800 bytes (Aux for Double Lo-Res). */
-/* Protect the required `main[800]` field from host tests that include
- * wozcube.c with `#define main wozcube_program_main` (repo test idiom). */
-#ifdef main
-#pragma push_macro("main")
-#undef main
-#define WOZ_ASCII_RESTORE_MAIN_MACRO 1
-#endif
+ * woz_ascii_buf with 0 extra BSS bytes (A2-4132/A2-4142).  dlores_raw is
+ * the full 1,600-byte subobject for whole-shadow clears (no out-of-bounds
+ * access through the 800-byte fb/aux subobjects); main_fb avoids the
+ * 'main' macro collision in host tests without preprocessor tricks. */
 static union woz_ascii_lores_shared {
     char ascii_buf[WOZ_ASCII_ROWS][WOZ_ASCII_COLS + 1];
     uint8_t fb[WOZ_ASCII_LORES_FB_BYTES];
-    struct { uint8_t aux[800]; uint8_t main[800]; } dlores;
+    uint8_t dlores_raw[1600];
+    struct { uint8_t aux[800]; uint8_t main_fb[800]; } dlores;
 } woz_ascii_lores_shared;
-#ifdef WOZ_ASCII_RESTORE_MAIN_MACRO
-#pragma pop_macro("main")
-#undef WOZ_ASCII_RESTORE_MAIN_MACRO
-#endif
 #if defined(__GNUC__) || defined(__clang__)
 static int g_lores __attribute__((unused)); /* 0 ascii, 1 lores, 2 dlores */
 #else
@@ -40,12 +31,9 @@ static int g_lores;
 #endif
 #define woz_ascii_buf (woz_ascii_lores_shared.ascii_buf)
 #define woz_lores_fb (woz_ascii_lores_shared.fb)
+#define woz_dlores_raw (woz_ascii_lores_shared.dlores_raw)
 #define woz_dlores_aux (woz_ascii_lores_shared.dlores.aux)
-/* 800-B array lvalue view of the main bank without the token `main`, safe
- * for host tests compiling wozcube.c under `#define main ...`; the cast
- * keeps GCC array-bounds diagnostics honest for indices 0..799. */
-#define woz_dlores_main \
-    (*((uint8_t (*)[800])(void *)(woz_ascii_lores_shared.dlores.aux + 800)))
+#define woz_dlores_main (woz_ascii_lores_shared.dlores.main_fb)
 
 static void woz_ascii_line(int x0, int y0, int x1, int y1, char ch)
 {

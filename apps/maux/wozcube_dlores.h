@@ -4,7 +4,8 @@
  * wozcube selects the compact unified callbacks below for both backends.
  *
  * Shadow layout: woz_ascii_lores_shared union (0 extra BSS).  Lo-Res uses
- * the first 800 B (fb); Double Lo-Res uses dlores.aux[800] + dlores.main[800]
+ * the first 800 B (fb); Double Lo-Res uses dlores.aux[800] +
+ * dlores.main_fb[800] with dlores_raw[1600] for whole-shadow clears.
  * (1,600 B <= 1,944 B).  begin() clears the shadow with IRQs enabled; edges
  * and vertices draw with 8-bit Bresenham into the shadow; end() blits Main
  * via woz_lores_blit and (Double) Aux via the SEI-bracketed 80STOREON+
@@ -40,7 +41,7 @@ WOZ_LORES_INLINE int wozcube_color_is_dbl(void)
 static void wozcube_color_fill(uint8_t fill, uint8_t dbl)
 {
 #if defined(__mos__)
-    uint8_t *p = woz_lores_fb;
+    uint8_t *p = dbl ? woz_dlores_raw : woz_lores_fb;
     uint8_t rows = dbl ? 40u : 20u;
     uint8_t r, x;
     for (r = 0; r < rows; ++r) {
@@ -49,7 +50,10 @@ static void wozcube_color_fill(uint8_t fill, uint8_t dbl)
         p += 40;
     }
 #else
-    memset(woz_lores_fb, fill, dbl ? 1600u : WOZ_LORES_FB_BYTES);
+    if (dbl)
+        memset(woz_dlores_raw, fill, sizeof woz_dlores_raw);
+    else
+        memset(woz_lores_fb, fill, sizeof woz_lores_fb);
 #endif
 }
 
@@ -112,31 +116,64 @@ static void wozcube_color_plot(uint8_t x, uint8_t y, uint8_t color,
 static void wozcube_color_draw_edge(int16_t x0, int16_t y0, int16_t x1,
                                     int16_t y1, uint8_t depth)
 {
-    /* 80-wide Double Lo-Res spans dx=0..79: e2=err*2 reaches +-158 and must
-     * not wrap an 8-bit signed Bresenham error term (40-col Lo-Res fit). */
-    int16_t x = x0, y = y0, dx, dy, sx, sy, err, e2, steps;
+    /* Coordinates, differences, error and step counters fit 8 bits for
+     * both 40x40 Lo-Res and 80x40 Double Lo-Res (exhaustive 80x40 range:
+     * err -57..117).  Only Double Lo-Res e2 = err*2 needs int16_t (+-158
+     * at dx=79); Lo-Res keeps the exact 8-bit inner loop and direct shadow
+     * plot so switching --backend lores to this unified backend stays
+     * within the <= +10% 65C02 raster gate without 16-bit overhead. */
     uint8_t color = wozcube_lores_edge_color(depth);
-    uint8_t dbl = (uint8_t)wozcube_color_is_dbl();
 
-    dx = (int16_t)(x1 - x0); if (dx < 0) dx = (int16_t)(-dx);
-    dy = (int16_t)(y1 - y0); if (dy < 0) dy = (int16_t)(-dy);
-    sx = x0 < x1 ? 1 : -1;
-    sy = y0 < y1 ? 1 : -1;
-    err = (int16_t)(dx - dy);
-    steps = (int16_t)(dx > dy ? dx : dy);
-    for (;;) {
-        wozcube_color_plot((uint8_t)x, (uint8_t)y, color, dbl);
-        if (steps == 0)
-            break;
-        --steps;
-        e2 = (int16_t)(err * 2);
-        if (e2 > -dy) {
-            err = (int16_t)(err - dy);
-            x = (int16_t)(x + sx);
+    if (!wozcube_color_is_dbl()) {
+        int8_t x = (int8_t)x0, y = (int8_t)y0, dx, dy, sx, sy, err, e2;
+        uint8_t steps;
+
+        dx = (int8_t)(x1 - x0); if (dx < 0) dx = (int8_t)(-dx);
+        dy = (int8_t)(y1 - y0); if (dy < 0) dy = (int8_t)(-dy);
+        sx = x0 < x1 ? 1 : -1;
+        sy = y0 < y1 ? 1 : -1;
+        err = (int8_t)(dx - dy);
+        steps = (uint8_t)(dx > dy ? dx : dy);
+        for (;;) {
+            wozcube_lores_fb_plot((uint8_t)x, (uint8_t)y, color);
+            if (steps == 0u)
+                break;
+            --steps;
+            e2 = (int8_t)(err * 2);
+            if (e2 > -dy) {
+                err = (int8_t)(err - dy);
+                x = (int8_t)(x + sx);
+            }
+            if (e2 < dx) {
+                err = (int8_t)(err + dx);
+                y = (int8_t)(y + sy);
+            }
         }
-        if (e2 < dx) {
-            err = (int16_t)(err + dx);
-            y = (int16_t)(y + sy);
+    } else {
+        int8_t x = (int8_t)x0, y = (int8_t)y0, dx, dy, sx, sy, err;
+        uint8_t steps;
+        int16_t e2;
+
+        dx = (int8_t)(x1 - x0); if (dx < 0) dx = (int8_t)(-dx);
+        dy = (int8_t)(y1 - y0); if (dy < 0) dy = (int8_t)(-dy);
+        sx = x0 < x1 ? 1 : -1;
+        sy = y0 < y1 ? 1 : -1;
+        err = (int8_t)(dx - dy);
+        steps = (uint8_t)(dx > dy ? dx : dy);
+        for (;;) {
+            wozcube_color_plot((uint8_t)x, (uint8_t)y, color, 1u);
+            if (steps == 0u)
+                break;
+            --steps;
+            e2 = (int16_t)(err * 2);
+            if (e2 > -dy) {
+                err = (int8_t)(err - dy);
+                x = (int8_t)(x + sx);
+            }
+            if (e2 < dx) {
+                err = (int8_t)(err + dx);
+                y = (int8_t)(y + sy);
+            }
         }
     }
 }
@@ -219,6 +256,10 @@ static void wozcube_color_shutdown(void)
                 woz_dlores_hud_row(WOZCUBE_DLORES_AUX_PAGE,
                                    WOZCUBE_DLORES_MAIN_PAGE, row, "");
         }
+    } else {
+        wozcube_color_fill(0xA0u, dbl);
+        woz_lores_blit(WOZCUBE_LORES_PAGE, woz_lores_fb);
+        wozcube_color_set_hud("");
     }
 #endif
     wozcube_lores_restore_signals();

@@ -16,7 +16,6 @@
 No MAME, no card.
 """
 import os
-import re
 import subprocess
 import sys
 import tempfile
@@ -112,9 +111,9 @@ def main():
         print("host CLI dlores checked")
 
         # 4. Shipped 65C02 binary cmdsim stage.
-        binp = Path(os.environ.get("WOZCUBE_BIN",
-                                   str(ROOT / "build/bin/maux-llvm/wozcube.bin")))
-        if not binp.exists():
+        explicit_bin = os.environ.get("WOZCUBE_BIN")
+        binp = Path(explicit_bin or str(ROOT / "build/bin/maux-llvm/wozcube.bin"))
+        if not explicit_bin:
             env = dict(os.environ, A2_MAKE_JOBS="4")
             br = subprocess.run(["make", "-j4", str(binp)], cwd=str(ROOT),
                                 env=env, capture_output=True, text=True, timeout=1200)
