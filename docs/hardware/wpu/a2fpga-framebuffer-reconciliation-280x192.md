@@ -3,7 +3,8 @@
 **Status: RESEARCH / OFFLINE-SYNTHESIS ONLY — NON-DEPLOYABLE.** A2-4205,
 owner-commissioned 2026-12-29. Base `f75bb5c85b479cc537500ec71c37f68a8991adc3`
 (`git-host/main`). **No RTL, guest, kernel or firmware bytes changed; zero
-hardware access; zero MAME; zero flashing; no git-host PR; no `.fs` committed.**
+hardware access; zero MAME; zero flashing; no `.fs` committed** (the
+rework is delivered on git-host PR #205, docs-only).
 This study inspects staged A2-4196 (`69a55d3a`) and read-only upstream
 `a2fpga_core` @ `8f5a1f2963e851771ae8e0fb652aec7f9f9a93ce` without modifying
 either. Scratch copies under `/tmp` were deleted before handback.
@@ -183,8 +184,8 @@ framebuffer is the only user of the remaining budget.
 |---|---:|---:|---:|---:|---:|---|
 | MB4 + WPU AW9 + raster | 31 | **15** | 2 | **33/46** | 13 | A2-4196 MB4 AW9: 33/46 (`SDPB32+pROM1`), Logic 8192, REG 4226, clk_logic 71.681 MHz, clk_pixel 45.783 MHz, TNS 0 |
 | MB4 + WPU AW10 + raster | 33 | **13** | 2 | **35/46** | 11 | A2-4196 MB4 AW10: 35/46 (`SDPB34+pROM1`), Logic 8257, REG 4228, clk_logic 76.625 MHz, clk_pixel 46.208 MHz, TNS 0 |
-| Stock + WPU AW9 (D) | 40 | 6 | 2 | 44/46 | 2 | A2-4191 row D |
-| Stock + WPU AW10 (derived +2 tap) | 40 | 0 | 2 | 46/46 | 0 | stock 40 + measured +2 tap vs AW9 |
+| Stock + WPU AW9 (D) | 42 | 4 | 2 | 44/46 | 2 | A2-4191 row D |
+| Stock + WPU AW10 (derived +2 tap) | 44 | 2 | 2 | 46/46 | 0 | stock 40 + measured +2 tap vs AW9 |
 
 The 11 reclaimed blocks are exactly what upgrades the framebuffer allocation
 from 2 blocks (stock + WPU AW10 saturates 46/46) to **13 blocks on AW10**
@@ -238,9 +239,9 @@ include padding). "AW10/AW9 total" = fixed 33/31 + total BSRAM; free =
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---|---|---|
 | **0** | 128x120 1bpp double (published) | 1,920 | 16 B | 16 B | 2,048 | 1 | **2** | 2 | 1,920 / 35.56 | 35 / **11** | 33 / **13** | 78 / 40 | 252 / 88 |
 | **1** | 256x192 1bpp double | 6,144 | 32 B | 32 B | 6,144 | 3 | **6** | 8 | 6,144 / 113.78 | 39 / **7** | 37 / **9** | 82 / 36 | 256 / 84 |
-| **2** | 280x192 1bpp double | 6,720 | 35 B | 36 B (6,912) | 8,192 cap | 4 | **8** | 8 | 6,720 / 124.44 (6,912 / 128.00) | 41 / **5** | 39 / **7** | 84 / 34 | 258 / 80 |
+| **2** | 280x192 1bpp double | 6,720 | 35 B | 36 B (6,912) | 8,192 cap | 4 | **8** | 8 | 6,720 / 124.44 (6,912 / 128.00) | 41 / **5** | 39 / **7** | 84 / 34 | 258 / 82 |
 | **3** | 280x192 2bpp double | 13,440 | 70 B | 72 B (13,824) | 14,336 cap | 7 | **14** | 16 | 13,440 / 248.89 (13,824 / 256.00) | **47 / -1 (NO)** | **45 / 1 (YES)** | 90 / 28 | 264 / 76 |
-| **4** | 140x192 2bpp double | 6,720 | 35 B | 36 B (6,912) | 8,192 cap | 4 | **8** | 8 | 6,720 / 124.44 (6,912 / 128.00) | 41 / **5** | 39 / **7** | 84 / 34 | 258 / 80 |
+| **4** | 140x192 2bpp double | 6,720 | 35 B | 36 B (6,912) | 8,192 cap | 4 | **8** | 8 | 6,720 / 124.44 (6,912 / 128.00) | 41 / **5** | 39 / **7** | 84 / 34 | 258 / 82 |
 | **5** | 160x120 4bpp double | 9,600 | 80 B | 80 B | 10,240 cap | 5 | **10** | 16 | 9,600 / 177.78 | 43 / **3** | 41 / **5** | 86 / 32 | 260 / 80 |
 | **6** | 560x192 1bpp double | 13,440 | 70 B | 72 B (13,824) | 14,336 cap | 7 | **14** | 16 | 13,440 / 248.89 (13,824 / 256.00) | 47 / -1 (NO) | **45 / 1 (YES)** | 90 / 28 | 264 / 76 |
 | **7a** | 560x192 4bpp double | 53,760 | 280 B | 288 B (55,296) | 55,296 | 27 | **54** | 64 | 53,760 / 995.56 (55,296 / 1,024.0) | 87 / -41 | 85 / -39 | **130 / NO** | **304 / 36** |
@@ -279,7 +280,7 @@ inside the Apple active window.
 
 | Config | Integer scale | On 720x480 (global x,y) | Alignment to 560x384 Apple window | On hypothetical 640x480 |
 |---|---|---|---|---|
-| 0 (128x120) | 4x4 | 512x480 x=104..615, y=0..479 | 4x3=512x360 fits inside (x=104..615? window-centered x=80+24=104..615, y=60..419 for 4x3); current overlay is not window-aligned | 512x480 x=64..575, y=0..479 |
+| 0 (128x120) | 4x4 | 512x480 x=104..615, y=0..479 | 4x3=512x360 is window-centered at x=80+24=104..615, y=48+12=60..419; current 4x4 overlay is not window-aligned | 512x480 x=64..575, y=0..479 |
 | 1 (256x192) | 2x2 | 512x384 x=104..615, y=48..431 | 512 of 560 wide, full 384 height; centered | 512x384 x=64..575, y=48..431 |
 | 2 (280x192) | **2x2** | **560x384 x=80..639, y=48..431** | **exact fill 1:1** | 560x384 x=40..599, y=48..431 |
 | 3 (280x192 2bpp) | 2x2 | 560x384 x=80..639, y=48..431 | exact fill 1:1 (2x2 color pixels) | 560x384 x=40..599, y=48..431 |
@@ -288,7 +289,7 @@ inside the Apple active window.
 | 6 (560x192 1bpp) | **1x2** | 560x384 x=80..639, y=48..431 | exact fill 1:1 (DHGR pixel aspect 1:2) | 560x384 x=40..599, y=48..431 |
 | 7a (560x192 4bpp) | 1x2 | 560x384 x=80..639, y=48..431 | exact fill 1:1 | 560x384 x=40..599, y=48..431 |
 | 7b-d (640x480) | 1x1 | 640x480 x=40..679, y=0..479 | exceeds 560x384 window: crop/scroll or non-integer 0.875x0.8 | 1x1 fills frame |
-| A2Mega 1080p DP | 2x2 | 1280x960 centered in 1920x1080 (x=320..1599, y=60..1019); 1.5x3?/non-integer 3x2.25 fills 1080p | n/a (DP path in PSRAM framebuffer) | n/a |
+| A2Mega 1080p DP | 2x2 (640x480 source) | 1280x960 centered in 1920x1080 (x=320..1599, y=60..1019); filling 1080p needs non-integer 3x2.25 scaling | n/a (DP path in PSRAM framebuffer) | n/a |
 
 ### 4.2 Address math, clear latency and feasibility probe (Config 2)
 
@@ -375,8 +376,7 @@ is independent of direct register offsets, `wozgpu-capability-discovery-abi.md:2
 | `FB_BPP` | index `0x06` / direct `0x0E` `FB_FORMAT[3:0]` | v2 extends allowed BPP to `{1,2,4,8}`; palette format `[7:4]` 0=indexed palette (v2 extends to 1/2/4bpp), 1..3 RGB444/666/888 |
 | `FB_FLAGS` | **new index `0x0D`** + existing `0x07 DOUBLE_BUF`, index `0x09 FEATURE_LO`, `0x0A FEATURE_HI` | bit0 DOUBLE_BUF (mirror), bit1 `X9_CTRL` (X0/X1 MSB in CTRL[4]/[5]), bit2 `STRIDE_VALID`, bit3 `PACKED_SUBBYTE` (byte RMW), bit4 `COORD16_BANK3`, bits7:5=0 |
 | `FB_STRIDE_LO/HI` | **new index `0x0E/0x0F`** | LE16 bytes/row (16,32,36,72,80,288,...) |
-| Optional `FB_BYTES_LO/HI` | new index `0x10/0x11` | LE16 bytes/buffer (<=65535 covers 153,600? no: config 7d 153,600 exceeds; use 32-bit `0x10-0x13` if needed, or omit) |
-| `CAP_SEL` range | direct `0x09` | extend to `0x00-0x11`; out-of-range writes leave selector unchanged |
+| `CAP_SEL` range | direct `0x09` | extend to `0x00-0x0F` (0x10-0x13 unmapped/fail closed); out-of-range writes leave selector unchanged |
 | `CAP_DATA` | direct `0x0A` | remains **read-only** for all indices (no write trap) |
 
 Do not set `FEATURE_LO` HDMI_OVERLAY (bit7) or DP_1080P_OVERLAY until
@@ -393,9 +393,9 @@ Reference discovery values for the proposed profiles (not yet implemented):
 | 3 280x192 2bpp | 0x02 | 280 | 192 | 2 | 0 | 1 | 9/10 | 0x0F (+X9_CTRL) | 72 |
 | 4 140x192 2bpp | 0x02 | 140 | 192 | 2 | 0 | 1 | 10 | 0x0D | 36 |
 | 5 160x120 4bpp | 0x02 | 160 | 120 | 4 | 0 | 1 | 10 | 0x0D | 80 |
-| 6 560x192 1bpp | 0x02 | 560 | 192 | 1 | 0 | 1 | 9 | 0x16 (DOUBLE+STRIDE+PACKED+COORD16_BANK3) | 72 |
-| 7a 560x192 4bpp | 0x02 | 560 | 192 | 4 | 0 | 1 | 10(138K) | 0x16 | 288 |
-| 7b-d 640x480 | 0x02 | 640 | 480 | 1/2/4 | 0 | 1 | n/a (PSRAM/138K) | 0x16 | 80/160/320 |
+| 6 560x192 1bpp | 0x02 | 560 | 192 | 1 | 0 | 1 | 9 | 0x1D (DOUBLE+STRIDE+PACKED+COORD16_BANK3) | 72 |
+| 7a 560x192 4bpp | 0x02 | 560 | 192 | 4 | 0 | 1 | 10(138K) | 0x1D | 288 |
+| 7b-d 640x480 | 0x02 | 640 | 480 | 1/2/4 | 0 | 1 | n/a (PSRAM/138K) | 0x1D | 80/160/320 |
 
 `wozcube --backend fpga` (not yet implemented) must probe Bank 2 as in
 A2-4183 §3.1, verify magic `0x57/0x50`, accept ABI 1/2, read `FB_W/FB_H/
@@ -456,7 +456,7 @@ Rationale:
   MB4 profiles (rc=0, 0 ERROR lines) reproduced hierarchy BSRAM attribution
   and 29/40 totals; upstream cache untouched at `8f5a1f2`.
 - Yosys 0.52 `synth_gowin` published vs `/tmp` 280x192 variant; nextpnr
-  single-seed probe; no RTL committed; no hardware, MAME, flashing, PR or
+  single-seed probe; no RTL committed; no hardware, MAME, flashing or
   `.fs`.
 
 **Trusted**
