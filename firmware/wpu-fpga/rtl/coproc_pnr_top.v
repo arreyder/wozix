@@ -84,8 +84,18 @@ module coproc_pnr_top (
         .pro_crc(pro_crc), .pro_status(pro_status),
         .pro_errcode(pro_errcode), .pro_moved(pro_moved),
         .pro_hits(pro_hits), .pro_range(pro_range),
-        .pro_drops(pro_drops), .pro_fifo_len(pro_fifo_len)
+        .pro_drops(pro_drops), .pro_fifo_len(pro_fifo_len),
+        .scan_x(9'd0), .scan_y(8'd0), .scan_vblank(1'b0)
     );
+
+    /* Pipeline the engine readback before the probe's XOR fold (A2-4213).
+     * Preserves 100% low-nibble observability while breaking the long
+     * u_pro readback-mux -> fold_tap path; the engines' internal paths
+     * remain what P&R measures. */
+    reg [7:0] rdata_q;
+    always @(posedge clk) begin
+        rdata_q <= rdata;
+    end
 
     /* Fold the live tap + proactive readback logic into 4 pins so nothing
      * is pruned before placement.  Two registered fold stages keep the
@@ -101,7 +111,7 @@ module coproc_pnr_top (
         end else begin
             lfsr <= {lfsr[30:0], lfsr[31] ^ lfsr[21] ^ lfsr[1]};
             fold_tap <= tap_ring_count[3:0] ^ tap_ring_head[3:0] ^
-                        tap_window_base[3:0] ^ rdata[3:0] ^
+                        tap_window_base[3:0] ^ rdata_q[3:0] ^
                         {3'b000, tap_overflow_sticky} ^ {3'b000, data_oe};
             fold_pro <= pro_crc[3:0] ^ pro_status[3:0] ^
                         pro_moved[3:0] ^ pro_hits[3:0] ^

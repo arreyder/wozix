@@ -371,8 +371,11 @@ coproc-pnr:
 	@if [ -n "$(YOSYS)" ] && [ -n "$(NEXTPNR)" ]; then \
 	  $(YOSYS) -p "read_verilog rtl/a2fpga_passive_tap.v rtl/a2fpga_tap_mmio.v rtl/a2fpga_proactive.v rtl/a2fpga_raster.v rtl/a2fpga_coproc_top.v rtl/coproc_pnr_top.v; hierarchy -top coproc_pnr_top; synth_gowin -family gw2a -top coproc_pnr_top -json build/synth/coproc_pnr_top.json; stat" > build/synth/coproc-synth.log 2>&1 || exit 1; \
 	  rm -f build/synth/coproc-seed-*.log; \
+	  jobs=$${A2_MAKE_JOBS:-4}; \
+	  case "$$jobs" in ''|*[!0-9]*|0) jobs=4;; esac; \
+	  printf '%s\n' $$(seq 1 $(PAR_SEEDS)) | \
+	    xargs -P "$$jobs" -I{} sh -c 's="$$1"; $(NEXTPNR) --device GW2A-LV18QN88C8/I7 --vopt family=GW2A-18C --vopt cst=rtl/coproc_pnr_top.cst --json build/synth/coproc_pnr_top.json --write build/synth/coproc_seed$$s.json --freq 54 --timing-allow-fail --seed $$s --report build/synth/coproc_seed$$s-report.json > build/synth/coproc-seed-$$s.log 2>&1' _ {} || exit 1; \
 	  for s in $$(seq 1 $(PAR_SEEDS)); do \
-	    $(NEXTPNR) --device GW2A-LV18QN88C8/I7 --vopt family=GW2A-18C --vopt cst=rtl/coproc_pnr_top.cst --json build/synth/coproc_pnr_top.json --write build/synth/coproc_seed$$s.json --freq 54 --timing-allow-fail --seed $$s --report build/synth/coproc_seed$$s-report.json > build/synth/coproc-seed-$$s.log 2>&1 || exit 1; \
 	    grep -E "Max frequency" build/synth/coproc-seed-$$s.log | tail -1; \
 	  done; \
 	  if command -v gowin_pack >/dev/null 2>&1; then \

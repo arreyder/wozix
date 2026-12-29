@@ -226,11 +226,14 @@ module a2fpga_proactive #(
     /* base_plus_len > 17'h0C000 is equivalent to the small slice/OR test
      * below, which keeps the window comparator off the carry-chain
      * critical path without ballooning the standalone LUT budget. */
+    /* base_plus_len > 17'h0C000 is equivalent to bit16 OR (bits 15:14
+     * both set with any lower bit set); the flat form cuts one comparator
+     * level off the ARM window-validation path. */
     wire [1:0]  win_err =
         ((len_w == 16'd0) || (len_w > MAX_LEN)) ? 2'd1 :
         ((base_w < 16'h0200) ||
-         (base_plus_len[16:14] > 3'b011) ||
-         ((base_plus_len[16:14] == 3'b011) &&
+         base_plus_len[16] ||
+         (base_plus_len[15] && base_plus_len[14] &&
           (|base_plus_len[13:0]))) ? 2'd2 :
         2'd0;
     /* A2-3689: only a cleanly committed, fully drained publication is a
@@ -290,6 +293,11 @@ module a2fpga_proactive #(
     /* Bus observation (combinational decisions)                          */
     /* ------------------------------------------------------------------ */
 
+    /* A2-4213 timing: store the base-relative offset at enqueue so the
+     * dequeue/line-index path no longer carries a 16-bit subtract after
+     * the 16:1 fifo_addr read. base_lat is constant while the FIFO is
+     * live (ARM/ARM_CONTINUE clear fifo_count/head), so the offset is
+     * identical to the previous dequeue-time subtract. */
     /* A2-1902 timing: two PARALLEL 16-bit compares against the latched
      * limits instead of a chained subtract+compare.  do_arm guarantees
      * base_lat + len_lat <= 0xC000, so `addr < base+len` is exactly the
@@ -307,7 +315,7 @@ module a2fpga_proactive #(
     wire over_ev  = bus_we && in_window && (wr_cnt_r == len_lat);
     wire range_ev = bus_we && armed && valid && bank_ok && !in_win;
     wire deq      = snoop_adv && (fifo_count != 5'd0);
-    wire [15:0] drain_off = fifo_addr[fifo_head] - base_lat;
+    wire [15:0] drain_off = fifo_addr[fifo_head];
 
     wire [3:0]  tail = fifo_head + fifo_count[3:0];
     /* A2-1902 timing: the drain-time block index is registered and the
@@ -673,7 +681,7 @@ module a2fpga_proactive #(
             end
             /* observed write: enqueue or fail closed */
             if (enq_ok) begin
-                fifo_addr[tail] <= bus_addr;
+                fifo_addr[tail] <= bus_addr - base_lat;
                 fifo_data[tail] <= bus_wdata;
                 hits_r   <= hits_r + 32'd1;
                 wr_cnt_r <= wr_cnt_r + 16'd1;

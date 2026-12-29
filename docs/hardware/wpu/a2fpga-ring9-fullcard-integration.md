@@ -10,10 +10,16 @@ while preserving `check_coproc_pnr.py`'s 35% (`4,261`) baseline on
 `2,880`, all 8 seeds `>= 108.0 MHz`). Nothing here is a deployable/flashable
 image: all open-source probe results remain **NON-DEPLOYABLE-PROBE**, and
 A2-4196's real vendor `gw_sh` offline runs (MB4 `RING_AW=9/10`) are harness/
-synthesis evidence only, **not** hardware functional qualification. **Zero
-hardware flashing is authorized by this task** — separate owner approval is
-required. LUT optimization is recorded as non-blocking future work;
-investigate reclaiming BSRAM before sacrificing functionality on A2N20v2.
+synthesis evidence only, **not** hardware functional qualification. A2-4210
+A2-4213 add **Config 2** (280x192 1-bpp double-buffered, `RING_AW=10`,
+Discovery v2 `CAP_ABI=0x02`, 9-bit X, shared multi-mode FB pool) and real
+`gw_sh` full-card signoff for Config 2 **41/46 BSRAM (5 free), 8,208 logic,
+4,245 REG, 13/24 DSP, 0 ERROR, TNS 0.000/0** and bypass **33/46 BSRAM,
+7,633 logic, 4,070 REG, 13/24 DSP, 0 ERROR, TNS 0.000/0**; all results remain
+**NON-DEPLOYABLE-PROBE**, never a flashable image. **Zero hardware flashing is
+authorized by this task** — separate owner approval is required. LUT
+optimization is recorded as non-blocking future work; investigate reclaiming
+BSRAM before sacrificing functionality on A2N20v2.
 
 ## 1. Integrated profile and new RTL
 
@@ -55,11 +61,109 @@ investigate reclaiming BSRAM before sacrificing functionality on A2N20v2.
 - `firmware/wpu-fpga/rtl/mesh_transform_feasibility_top.v` — Gate (d)
   fixed-point cost probe (NON-DEPLOYABLE-PROBE; not integrated).
 
+## 1a. Config 2 (A2-4210/A2-4213): 280x192 1-bpp, RING_AW=10, Discovery v2
+
+`a2fpga_raster.v` default parameters are now `FB_W=280, FB_H=192, FB_BPP=1,
+FB_STRIDE=36, FB_BANKS=4, RING_AW=10, TARGET_CLASS=1`; the legacy 128x120
+profile remains available via `FB_W=128, FB_H=120, FB_STRIDE=16, FB_BANKS=1,
+RING_AW=9` and is pinned by the open-source legacy P&R probe tops.
+
+- **Shared multi-mode framebuffer pool:** explicit bank-split
+  `FB_BUF_BYTES = FB_BANKS * 2,048 = 8,192 B` per buffer, two double-buffered
+  frames = 16,384 B = **8 SDPB BSRAM** (4 x 2,048 B banks/buffer, `{buf,byte}`
+  addressing, port A write-only, port B shared engine-read then scanout-read).
+  Config 2 stores 192 rows x 36 B = 6,912 B/frame (280 1-bpp pixels in the low
+  35 B plus 1 B stride pad/row); CLEAR `CLR_LAST=6911` -> **6,912 cycles**.
+  Stride shift-adds 16/36/72/80/288 and sub-byte hooks are parameterized so
+  the same pool can later select **140x192 4-colour (2 bpp)** or **160x120
+  16-colour (4 bpp)** modes without a new framebuffer architecture; those
+  modes are not enabled in Config 2 today. Zero-DSP all-octant Bresenham with
+  9-bit X (`CTRL[5:4]` = `X1[8]/X0[8]` on DRAW_LINE), 8-bit Y, bounds reject
+  `x>=280`/`y>=192`, and RTL-01/03/04 coherence invariants.
+- **Discovery v2 (`CAP_ABI=0x02`, `TARGET_CLASS=0x01`):** `0x9 CAP_SEL`
+  (`0x00..0x11`), `0xA CAP_DATA` RO, `0xB CAP_ABI=0x02`, `0xC TARGET_CLASS=0x01`,
+  `0xD RING_AW=10`, `0xE FB_FORMAT=0x01`, `0xF` fail-closed; indexed table
+exposes `FB_W=280/FB_H=192/FB_BPP=1/DOUBLE_BUF=1/RING_AW=10/FEATURE_LO=
+LINE_RASTER/FB_FLAGS=0x0F/FB_STRIDE=36/MODE_CAPS` plus `'W','P'`. Legacy
+  `0x0 CTRL, 0x1 STATUS, 0x2 ID=0x52, 0x4-0x7 X0/Y0/X1/Y1, 0x8 COLOR` remain
+  (legacy `0x3 CAPS=0x07` is superseded by Discovery v2).
+- **HDMI overlay:** per-axis `SRC_W/SRC_H/SCALE_X/SCALE_Y`; Config 2 maps
+  280x192 at 2x2 to **560x384 at x=80..639, y=48..431** in the 720x480 frame,
+  standard Apple II 16-colour palette RGB444->RGB888, 2-stage alignment, 0-cycle
+  combinational bypass when disabled or `ENABLE_RASTER=0`.
+
+### Config 2 HOST regression (A2-4213)
+
+- `make -C firmware/wpu-fpga raster-check` **PASS** (post `(201,11)` fix):
+  `TB_RASTER PASS ops=190`; config2 clear=6,912; cube 12 edges=2,254 cycles;
+  mesh64 128 edges=4,192 cycles; lit=1102/2342/1676;
+  `raster_ref: frames=3 pixels=161280 mismatches=0`; PPM sha256
+  `d9ae16e2...`, `7076026c...`, `c54bbbf9...`; Verilator lint OK.
+- `VERILATOR= make test` **PASS** with explicit
+  `coproc-shim-check: optional Verilator lint/TB not run (verilator absent;
+  explicit target requires it)`; full `make test` **PASS** including
+  `TB_COPROC_SHIM PASS` / `coproc-shim-check: PASS`, `coproc-invariants`,
+  `raster-synth` (Config 2 = 8 BSRAM/0 DSP; legacy override = 2/0),
+  `check-probe-labels`. Final post-timing-fix rerun also PASS (same result).
+- `make coproc-pnr` legacy 35% baseline PASS; `make coproc-ring9-pnr` 8-seed
+  integrated probe PASS (`--lut-pct 50`, BSRAM<=5, min Fmax>=108 MHz); these
+  remain historical **NON-DEPLOYABLE-PROBE** open-source targets, not Config 2
+  full-card timing closure.
+
+### Real Gowin EDA V1.9.11.03 full-card qualification (A2-4213)
+
+Both offline runs use `A2_MB4_PROFILE=1 A2_RING_AW=10
+BUILD_DATETIME=20261229000000`, `timeout 1200`, and `run_a2n20v2_ring9_gowin.sh`
+with fresh `/tmp` work trees (never touching `upstream-cache/a2fpga_core`):
+
+| Profile | Logic total (breakdown) | SSRAM | REG | BSRAM | DSP | `clk_logic` | `clk_pixel` | TNS / ERROR |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| **Config 2** (`ENABLE_RASTER=1`) | **8,208** (6,710 LUT, 1,474 ALU, 24 ROM16) | 24 | **4,245**/15,750 (4,226 logic FF + 19 I/O FF) | **41/46** (SDPB 40 + pROM 1; **5 free**) | **13/24** (4 MULT18X18 + 11 MULTADDALU18X18; **0 added**) | **71.603 MHz** (>=54) | **44.761 MHz** (>=27) | all Setup/Hold **0.000/0**; **0 ERROR** |
+| **Bypass** (`ENABLE_RASTER=0`) | **7,633** (6,329 LUT, 1,280 ALU, 24 ROM16) | 24 | **4,070**/15,750 (4,051 logic FF + 19 I/O FF) | **33/46** (SDPB 32 + pROM 1; **0 raster BSRAM**) | **13/24** | **58.035 MHz** (>=54) | **47.252 MHz** (>=27) | all Setup/Hold **0.000/0**; **0 ERROR** |
+
+`clk_hdmi` has no timed paths in either report (explicitly recorded as
+unmeasured; zero TNS/0 endpoints for Setup and Hold across every reported
+clock row). Both runs pass `check_a2n20v2_gowin_report.py` (`ok=true`,
+`marker=NON-DEPLOYABLE-PROBE`).
+
+Real Gowin hierarchy assertions:
+
+| Hierarchy row | Config 2 | Bypass |
+|---|---:|---:|
+| `u_coproc_shim` | 10 REG / 11 LUT | 10 REG / 10 LUT |
+| `u_coproc` (coproc shim wrapper row) | 2 REG / 271 LUT | 1 REG / 218 LUT |
+| `u_tap` (a2fpga_coproc_top row) | 163 REG / 10 ALU / 289 LUT | 163 REG / 10 ALU / 295 LUT |
+| `u_tap` (a2fpga_tap_mmio row) | 169 REG / 171 ALU / 171 LUT / **4 BSRAM** | 169 REG / 171 ALU / 174 LUT / **4 BSRAM** |
+| `u_pro` | 870 REG / 234 ALU / 1,538 LUT / 8 SSRAM | 870 REG / 234 ALU / 1,526 LUT / 8 SSRAM |
+| `g_raster.u_raster` | 148 REG / 166 ALU / 293 LUT / **8 BSRAM** | **absent** (0 BSRAM) |
+| `u_overlay` | 26 REG / 30 LUT | **absent** |
+
+**Production RTL vs board/base accounting from the real hierarchy report**
+(self-cell rows; the full-card flow has no open-source LFSR probe
+instrumentation, and the historical open-source probe tables in section 2 are
+not part of this signoff):
+
+| Accounting (Config 2 / bypass) | REG | LUT | ALU | ROM16 | BSRAM | SSRAM | DSP |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| WPU production rows (sum of rows above) | 1,388 / 1,213 | 2,603 / 2,223 | 581 / 415 | 0 / 0 | 12 / 4 | 8 / 8 | 0 / 0 |
+| Remaining upstream board/base (MB4 stripped) | 2,857 / 2,857 | 4,107 / 4,106 | 893 / 865 | 24 / 24 | 29 / 29 | 16 / 16 | 13 / 13 |
+| **Full-card total** | **4,245 / 4,070** | **6,710 / 6,329** | **1,474 / 1,280** | **24 / 24** | **41 / 33** | **24 / 24** | **13 / 13** |
+
+Config 2 adds 8 BSRAM and 575 logic cells (8,208 - 7,633; includes overlay)
+over bypass, while retaining 5 free BSRAM blocks (41/46) and zero added DSP.
+A2-4213 timing closure also made two behavior-preserving proactive changes
+(enqueue base-relative FIFO offsets; flat `base_plus_len > 0xC000` boolean),
+tied the legacy probe's unused scan inputs, pipelined legacy probe `rdata_q`,
+and parallelized the legacy 8-seed target via `A2_MAKE_JOBS`; all RTL vectors
+and full Verilator/iverilog tests pass.
+All results are **NON-DEPLOYABLE-PROBE**, synthesis/timing evidence only; no
+bitstream is flashed and separate owner approval remains required.
+
 ## 2. 8-seed open-source nextpnr sweep (`make coproc-ring9-pnr`)
 
-`COP_RING9_SEEDS ?= 8`; integrated probe gates under Owner Option 1: LUT1-4
-<= 6,088 (`--lut-pct 50` on this target only), DFF* <= 2,880, BSRAM <= 5,
-DSP == 0, min Fmax >= 108.0 MHz across all 8 seeds. The legacy
+`COP_RING9_SEEDS ?= 8`; integrated **legacy 128x120** probe gates under Owner
+Option 1: LUT1-4 <= 6,088 (`--lut-pct 50` on this target only), DFF* <= 2,880,
+BSRAM <= 5, DSP == 0, min Fmax >= 108.0 MHz across all 8 seeds. The legacy
 `coproc-pnr` target and `check_coproc_pnr.py` default remain 35% (4,261).
 All measurements are **NON-DEPLOYABLE-PROBE** open-source GW2A-18C estimates,
 **not full-card a2n20v2 timing closure**.
@@ -120,20 +224,25 @@ reducer was removed; all four subsystems remain live.
 
 | Seed | Fmax (MHz) |
 |---:|---:|
-| 1 | 126.65 |
-| 2 | 131.37 |
-| 3 | 123.11 |
-| 4 | 124.64 |
-| 5 | 126.68 |
-| 6 | 124.15 |
-| 7 | 127.81 |
-| 8 | 119.01 |
+| 1 | 114.46 |
+| 2 | 121.05 |
+| 3 | 116.50 |
+| 4 | 121.05 |
+| 5 | 123.85 |
+| 6 | 120.77 |
+| 7 | 122.84 |
+| 8 | 122.26 |
 
-Gate result: `coproc-pnr: fit PASS (bsram=5/5 (6 free of 46 GW2AR-18)
-lut=5299/6088 dff=1872/2880)`; `coproc-pnr: timing PASS
-(min=119.01 median=125.65 max=131.37 (need >= 108.0 MHz))`;
+A2-4213 final gate result: `coproc-pnr: fit PASS (bsram=5/5 (6 free of 46
+GW2AR-18) lut=5359/6088 dff=2024/2880)`; `coproc-pnr: timing PASS
+(min=114.46 median=121.05 max=123.85 (need >= 108.0 MHz))`;
 `coproc-pnr: PASS` followed by the explicit `NON-DEPLOYABLE-PROBE`
-label (never full-card timing closure; never flash).
+label (never full-card timing closure; never flash). Legacy `make coproc-pnr`
+final: fit PASS `bsram=5/5 lut=3853/4261 dff=1513/2880`; timing PASS
+`min=109.29 median=116.29 max=128.29` (seeds 114.39/128.29/114.69/116.23/
+109.29/116.67/117.34/116.35). The older production-vs-probe Yosys table above
+is historical A2-4186 accounting; A2-4213 current probe stats are 5,359 LUT /
+2,024 DFF / 5 BSRAM / 0 DSP (legacy probe 3,853 LUT / 1,513 DFF / 5 BSRAM / 0 DSP).
 
 ## 3. Full-card `gw_sh` synthesis harness (parameterized, fails closed)
 
@@ -183,8 +292,11 @@ Checker rules (`synth/check_a2n20v2_gowin_report.py`, fail-closed):
   DSP <= 24; `clk_logic >= 54 MHz`, `clk_pixel >= 27 MHz`, and `clk_hdmi
   >= 135 MHz` only when an actual Fmax is present.
 - Parses the real Gowin hierarchy resource HTML and fails closed unless
-  `u_coproc_shim` is retained, some `u_tap` row has **BSRAM >= 2**, and
-  some `u_pro` row has **REG > 0** (catches the A2-4191 silent phi0 prune).
+  `u_coproc_shim` is retained, some `u_tap` row has **BSRAM >= 4** for
+  `RING_AW=10` (>= 2 for legacy `RING_AW=9`), some `u_pro` row has **REG > 0**
+  (catches the A2-4191 silent phi0 prune), Config 2 with `ENABLE_RASTER=1`
+  has `u_raster` **BSRAM >= 8**, and `ENABLE_RASTER=0` bypass has **0 raster
+  BSRAM** (`u_raster` absent or BSRAM==0).
 - `--selftest` includes a real 1.9.11.03 timing+PnR+hierarchy PASS fixture
   and a pruned-hierarchy negative control that MUST fail closed.
 
@@ -197,9 +309,12 @@ A2-4196 offline real `gw_sh` verification (MB4, `ENABLE_RASTER=1`,
 | MB4 `RING_AW=9` | 8,048 (6,615 LUT, 1,409 ALU, 24 ROM16); SSRAM 24 | 4,226 | 33/46 (SDPB32 + pROM1) | 13/24 | 71.681 MHz | 45.783 MHz | 10 REG / 11 LUT | 167 REG / 168 ALU / 163 LUT / **2 BSRAM** | 870 REG / 234 ALU / 1,505 LUT / 8 SSRAM |
 | MB4 `RING_AW=10` | 8,113 (6,676 LUT, 1,413 ALU, 24 ROM16); SSRAM 24 | 4,228 | 35/46 (SDPB34 + pROM1) | 13/24 | 76.625 MHz | 46.208 MHz | 10 REG / 12 LUT | 169 REG / 171 ALU / 176 LUT / **4 BSRAM** | 870 REG / 234 ALU / 1,500 LUT / 8 SSRAM |
 
-Both profiles retain raster (`g_raster.u_raster`: 131 REG / 2 BSRAM) and
-overlay (26 REG / 34 LUT); `clk_hdmi` has no timed paths in these reports,
-so only TNS=0.000/0 is claimed (never an Fmax).  Real vendor P&R is offline
+A2-4196 legacy profiles retained raster (`g_raster.u_raster`: 131 REG / 2
+BSRAM) and overlay (26 REG / 34 LUT); A2-4213 Config 2 has raster 148 REG /
+166 ALU / 293 LUT / **8 BSRAM**, overlay 26 REG / 30 LUT, and closes at 41/46
+total BSRAM (5 free); bypass drops `u_raster`/`u_overlay` entirely and closes
+at 33/46 total BSRAM. `clk_hdmi` has no timed paths in these reports,
+so only TNS=0.000/0 is claimed (never an Fmax). Real vendor P&R is offline
 synthesis/timing evidence only, not hardware functional qualification.
 
 ## 4. Gate (c) — Complete CPU -> WPU -> CPU -> FPGA end-to-end frame cycle budget
@@ -236,10 +351,16 @@ before line busy (15,930 cycles total including the 2,542 line-busy cycles). No 
 
 ## 5. Gate (d) — FPGA-resident mesh + matrix-only submission feasibility
 
-Free full-card resources after the approved profile: **10 DSP blocks**,
-**1 BSRAM block** (45/46 used), and **789 LUTs** under the Option-1 6,088
-probe cap (production RTL combined 4,792 LUT leaves **1,296 LUTs** under
-that cap); raw full-card LUT1-4 headroom is **6,877** using the probe total
+*Historical A2-4176 RING_AW=9 legacy 128x120 profile accounting: 10 DSP
+blocks, 1 BSRAM block (45/46 used), 789 LUTs under the Option-1 6,088 probe
+cap (production RTL combined 4,792 LUT leaves 1,296 LUTs under that cap).*
+A2-4213 Config 2 with the MB4-stripped profile closes at **8,208 logic /
+4,245 REG / 41/46 BSRAM (5 free) / 13/24 DSP** in real Gowin `gw_sh`, so
+Config 2 has more BSRAM headroom (5 free) than the historical legacy probe;
+the resident-mesh conclusion below is retained as historical analysis and
+should be re-evaluated against the Config 2 shared multi-mode FB pool before
+committing to mesh-residency hardware. Raw full-card LUT1-4 headroom in the
+historical table is **6,877** using the probe total
 (8,560 classic + 5,299 probe = 13,859 of 20,736; 7,384 raw free using the
 4,792 production RTL delta: 13,352 of 20,736), and DFF headroom under the
 25% cap (2,880) is **1,008** (probe 1,872; production combined 1,934 leaves
@@ -277,10 +398,15 @@ signoff remain mandatory before any physical deployment; zero flashing.
   overlay 0 BSRAM/0 DSP.
 - `make coproc-ring9-pnr` — 8-seed probe result in section 2 (probe only;
   never full-card timing closure).
-- `make a2n20v2-fullcard-synth` — A2-4196 real `gw_sh` PASS for MB4
-  `RING_AW=9` and `RING_AW=10` (see section 3; 0 ERROR, TNS 0.000/0,
-  hierarchy `u_tap` BSRAM 2/4 and `u_pro` REG 870); still prints explicit
-  SKIP on hosts without `gw_sh`.
+- `run_a2n20v2_ring9_gowin.sh` — A2-4213 real `gw_sh` PASS for MB4 Config 2
+  (`A2_RING_AW=10 A2_ENABLE_RASTER=1`) and bypass (`A2_ENABLE_RASTER=0`):
+  Config 2 8,208 logic / 4,245 REG / **41/46 BSRAM** / 13 DSP / 71.603 MHz
+  logic / 44.761 MHz pixel; bypass 7,633 / 4,070 / **33/46 BSRAM** / 13 DSP /
+  58.035 MHz logic / 47.252 MHz pixel; both 0 ERROR, TNS 0.000/0,
+  `u_tap` BSRAM 4, `u_pro` 870 REG, Config 2 `u_raster` 8 BSRAM, bypass raster
+  absent; **NON-DEPLOYABLE-PROBE**, never flash (see section 1a/3).
+- `make a2n20v2-fullcard-synth` — A2-4196 historical real `gw_sh` PASS for MB4
+  legacy `RING_AW=9`/`10`; still prints explicit SKIP on hosts without `gw_sh`.
 - `make coproc-shim-check` — A2-4196 zero-legacy-strobe regression PASS
   (legacy `phi0_posedge`/`phi0_negedge` forced 0; local-edge MMIO/tap/
   proactive/raster/overlay and 0-cycle bypass all functional).
