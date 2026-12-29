@@ -193,6 +193,10 @@
 static uint8_t mainm[65536], auxm[128][65536];
 static int banks = 64, bank;
 static bool ramrd, ramwrt, altzp, store80, page2, col80, lcread, lcbank2 = true;
+/* A2-4147: $C01A RDTEXT / $C01B RDMIXED bit 7 status.  mshwrap's
+ * graphics guard reads $C01A; an unmodeled read returned 0 (graphics)
+ * in text mode and suppressed the crtidle-sim blank phase. */
+static bool textmode = true, mixed;
 static uint8_t lc[0x4000];
 static uint8_t auxlc[128][0x4000];          /* ALTZP: each bank has its own */
 static int keys[256], khead, ktail, strobe_clear = 1;
@@ -448,6 +452,8 @@ static uint8_t switches(uint16_t a)
         case 0xC014: return ramwrt << 7;
         case 0xC016: return altzp << 7;
         case 0xC018: return store80 << 7;
+        case 0xC01A: return textmode << 7;
+        case 0xC01B: return mixed << 7;
         case 0xC01C: return page2 << 7;
         case 0xC01F: return col80 << 7;
         default: return 0;
@@ -1159,6 +1165,8 @@ static void do_reset_bridge(void)
 
     bridge_resets++;
     ramrd = ramwrt = altzp = store80 = page2 = col80 = lcread = false;
+    textmode = true;
+    mixed = false;
     lcbank2 = true;
     if (mainm[0x3F4] == (uint8_t)(mainm[0x3F3] ^ 0xA5))
         to = (uint16_t)(mainm[0x3F2] | mainm[0x3F3] << 8);
@@ -1776,6 +1784,10 @@ static void wr(uint16_t a, uint8_t v)
     case 0xC00C: col80 = false; break;
     case 0xC00D: col80 = true; break;
     case 0xC010: (void)switches(a); break;
+    case 0xC050: textmode = false; break;
+    case 0xC051: textmode = true; break;
+    case 0xC052: mixed = false; break;
+    case 0xC053: mixed = true; break;
     case 0xC054: page2 = false; break;
     case 0xC055: page2 = true; break;
     case 0xC080: case 0xC081: case 0xC082: case 0xC083:
@@ -2795,6 +2807,8 @@ int main(int argc, char **argv)
             }
             rebooted++;
             col80 = store80 = page2 = false;    /* the ROM's reset, as far */
+            textmode = true;
+    mixed = false;
             memset(mainm + 0x400, 0xA0, 0x400); /* as the screen goes */
             memset(auxm[0] + 0x400, 0xA0, 0x400);
             load(argv[1], mainm + 0x800, 512);
