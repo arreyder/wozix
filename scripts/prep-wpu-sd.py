@@ -17,22 +17,27 @@ Usage:
   scripts/prep-wpu-sd.py prep --dst <card-root> module1.wpu [module2.wpu ...]
   scripts/prep-wpu-sd.py verify --dst <card-root>
 
-`prep` validates the wpu_mod_v1 header/CRC (the full sandbox bytecode
-verifier still runs on every Core-0 cache load), computes SHA-256, and
-writes each module and MANIFEST.TXT atomically.  `verify` checks every
-manifest entry against disk bytes, validates headers, and flags
-missing, corrupt, or extra files under /WPU (exit non-zero).
+`prep` validates every input wpu_mod_v1 header/CRC (the full sandbox
+bytecode verifier still runs on every Core-0 cache load), preflights all
+intra-batch and existing on-disk conflicts before writing, computes
+SHA-256, and writes each module (via strict 8.3 XXXXXXXX.TMP temp files)
+and MANIFEST.TXT atomically.  Re-running prep on a card with a valid
+manifest merges its verified entries, allows incremental add/update, and
+prunes stale strict 8.3 .WPU files; a corrupt/invalid manifest fails
+closed.  `verify` checks every manifest entry against disk bytes, rejects
+manifest/file/directory symlinks, validates headers, and flags missing,
+corrupt, or extra files under /WPU (exit non-zero).
 """
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import os
 from pathlib import Path
 import re
 import struct
 import sys
-import tempfile
 import zlib
 
 WPU_MAGIC = 0x31555057
@@ -154,22 +159,41 @@ def validate_relpath(relpath: str) -> re.Match:
     return m
 
 
-def atomic_write(path: Path, data: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+def _create_83_tmp(parent: Path):
+    """Create a fresh uppercase 8.3 temporary file (XXXXXXXX.TMP) in parent."""
+    for _ in range(128):
+        tmp_path = parent / ("%s.TMP" % os.urandom(4).hex().upper())
+        try:
+            fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        except FileExistsError:
+            continue
+        return fd, tmp_path
+    raise OSError("cannot allocate 8.3 temporary file in %s" % parent)
+
+
+def atomic_write(path: Path, data: bytes, allow_replace: bool = False) -> None:
+    if path.is_symlink():
+        raise ValueError("destination is not a regular file: %s" % path)
     if path.exists():
-        if path.is_symlink() or not path.is_file():
+        if not path.is_file():
             raise ValueError("destination is not a regular file: %s" % path)
-        if path.read_bytes() == data:
+        existing = path.read_bytes()
+        if existing == data:
             return
-        raise ValueError("hash-prefix collision at %s (existing bytes differ)" % path)
-    fd, tmp = tempfile.mkstemp(prefix=".tmp-", dir=str(path.parent))
-    tmp_path = Path(tmp)
+        if not allow_replace:
+            raise ValueError("hash-prefix collision at %s (existing bytes differ)" % path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_path = _create_83_tmp(path.parent)
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(data)
             f.flush()
             os.fsync(f.fileno())
-        os.chmod(tmp_path, 0o644)
+        try:
+            os.chmod(tmp_path, 0o644)
+        except OSError as exc:
+            if exc.errno not in (errno.EPERM, getattr(errno, "ENOTSUP", errno.EPERM)):
+                raise
         os.replace(tmp_path, path)
     except BaseException:
         try:
@@ -180,8 +204,8 @@ def atomic_write(path: Path, data: bytes) -> None:
 
 
 def parse_manifest(path: Path) -> list:
-    if not path.is_file():
-        raise ValueError("missing manifest %s" % path)
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("missing or non-regular manifest %s" % path)
     entries = []
     seen_paths = set()
     text = path.read_text(encoding="utf-8")
@@ -232,7 +256,12 @@ def parse_manifest(path: Path) -> list:
 def cmd_prep(args) -> int:
     dst = Path(args.dst)
     wpu_dir = dst / "WPU"
+    manifest_path = wpu_dir / "MANIFEST.TXT"
+
+    # 1. Validate every input and intra-batch relpath collision before
+    #    touching the destination tree.
     pending = []
+    pending_by_relpath = {}
     for name in args.modules:
         src = Path(name)
         try:
@@ -244,24 +273,126 @@ def cmd_prep(args) -> int:
         digest_hex = digest_bytes.hex()
         relpath = format_relpath(meta["module_id"], digest_bytes)
         validate_relpath(relpath)
-        pending.append((relpath, data, meta, digest_hex))
-    wpu_dir.mkdir(parents=True, exist_ok=True)
-    records = {}
+        if relpath in pending_by_relpath:
+            if pending_by_relpath[relpath][1] != data:
+                raise ValueError(
+                    "duplicate input relpath %s has differing bytes" % relpath
+                )
+            continue
+        item = (relpath, data, meta, digest_hex)
+        pending_by_relpath[relpath] = item
+        pending.append(item)
+
+    # 2. Inspect the existing card without modifying anything.  Existing
+    #    verified manifest entries are merged (incremental add/update);
+    #    a malformed/invalid existing manifest fails closed.  Stray strict
+    #    8.3 .WPU files not referenced by the merged manifest are pruned.
+    if wpu_dir.is_symlink():
+        raise ValueError("/WPU is a symlink: %s" % wpu_dir)
+    if wpu_dir.exists() and not wpu_dir.is_dir():
+        raise ValueError("/WPU is not a directory: %s" % wpu_dir)
+    existing_records = {}
+    listed = set()
+    stale_files = []
+    pending_rels = set(pending_by_relpath)
+    if wpu_dir.exists():
+        if manifest_path.is_symlink() or manifest_path.exists():
+            if manifest_path.is_symlink() or not manifest_path.is_file():
+                raise ValueError("manifest is not a regular file: %s" % manifest_path)
+            entries = parse_manifest(manifest_path)
+            for e in entries:
+                rel = e["relpath"]
+                target = dst / rel.lstrip("/")
+                if target.is_symlink() or not target.is_file():
+                    raise ValueError(
+                        "existing manifest entry is not a regular file: %s" % rel
+                    )
+                try:
+                    data = target.read_bytes()
+                except OSError as exc:
+                    raise ValueError(
+                        "cannot read existing cache file %s: %s" % (rel, exc)
+                    ) from exc
+                if len(data) != e["size"]:
+                    raise ValueError("existing cache size mismatch: %s" % rel)
+                if hashlib.sha256(data).hexdigest() != e["sha256"]:
+                    raise ValueError("existing cache sha256 mismatch: %s" % rel)
+                try:
+                    meta = parse_wpu_header(data)
+                except ValueError as exc:
+                    raise ValueError(
+                        "existing cache invalid header %s: %s" % (rel, exc)
+                    ) from exc
+                if meta["module_id"] != e["module_id"] or meta["version"] != e["version"]:
+                    raise ValueError(
+                        "existing cache header/manifest mismatch: %s" % rel
+                    )
+                existing_records[rel] = (
+                    "%08X\t%d\t%d\t%s\t%s"
+                    % (
+                        meta["module_id"],
+                        meta["version"],
+                        len(data),
+                        e["sha256"],
+                        rel,
+                    )
+                )
+                listed.add(rel)
+        for p in sorted(wpu_dir.rglob("*")):
+            if p.is_symlink():
+                raise ValueError("symlink under /WPU is not allowed: %s" % p)
+            if p.is_dir():
+                continue
+            if not p.is_file():
+                raise ValueError("non-regular file under /WPU: %s" % p)
+            rel = "/" + p.relative_to(dst).as_posix()
+            if rel == "/WPU/MANIFEST.TXT":
+                continue
+            if rel in listed or rel in pending_rels:
+                continue
+            if not PATH_RE.fullmatch(rel):
+                raise ValueError("unexpected file under /WPU: %s" % rel)
+            stale_files.append(p)
+
+    # 3. Validate every pending target against existing bytes before any
+    #    directory creation or write (no partial batch on a collision).
     for relpath, data, meta, digest_hex in pending:
         target = dst / relpath.lstrip("/")
-        atomic_write(target, data)
-        records[relpath] = (
+        if target.is_symlink():
+            raise ValueError("destination is not a regular file: %s" % relpath)
+        if target.exists():
+            if not target.is_file():
+                raise ValueError("destination is not a regular file: %s" % relpath)
+            if target.read_bytes() != data:
+                raise ValueError(
+                    "hash-prefix collision at %s (existing bytes differ)" % relpath
+                )
+
+    records = dict(existing_records)
+    for relpath, data, meta, digest_hex in pending:
+        record = (
             "%08X\t%d\t%d\t%s\t%s"
             % (meta["module_id"], meta["version"], len(data), digest_hex, relpath)
         )
+        if relpath in records and records[relpath] != record:
+            raise ValueError("manifest entry conflict at %s" % relpath)
+        records[relpath] = record
     lines = [MANIFEST_HEADER]
     for relpath in sorted(records):
         lines.append(records[relpath] + "\n")
     manifest = "".join(lines).encode("ascii")
-    atomic_write(wpu_dir / "MANIFEST.TXT", manifest)
+
+    # 4. Commit the validated batch: write modules, prune only stale strict
+    #    .WPU files, then atomically replace/merge MANIFEST.TXT.
+    wpu_dir.mkdir(parents=True, exist_ok=True)
+    for relpath, data, meta, digest_hex in pending:
+        atomic_write(dst / relpath.lstrip("/"), data)
+    for p in stale_files:
+        p.unlink()
+    atomic_write(manifest_path, manifest, allow_replace=True)
     print(
         "prep: OK %d module(s), manifest %s"
-        % (len(records), wpu_dir / "MANIFEST.TXT")
+        % (len(records), manifest_path)
     )
     return 0
 
@@ -306,7 +437,7 @@ def cmd_verify(args) -> int:
                 errors.append("version mismatch: %s" % rel)
     if wpu_dir.is_dir():
         for p in sorted(wpu_dir.rglob("*")):
-            if p.is_dir():
+            if p.is_dir() and not p.is_symlink():
                 continue
             rel = "/" + p.relative_to(dst).as_posix()
             if rel == "/WPU/MANIFEST.TXT":

@@ -17,11 +17,17 @@ Linux:
 
 ```sh
 sudo mkfs.vfat -F 32 -n A2WPU /dev/sdX1
-sudo mkdir -p /mnt/a2wpu && sudo mount /dev/sdX1 /mnt/a2wpu
+sudo mkdir -p /mnt/a2wpu
+sudo mount -o uid=$(id -u),gid=$(id -g) /dev/sdX1 /mnt/a2wpu
 python3 scripts/prep-wpu-sd.py prep --dst /mnt/a2wpu build/modules/*.wpu
 python3 scripts/prep-wpu-sd.py verify --dst /mnt/a2wpu
 sudo umount /mnt/a2wpu
 ```
+
+`uid=$(id -u),gid=$(id -g)` keeps the FAT32 mount writable by the invoking
+user; alternatively run `prep`/`verify` with `sudo`. Linux vfat mounts derive
+file modes from mount options and may reject `chmod` with `EPERM`/`ENOTSUP`;
+`prep` tolerates those mode errors because FAT32 stores no Unix mode bits.
 
 macOS Disk Utility:
 
@@ -31,14 +37,25 @@ macOS Disk Utility:
    `python3 scripts/prep-wpu-sd.py prep --dst /Volumes/A2WPU module.wpu ...`
    then `python3 scripts/prep-wpu-sd.py verify --dst /Volumes/A2WPU`.
 
-`prep` validates the `wpu_mod_v1` header/CRC (magic, format version, bounds,
-imports, exact length and code CRC-32), computes full SHA-256, stores each
-module atomically as `/WPU/<MODID8>/<SHA8>.WPU`, and atomically writes
-`/WPU/MANIFEST.TXT`. `verify` checks every manifest entry against disk bytes
-(and header `module_id`/`version`), and exits non-zero if any file is missing,
-corrupt, or extra under `/WPU`, or if the manifest is malformed/tampered.
-Full sandbox bytecode verification (`wpu_verify`) still runs on every Core-0
-cache hit; `prep` does not bypass it.
+`prep` validates every input `wpu_mod_v1` header/CRC (magic, format version,
+bounds, imports, exact length and code CRC-32), checks all intra-batch and
+existing on-disk relpath conflicts before creating directories or writing any
+file, computes full SHA-256, stores each module atomically as
+`/WPU/<MODID8>/<SHA8>.WPU` using strict uppercase 8.3 temporary names
+(`XXXXXXXX.TMP`), and atomically writes/replaces `/WPU/MANIFEST.TXT`.
+
+Update contract: on a card whose `/WPU/MANIFEST.TXT` already exists and
+verifies, `prep` merges the verified existing manifest entries with the new
+inputs (incremental add/update; old content-addressed versions remain valid),
+prunes unreferenced strict 8.3 `.WPU` files, and atomically replaces the
+manifest. An existing malformed/corrupt manifest, or any unexpected file or
+symlink under `/WPU`, fails closed before any write; remove a broken manifest
+to rebuild from scratch. `verify` checks every manifest entry against disk
+bytes (and header `module_id`/`version`), and exits non-zero if any file is
+missing, corrupt, or extra under `/WPU`, if the manifest is a symlink or
+malformed/tampered, or if a directory symlink is present. Full sandbox
+bytecode verification (`wpu_verify`) still runs on every Core-0 cache hit;
+`prep` does not bypass it.
 
 ### 8.3 layout
 
@@ -140,5 +157,8 @@ validation, real `wpu_mod_v1` hits passing SHA-256 + `wpu_verify`, absent/miss/
 I/O/size/hash/verify cases with destination scrub, unsafe bytecode rejection,
 and store round-trip/read-only/absent degradation. It also runs
 `scripts/prep-wpu-sd.py prep` + `verify` in temporary directories with
-corruption, missing, extra-file, manifest-tamper, and invalid-header checks.
-Zero MAME boots, zero hardware access, zero flashing.
+corruption, missing, extra-file, manifest-tamper, and invalid-header checks,
+plus second-prep incremental add/update merge, stale-orphan pruning, pre-write
+collision atomicity, strict 8.3 temp-name, symlink rejection, and simulated
+`os.chmod` EPERM/ENOTSUP negative controls. Zero MAME boots, zero hardware
+access, zero flashing.
