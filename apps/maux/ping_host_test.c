@@ -101,15 +101,15 @@ int main(void)
     }
 
     /* dotted-quad detection (mode routing only; netd re-validates) */
-    check(ping_is_ipv4("10.77.0.1") == 1, "ipv4 dotted quad");
+    check(ping_is_ipv4("198.51.100.1") == 1, "ipv4 dotted quad");
     check(ping_is_ipv4("0.0.0.0") == 1, "ipv4 zeros");
     check(ping_is_ipv4("255.255.255.255") == 1, "ipv4 broadcast");
     check(ping_is_ipv4("example.com") == 0, "ipv4 rejects names");
-    check(ping_is_ipv4("10.77.0") == 0, "ipv4 rejects short");
-    check(ping_is_ipv4("10.77.0.1.2") == 0, "ipv4 rejects long");
-    check(ping_is_ipv4("10.77.0.256") == 0, "ipv4 rejects >255");
+    check(ping_is_ipv4("198.51.100") == 0, "ipv4 rejects short");
+    check(ping_is_ipv4("198.51.100.1.2") == 0, "ipv4 rejects long");
+    check(ping_is_ipv4("198.51.100.256") == 0, "ipv4 rejects >255");
     check(ping_is_ipv4("") == 0, "ipv4 rejects empty");
-    check(ping_is_ipv4("10.77.0.x") == 0, "ipv4 rejects letters");
+    check(ping_is_ipv4("198.51.100.x") == 0, "ipv4 rejects letters");
     check(ping_is_ipv4(" 203.0.113.1") == 0, "ipv4 rejects leading space");
 
     /* ICMP echo-reply matching (tap-scan predicate) */
@@ -203,13 +203,13 @@ int main(void)
         unsigned char ip[4];
         unsigned port = 0;
         check(ping_parse_chip_target("192.0.2.1:80", ip, &port) == 0 &&
-                  ip[0] == 10 && ip[1] == 42 && ip[2] == 0 && ip[3] == 1 && port == 80,
+                  ip[0] == 192 && ip[1] == 0 && ip[2] == 2 && ip[3] == 1 && port == 80,
               "chip target ip:port");
         check(ping_parse_chip_target("192.0.2.1", ip, &port) != 0, "chip target needs a port");
         check(ping_parse_chip_target("192.0.2.1:0", ip, &port) != 0, "chip target port 0 rejected");
         check(ping_parse_chip_target("192.0.2.1:65536", ip, &port) != 0,
               "chip target port >65535 rejected");
-        check(ping_parse_chip_target("10.42.0.299:80", ip, &port) != 0,
+        check(ping_parse_chip_target("192.0.2.299:80", ip, &port) != 0,
               "chip target bad octet rejected");
         check(ping_parse_chip_target("h:80", ip, &port) != 0, "chip target non-IP rejected");
         check(ping_parse_chip_target("192.0.2.1:80x", ip, &port) != 0,

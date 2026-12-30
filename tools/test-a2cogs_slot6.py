@@ -21,6 +21,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, 'tools'))
@@ -144,19 +145,19 @@ class WireTests(unittest.TestCase):
             gateway='192.0.2.1', dns1='1.1.1.1', dns2='8.8.8.8', boot_menu=5)
         self.assertEqual(len(payload), 22)
         self.assertEqual(payload, bytes.fromhex(
-            '01c00002c5ffffff000a2a0001010101010808080805'))
+            '01c00002c5ffffff00c0000201010101010808080805'))
         cfg = cogs.decode_cardcfg(payload)
         self.assertEqual(cfg, {
             'ip_mode': 1, 'static': True, 'ip': '192.0.2.197',
             'mask': '255.255.255.0', 'gateway': '192.0.2.1',
             'dns1': '1.1.1.1', 'dns2': '8.8.8.8', 'boot_menu': 5})
         self.assertEqual(cogs.decode_cardcfg(cogs.encode_cardcfg())['static'], False)
-        self.assertEqual(cogs.cardcfg_set_frame(ip_mode=1, ip='203.0.113.2',
+        self.assertEqual(cogs.cardcfg_set_frame(ip_mode=1, ip='192.0.2.2',
                                                 mask='255.255.0.0',
-                                                gateway='203.0.113.1'),
+                                                gateway='192.0.2.1'),
                          b'\x67\x16\x00' + cogs.encode_cardcfg(
-                             ip_mode=1, ip='203.0.113.2', mask='255.255.0.0',
-                             gateway='203.0.113.1'))
+                             ip_mode=1, ip='192.0.2.2', mask='255.255.0.0',
+                             gateway='192.0.2.1'))
         self.assertEqual(cogs.cardcfg_get_frame(), b'\x68\x00\x00')
         self.assertEqual(cogs.parse_result(b'\x00'), 0)
         reply = b'\x00' + payload
@@ -212,7 +213,7 @@ class WireTests(unittest.TestCase):
                     cogs.encode_cardcfg(**{key: True})
         self.assertEqual(
             cogs.decode_cardcfg(cogs.encode_cardcfg(
-                ip=b'\x0a\x2a\x00\x02'))['ip'], '192.0.2.2')
+                ip=b'\xc0\x00\x02\x02'))['ip'], '192.0.2.2')
 
     def test_frame_stream_handles_byte_at_a_time_and_multiple_frames(self):
         a = cogs.frame(0x80, b'1234')
@@ -233,7 +234,30 @@ class WireTests(unittest.TestCase):
 
 class CardModelTests(unittest.TestCase):
     def setUp(self):
+        # Card defaults must not depend on the ambient environment: run the
+        # model tests with A2_APPLE_IP/A2_HOST_IP unset (explicit injection
+        # is covered by test_default_and_env_injected_addresses).
+        patcher = mock.patch.dict(os.environ)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        os.environ.pop('A2_APPLE_IP', None)
+        os.environ.pop('A2_HOST_IP', None)
         self.card = cogs.CogsCard()
+
+    def test_default_and_env_injected_addresses(self):
+        # Unset env: neutral RFC 5737 documentation defaults.
+        self.assertEqual(self.card.host_ip, '192.0.2.1')
+        self.assertEqual(self.card.status_ip, '192.0.2.2')
+        # Explicit env injection (lab addresses are never baked in).
+        with mock.patch.dict(os.environ, {'A2_APPLE_IP': '198.51.100.2',
+                                          'A2_HOST_IP': '198.51.100.1'}):
+            card = cogs.CogsCard()
+            self.assertEqual(card.host_ip, '198.51.100.1')
+            self.assertEqual(card.status_ip, '198.51.100.2')
+        # An explicit constructor argument beats the environment.
+        with mock.patch.dict(os.environ, {'A2_HOST_IP': '198.51.100.9'}):
+            self.assertEqual(cogs.CogsCard(host_ip='192.0.2.7').host_ip,
+                             '192.0.2.7')
 
     def test_ping_rejects_nonempty_payload_and_recovers(self):
         self.card.command(cogs.OP_PING, b'x')
@@ -390,7 +414,7 @@ class AfOverCogsTests(unittest.TestCase):
     CoGS chunking because the AF header carries length and CRC-16."""
 
     def test_af_frames_survive_cogs_send_chunking_and_data_events(self):
-        card = cogs.CogsCard()
+        card = cogs.CogsCard(host_ip='192.0.2.1')
         card.command(cogs.OP_CONNECT, cogs.connect_payload(0, 6504, '192.0.2.1'))
         self.assertEqual(card.drain_frames(), [(cogs.EV_CONNECTED, b'\x00\x00')])
         frames = [a2flash.frame('A', 0, b'\x00\x40\x06\x00\x01'),

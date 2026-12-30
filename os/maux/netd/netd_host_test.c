@@ -51,29 +51,34 @@ static void test_ipc(void)
     ip4_addr a;
     int n;
 
-    check(ip4_parse_dotted("198.51.100.2", &a) && a == IP4_A2, "ipc: a valid quad parses");
+    ip4_format_dotted(IP4_A2, b, sizeof b);
+    check(ip4_parse_dotted(b, &a) && a == IP4_A2, "ipc: a valid quad parses");
     check(ip4_parse_dotted("255.255.255.0", &a) && a == 0xFFFFFF00u, "ipc: a mask parses");
-    check(!ip4_parse_dotted("10.77.0.256", &a), "ipc: 256 is rejected");
-    check(!ip4_parse_dotted("10.77.0", &a), "ipc: three parts are rejected");
-    check(!ip4_parse_dotted("10.77.0.2.5", &a), "ipc: five parts are rejected");
+    check(!ip4_parse_dotted("198.51.100.256", &a), "ipc: 256 is rejected");
+    check(!ip4_parse_dotted("198.51.100", &a), "ipc: three parts are rejected");
+    check(!ip4_parse_dotted("198.51.100.2.5", &a), "ipc: five parts are rejected");
     check(!ip4_parse_dotted("", &a), "ipc: empty is rejected");
     check(!ip4_parse_dotted(".1.2.3", &a), "ipc: a leading dot is rejected");
     check(!ip4_parse_dotted("1.2.3.", &a), "ipc: a trailing dot is rejected");
     check(!ip4_parse_dotted("1.2.3.x", &a), "ipc: a non-digit is rejected");
-    n = ip4_format_dotted(IP4_PEER, b, sizeof b);
-    check(n == 9 && strcmp(b, "198.51.100.1") == 0, "ipc: the format is exact");
+    n = ip4_format_dotted(0xC6336401u, b, sizeof b);
+    check(n == 12 && strcmp(b, "198.51.100.1") == 0, "ipc: the format is exact");
+    check(ip4_parse_dotted("198.51.100.1", &a) && a == 0xC6336401u,
+          "ipc: an explicit RFC 5737 literal parses");
 
     netd_conf_default(&c);
     n = netd_conf_format(&c, b, sizeof b);
-    check(n > 0 && strstr(b, "ip 198.51.100.2") && strstr(b, "mtu 576"), "ipc: conf format");
+    { char needle[40], ipbuf[32]; ip4_format_dotted(IP4_A2, ipbuf, sizeof ipbuf);
+      snprintf(needle, sizeof needle, "ip %s", ipbuf);
+      check(n > 0 && strstr(b, needle) && strstr(b, "mtu 576"), "ipc: conf format"); }
     netd_conf_default(&c2);
     check(netd_conf_parse(b, n, &c2) == 5, "ipc: every conf key is set");
     check(c2.ip == c.ip && c2.mask == c.mask && c2.gw == c.gw && c2.dns == c.dns && c2.mtu == c.mtu,
           "ipc: the conf round trip is exact");
     netd_conf_default(&c2);
     c2.ip = 0x01010101u;
-    n = netd_conf_parse("ip 203.0.113.7\nmtu 999\nweird stuff\ndns 203.0.113.6\n", 44, &c2);
-    check(n == 2 && c2.ip == 0xCB007107u && c2.dns == 0xCB007106u && c2.mtu == 576,
+    n = netd_conf_parse("ip 198.51.100.7\nmtu 999\nweird stuff\ndns 198.51.100.6\n", 53, &c2);
+    check(n == 2 && c2.ip == 0xC6336407u && c2.dns == 0xC6336406u && c2.mtu == 576,
           "ipc: a malformed MTU leaves the field alone and unknown keys are ignored");
 
     netd_stat_zero(&st);
@@ -87,18 +92,22 @@ static void test_ipc(void)
     memset(&r, 0, sizeof r);
     r.kind = NETD_REQ_PING; r.dst = IP4_PEER; r.id = 4660; r.seq = 3;
     n = netd_req_format(&r, t, sizeof t);
-    check(n > 0 && strcmp(t, "ping 198.51.100.1 4660 3\n") == 0, "ipc: a ping request formats");
+    { char want[64], peer[32]; ip4_format_dotted(IP4_PEER, peer, sizeof peer);
+      snprintf(want, sizeof want, "ping %s 4660 3\n", peer);
+      check(n > 0 && strcmp(t, want) == 0, "ipc: a ping request formats"); }
     check(netd_req_parse(t, n, &r2) == 1 && r2.kind == NETD_REQ_PING &&
           r2.id == 4660 && r2.seq == 3, "ipc: a ping request parses");
     memset(&r, 0, sizeof r);
     r.kind = NETD_REQ_UDP; r.dst = IP4_PEER; r.sport = 40000; r.dport = 53;
     r.payload[0] = 0xAB; r.payload[1] = 0x00; r.plen = 2;
     n = netd_req_format(&r, t, sizeof t);
-    check(n > 0 && strstr(t, "udp 198.51.100.1 40000 53 ab00"), "ipc: a udp request formats");
+    { char needle[64], peer[32]; ip4_format_dotted(IP4_PEER, peer, sizeof peer);
+      snprintf(needle, sizeof needle, "udp %s 40000 53 ab00", peer);
+      check(n > 0 && strstr(t, needle), "ipc: a udp request formats"); }
     check(netd_req_parse(t, n, &r2) == 1 && r2.dport == 53 && r2.plen == 2 && r2.payload[0] == 0xAB,
           "ipc: a udp request parses");
-    check(netd_req_parse("udp 198.51.100.1 1 2 zz", 20, &r2) == 0, "ipc: bad hex is rejected");
-    check(netd_req_parse("ping 999.1.1.1 1 1", 17, &r2) == 0, "ipc: a bad address is rejected");
+    check(netd_req_parse("udp 198.51.100.1 1 2 zz", (int)strlen("udp 198.51.100.1 1 2 zz"), &r2) == 0, "ipc: bad hex is rejected");
+    check(netd_req_parse("ping 999.1.1.1 1 1", (int)strlen("ping 999.1.1.1 1 1"), &r2) == 0, "ipc: a bad address is rejected");
     check(netd_req_parse("nosuch 1", 8, &r2) == 0, "ipc: an unknown request is rejected");
 
     /* NETD_REQ_TCP (A2-715): round-trip, connect-only, malformed matrix. */
@@ -107,15 +116,17 @@ static void test_ipc(void)
     strcpy(r.tag, "echo42");
     r.payload[0] = 0xDE; r.payload[1] = 0xAD; r.payload[2] = 0xBE; r.plen = 3;
     n = netd_req_format(&r, t, sizeof t);
-    check(n > 0 && strstr(t, "tcp 198.51.100.1 7 echo42 deadbe"),
-          "ipc: a tcp request formats");
+    { char needle[64], peer[32]; ip4_format_dotted(IP4_PEER, peer, sizeof peer);
+      snprintf(needle, sizeof needle, "tcp %s 7 echo42 deadbe", peer);
+      check(n > 0 && strstr(t, needle),
+          "ipc: a tcp request formats"); }
     /* The daemon parses TCP requests with the mutable parser (its request
      * buffer is writable); the const parser stays ping/udp-only. */
     memset(&r2, 0, sizeof r2);
     check(netd_req_parse_mut(t, n, &r2) == 1 && r2.kind == NETD_REQ_TCP &&
           r2.dport == 7 && strcmp(r2.tag, "echo42") == 0 && r2.plen == 3 &&
           r2.payload[2] == 0xBE, "ipc: a tcp request parses (mut)");
-    check(netd_req_parse("tcp 198.51.100.1 80 probe1", 24, &r2) == 0,
+    check(netd_req_parse("tcp 198.51.100.1 80 probe1", (int)strlen("tcp 198.51.100.1 80 probe1"), &r2) == 0,
           "ipc: the const parser leaves tcp lines to the daemon");
     {
         char mb[1408];
@@ -169,12 +180,12 @@ static void test_ipc(void)
         check(netd_tcp_reply_parse(b, n, &rep2) == 1 && rep2.status == 0 &&
               rep2.dlen == 4 && rep2.data[2] == 0x00,
               "ipc: a tcp reply parses");
-        check(netd_tcp_reply_parse("status 1\nerrno 111\nbytes 0\ndata \n", 33, &rep2) == 1 &&
+        check(netd_tcp_reply_parse("status 1\nerrno 111\nbytes 0\ndata \n", (int)strlen("status 1\nerrno 111\nbytes 0\ndata \n"), &rep2) == 1 &&
               rep2.status == 1 && rep2.err == 111 && rep2.dlen == 0,
               "ipc: an empty tcp reply parses");
-        check(netd_tcp_reply_parse("status 0\nerrno 0\nbytes 9\ndata cafe0011\n", 41, &rep2) == 0,
+        check(netd_tcp_reply_parse("status 0\nerrno 0\nbytes 9\ndata cafe0011\n", (int)strlen("status 0\nerrno 0\nbytes 9\ndata cafe0011\n"), &rep2) == 0,
               "ipc: a tcp reply with a byte-count mismatch is rejected");
-        check(netd_tcp_reply_parse("errno 0\nbytes 0\ndata \n", 23, &rep2) == 0,
+        check(netd_tcp_reply_parse("errno 0\nbytes 0\ndata \n", (int)strlen("errno 0\nbytes 0\ndata \n"), &rep2) == 0,
               "ipc: a tcp reply without status is rejected");
         check(netd_tcp_tag_ok("a_B-9") == 1 && netd_tcp_tag_ok("") == 0 &&
               netd_tcp_tag_ok("a.b") == 0, "ipc: tag validation");
@@ -203,7 +214,7 @@ static void test_ifconfig(void)
     argv[3] = (char *)"255.0.0.0"; argv[4] = (char *)"mtu"; argv[5] = (char *)"240";
     check(ifc_apply(&c, 6, argv) == 0, "ifconfig: a full set applies");
     check(c.ip == 0xC6336409u && c.mask == 0xFF000000u && c.mtu == 240, "ifconfig: values applied");
-    argv[1] = (char *)"10.77.0.300";
+    argv[1] = (char *)"198.51.100.300";
     check(ifc_apply(&c, 2, argv) == 2, "ifconfig: a bad address is refused");
     argv[1] = (char *)"198.51.100.9"; argv[2] = (char *)"mtu"; argv[3] = (char *)"999";
     check(ifc_apply(&c, 4, argv) == 2, "ifconfig: an out-of-range MTU is refused");
@@ -217,8 +228,10 @@ static void test_ifconfig(void)
     netd_conf_default(&c);
     st.rx_packets = 1; st.tx_packets = 2; st.crc_errors = 3;
     n = ifc_format(&c, &st, NETD_TAP_PATH, 0, b, sizeof b);
-    check(n > 0 && strstr(b, "sl0") && strstr(b, "inet 198.51.100.2") &&
-          strstr(b, "netmask 255.255.255.0") && strstr(b, "mtu 576"), "ifconfig: the display");
+    { char ipbuf[32], needle[48]; ip4_format_dotted(c.ip, ipbuf, sizeof ipbuf);
+      snprintf(needle, sizeof needle, "inet %s", ipbuf);
+      check(n > 0 && strstr(b, "sl0") && strstr(b, needle) &&
+            strstr(b, "netmask 255.255.255.0") && strstr(b, "mtu 576"), "ifconfig: the display"); }
     check(strstr(b, "CRC errors 3") && strstr(b, "tap off"), "ifconfig: counters and tap state");
     n = ifc_format(&c, &st, NETD_TAP_PATH, 1, b, sizeof b);
     check(n > 0 && strstr(b, "tap on") && strstr(b, NETD_TAP_PATH), "ifconfig: the tap path is shown");
@@ -258,7 +271,7 @@ static void test_dns(void)
     rep[n + 4] = 0; rep[n + 5] = 1;      /* CLASS IN */
     rep[n + 6] = 0; rep[n + 7] = 0; rep[n + 8] = 0; rep[n + 9] = 60;
     rep[n + 10] = 0; rep[n + 11] = 4;    /* RDLENGTH 4 */
-    rep[n + 12] = 10; rep[n + 13] = 77; rep[n + 14] = 0; rep[n + 15] = 5;
+    rep[n + 12] = 198; rep[n + 13] = 51; rep[n + 14] = 100; rep[n + 15] = 5;
     check(dns_parse_reply(rep, n + 16, &r) == 0, "dns: a reply with pointers parses");
     check(r.id == 0x1234 && r.ancount == 1 && r.rcode == 0, "dns: id/ancount/rcode");
     check(r.naddrs == 1 && r.addrs[0] == 0xC6336405u, "dns: the A record address");
@@ -286,8 +299,8 @@ static void test_a2dump(void)
 
     for (i = 0; i < 128; i++) pkt[i] = 0;
     pkt[0] = 0x45; pkt[9] = IP4_PROTO_ICMP;
-    pkt[12] = 10; pkt[13] = 77; pkt[14] = 0; pkt[15] = 1;
-    pkt[16] = 10; pkt[17] = 77; pkt[18] = 0; pkt[19] = 2;
+    pkt[12] = 198; pkt[13] = 51; pkt[14] = 100; pkt[15] = 1;
+    pkt[16] = 198; pkt[17] = 51; pkt[18] = 100; pkt[19] = 2;
     pkt[20] = IP4_ICMP_ECHO; pkt[21] = 0;
     pkt[24] = 0x12; pkt[25] = 0x34; pkt[26] = 0; pkt[27] = 3;
     n = a2dump_format(pkt, 28, line, sizeof line);
@@ -484,8 +497,8 @@ static void test_nslookup_tap(void)
     pkt[0] = 0x45;
     pkt[2] = 0; pkt[3] = 71;
     pkt[8] = 64; pkt[9] = 17;
-    pkt[12] = 10; pkt[13] = 77; pkt[14] = 0; pkt[15] = 1;
-    pkt[16] = 10; pkt[17] = 77; pkt[18] = 0; pkt[19] = 2;
+    pkt[12] = 198; pkt[13] = 51; pkt[14] = 100; pkt[15] = 1;
+    pkt[16] = 198; pkt[17] = 51; pkt[18] = 100; pkt[19] = 2;
     /* UDP: sport 53 -> dport 55970, len 51. */
     pkt[20] = 0; pkt[21] = 53;
     pkt[22] = 0xDA; pkt[23] = 0xA2;

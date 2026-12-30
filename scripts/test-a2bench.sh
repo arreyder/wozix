@@ -10,13 +10,14 @@
 #      scripts/test-a2benchctl.py: the host tool against a model of the protocol
 #   3. scripts/check-a2bench.py: a2pxe.po fetches a2bench.bin, and a2benchctl drives it
 set -euo pipefail
+unset A2_APPLE_IP A2_GATEWAY_IP A2_PXE_SERVER A2_PXE_MAC
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 . "$ROOT/scripts/lib/stage-preflight.sh"
 stage_preflight_env "$ROOT" || exit 1
 VR="${A2_VRCPU:-$ROOT/tools/vendor/vrEmu6502/src}"
 W="$ROOT/build/a2bench-test"
-A2PXE_PO_SHA256=fed520b08b79e752d390321ef0cb46ca9b49d75fc20f661478f27ffe150fab0a   # A2-935's, repinned by A2-2018 fold (main-side stage1 evolved since the branch point)
+A2PXE_PO_SHA256=4454d6bdedbe6937312537e6c143c5bbeff9aeb681d2981f22a17743dd233710   # pin-ok: deterministic 140 KiB a2pxe.po with neutral RFC 5737 defaults (UP-3 / A2-4362)
 rm -rf "$W"
 mkdir -p "$W"
 

@@ -15,10 +15,21 @@ import (
 	"apple2-lab/internal/serialtrace"
 )
 
+// Lab addresses are injected, never baked in: A2_APPLE_IP and A2_HOST_IP
+// override the documentation-range defaults (RFC 5737, 192.0.2.0/24).
 var (
-	appleIP = netip.MustParseAddr("198.51.100.2")
-	hostIP  = netip.MustParseAddr("198.51.100.1")
+	appleIP = envAddr("A2_APPLE_IP", "192.0.2.2")
+	hostIP  = envAddr("A2_HOST_IP", "192.0.2.1")
 )
+
+func envAddr(name, def string) netip.Addr {
+	if v := os.Getenv(name); v != "" {
+		if a, err := netip.ParseAddr(v); err == nil {
+			return a
+		}
+	}
+	return netip.MustParseAddr(def)
+}
 
 // These routines generate and check test fixtures. The TUN bridge never uses
 // either routine to construct, modify, or validate a target reply.
@@ -340,7 +351,7 @@ func runIPTest(c *a2mon.Client, wire io.Writer, enabled bool, baud, count int, c
 	if enabled {
 		time.Sleep(120 * time.Millisecond) // let the incremental display catch up
 		rep.Screen, err = readTextPage(c)
-		if err != nil || !bytes.Contains([]byte(rep.Screen), []byte("IP 198.51.100.2")) {
+		if err != nil || !bytes.Contains([]byte(rep.Screen), []byte("IP "+appleIP.String())) {
 			return rep, fmt.Errorf("network A2TOP text missing: %w", err)
 		}
 	}

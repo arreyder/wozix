@@ -44,14 +44,18 @@ typedef struct {
 } maux_route;
 
 /* The built-in table used when /etc/route.conf is absent or empty. The W5100
- * link and its host gateway are the bench's and the CoGS subnet is the named
- * lab default; the metric picks the W5100 default when both chips are present.
- * The sl0 routes are synthesized from netd.conf by rt_sl0_routes(), so the
- * serial link participates without being duplicated here. */
+ * link and its host gateway use RFC 5737 documentation addresses and the CoGS
+ * subnet is a second documentation network; the metric picks the W5100 default
+ * when both chips are present. The sl0 routes are synthesized from netd.conf
+ * by rt_sl0_routes(), so the serial link participates without being duplicated
+ * here. A private adapter may override the default at compile time with
+ * -DMAUX_ROUTE_DEFAULT_TEXT=...; the neutral default stays public-safe. */
+#ifndef MAUX_ROUTE_DEFAULT_TEXT
 #define MAUX_ROUTE_DEFAULT_TEXT \
     "192.0.2.0/24 dev w5100 src 192.0.2.2\n" \
-    "203.0.113.0/24 dev cogs\n" \
+    "198.51.100.0/24 dev cogs\n" \
     "default dev w5100 via 192.0.2.1 metric 100 src 192.0.2.2\n"
+#endif
 
 static inline int rt_space(char c)
 {

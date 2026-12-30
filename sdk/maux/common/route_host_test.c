@@ -94,12 +94,12 @@ static void test_parse(void)
     n = parse("default dev w5100 metric 255\n", tab, RT_MAX);
     check(n == 1 && tab[0].metric == 255, "parse: metric 255");
 
-    n = parse("203.0.113.0/8 dev w5100\n172.16.0.0/12 dev cogs\n", tab, RT_MAX);
+    n = parse("203.0.113.0/8 dev w5100\n192.0.2.0/12 dev cogs\n", tab, RT_MAX);
     check(n == 2 && tab[0].iface == MAUX_IFACE_W5100 && tab[1].iface == MAUX_IFACE_COGS,
           "parse: two lines in order");
 
     n = parse("# a comment\n\n203.0.113.0/8 dev w5100 # tail\r\n\r\n", tab, RT_MAX);
-    check(n == 1 && tab[0].dst == 0xCB007100u, "parse: comments, blanks and CRLF");
+    check(n == 1 && tab[0].dst == 0xCB000000u, "parse: comments, blanks and CRLF");
 
     n = parse("203.0.113.0/8\tdev\tw5100\n", tab, RT_MAX);
     check(n == 1, "parse: tab separators");
@@ -368,13 +368,13 @@ static void test_defaults(void)
     check(r == 0 && out.iface == MAUX_IFACE_W5100 && out.prefix == 24 &&
           out.has_src && out.src == 0xC0000202u,
           "defaults: the W5100 subnet");
-    r = lookup_default(MAUX_IFACE_W5100, 0xCB007109u, &out);
+    r = lookup_default(MAUX_IFACE_W5100, 0xC6336409u, &out);
     check(r == 0 && out.prefix == 0 && out.gateway == 0xC0000201u,
           "defaults: off-subnet uses the W5100 default");
     r = lookup_default(MAUX_IFACE_CHIPS, 0x08080808u, &out);
     check(r == 0 && out.iface == MAUX_IFACE_W5100 && out.metric == 100,
           "defaults: the W5100 default wins when both chips are present");
-    r = lookup_default(MAUX_IFACE_COGS, 0xCB007109u, &out);
+    r = lookup_default(MAUX_IFACE_COGS, 0xC6336409u, &out);
     check(r == 0 && out.iface == MAUX_IFACE_COGS && out.prefix == 24,
           "defaults: the CoGS subnet on a CoGS machine");
     r = lookup_default(MAUX_IFACE_COGS, 0x08080808u, &out);

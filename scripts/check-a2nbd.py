@@ -36,6 +36,10 @@ import subprocess
 import sys
 import threading
 
+# Keep child image/tool defaults deterministic when the lab shell exports A2_*.
+for _env in ('A2_APPLE_IP', 'A2_GATEWAY_IP', 'A2_PXE_SERVER', 'A2_PXE_MAC'):
+    os.environ.pop(_env, None)
+
 SIM, W, PO, ROOT = sys.argv[1:5]
 sys.path.insert(0, os.path.join(ROOT, 'tools'))
 import a2pxed as px  # noqa: E402

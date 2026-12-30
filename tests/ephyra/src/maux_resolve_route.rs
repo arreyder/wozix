@@ -50,9 +50,9 @@ use std::sync::OnceLock;
 
 // ---- pinned A2-1374 sources and host oracles (2fe464ba) ----
 
-/// `sdk/maux/include/route_core.h` at A2-1374 `2fe464ba`.
+/// `sdk/maux/include/route_core.h` at UP-B/A2-4379 `498a5103` (pin-ok: exact neutral route defaults).
 pub const MRR_ROUTE_CORE_H_SHA: &str =
-    "7fb4cb4390b062d17d4f966eb21f90a81d6d54b45f2dbf2b6865ca6b221230c0";
+    "fa7646a1f295fa67fa03b8d68930d8317c71730f2549990ff600e44c675eec25";
 /// `sdk/maux/include/resolve_core.h` at A2-1374 `2fe464ba`.
 pub const MRR_RESOLVE_CORE_H_SHA: &str =
     "f06d458dc199197e75d4a78e519958e87b063d554de668754f45e0ebe88eca7b";
@@ -68,12 +68,12 @@ pub const MRR_DNS_CORE_H_SHA: &str =
 /// `os/maux/netd/vjhc.h` (included by `ipv4_core.h`).
 pub const MRR_VJHC_H_SHA: &str =
     "155885dd3d55553912b98f5c608c19225ee7ecdc97593f820bfd2d769f171ee7";
-/// `sdk/maux/common/route_host_test.c` (the A2-1374 route oracle, 93 checks).
+/// `sdk/maux/common/route_host_test.c` (the A2-1374 route oracle, 93 checks; UP-B/A2-4379 `498a5103`).
 pub const MRR_ROUTE_HOST_TEST_SHA: &str =
-    "bf98980de2c37e46c13542204287c53ecb6b52026f7072620ddd81eccc3147b4";
-/// `sdk/maux/common/resolve_host_test.c` (the resolver oracle, 111 checks).
+    "48936a5af111d67b13e212f0228e5c715927ec37ac54f390ae64f523a7252283";
+/// `sdk/maux/common/resolve_host_test.c` (the resolver oracle, 111 checks; UP-B/A2-4379 `498a5103`).
 pub const MRR_RESOLVE_HOST_TEST_SHA: &str =
-    "d890fad49cfada3784db8517da25bb7ac354d98d4399fe05329268b2c9706ec2";
+    "b0b89a7ecfc9f08dcc89d861ca7d15cfe9a463e2c09a332e81065e8fbf2020f8";
 
 // ---- tree resolution ----
 

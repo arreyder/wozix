@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""A2-1805 -- the a2e0 hostname surface, host-side.
+"""A2-1805 -- the neutral workstation hostname surface, host-side.
 
 Checks the tree itself (no guest boot):
-  * etc/hostname is `a2e0` -- the file /bin/hostname(1) and httpd read;
-  * etc/hosts maps a2e0 / a2e0.wozix.org to 192.0.2.2 and still resolves
+  * etc/hostname is `wozix` -- the file /bin/hostname(1) and httpd read;
+  * etc/hosts maps wozix / wozix.wozix.org to 192.0.2.2 and still resolves
     apple2e and apple2e.local (backward compatibility);
   * the workstation image stages etc/hostname in /etc;
   * hostname(1) built from apps/maux/hostname.c prints the file's first
@@ -62,7 +62,7 @@ TMP.mkdir(parents=True, exist_ok=True)
 
 # --- 1. the tracked card configuration ------------------------------------
 hn = read('etc/hostname').decode().strip()
-check(hn == 'a2e0', 'etc/hostname is a2e0', repr(hn))
+check(hn == 'wozix', 'etc/hostname is wozix', repr(hn))
 
 
 def hosts_names(name):
@@ -75,10 +75,10 @@ def hosts_names(name):
     return out
 
 
-check(hosts_names('a2e0') == ['192.0.2.2'], 'etc/hosts: a2e0 -> 192.0.2.2',
-      repr(hosts_names('a2e0')))
-check(hosts_names('a2e0.wozix.org') == ['192.0.2.2'],
-      'etc/hosts: a2e0.wozix.org -> 192.0.2.2', repr(hosts_names('a2e0.wozix.org')))
+check(hosts_names('wozix') == ['192.0.2.2'], 'etc/hosts: wozix -> 192.0.2.2',
+      repr(hosts_names('wozix')))
+check(hosts_names('wozix.wozix.org') == ['192.0.2.2'],
+      'etc/hosts: wozix.wozix.org -> 192.0.2.2', repr(hosts_names('wozix.wozix.org')))
 check('192.0.2.2' in hosts_names('apple2e'),
       'etc/hosts: apple2e still resolves (alias preserved)', repr(hosts_names('apple2e')))
 check(hosts_names('apple2e.local') == ['127.0.0.1'],
@@ -109,26 +109,26 @@ def run_hn(args=()):
                           cwd=ROOT, env=env)
 
 
-hnpath.write_bytes(b'a2e0\n')
+hnpath.write_bytes(b'wozix\n')
 p = run_hn()
-check(p.returncode == 0 and p.stdout == b'a2e0\n',
-      'hostname(1): prints a2e0 from /etc/hostname', repr(p.stdout))
-hnpath.write_bytes(b'a2e0\r\n')
+check(p.returncode == 0 and p.stdout == b'wozix\n',
+      'hostname(1): prints wozix from /etc/hostname', repr(p.stdout))
+hnpath.write_bytes(b'wozix\r\n')
 p = run_hn()
-check(p.returncode == 0 and p.stdout == b'a2e0\n',
+check(p.returncode == 0 and p.stdout == b'wozix\n',
       'hostname(1): trims a CRLF line', repr(p.stdout))
-hnpath.write_bytes(b'a2e0.wozix.org\n')
+hnpath.write_bytes(b'wozix.wozix.org\n')
 p = run_hn()
-check(p.returncode == 0 and p.stdout == b'a2e0.wozix.org\n',
+check(p.returncode == 0 and p.stdout == b'wozix.wozix.org\n',
       'hostname(1): prints the stored first token', repr(p.stdout))
 hnpath.unlink()
 p = run_hn()
 check(p.returncode == 0 and p.stdout == b'apple2e\n',
       'hostname(1): apple2e fallback when the file is missing', repr(p.stdout))
 
-p = run_hn(['a2e0'])
-check(p.returncode == 0 and hnpath.read_bytes() == b'a2e0\n',
-      'hostname(1): `hostname a2e0` writes /etc/hostname', repr(hnpath.read_bytes()))
+p = run_hn(['wozix'])
+check(p.returncode == 0 and hnpath.read_bytes() == b'wozix\n',
+      'hostname(1): `hostname wozix` writes /etc/hostname', repr(hnpath.read_bytes()))
 p = run_hn(['bad name'])
 check(p.returncode != 0 and b'invalid' in p.stderr,
       'hostname(1): rejects a name with a space')
@@ -172,18 +172,18 @@ int main(int argc, char **argv)
 }
 ''')
 subprocess.check_call(['cc'] + flags() + ['-o', str(core), str(src)], cwd=ROOT)
-p = subprocess.run([str(core), str(ROOT / 'etc/hosts'), 'a2e0',
-                    'a2e0.wozix.org', 'apple2e', 'apple2e.local', 'nope.invalid'],
+p = subprocess.run([str(core), str(ROOT / 'etc/hosts'), 'wozix',
+                    'wozix.wozix.org', 'apple2e', 'apple2e.local', 'nope.invalid'],
                    capture_output=True, cwd=ROOT, env=env, text=True)
 res = {}
 for line in p.stdout.splitlines():
     parts = line.split(' ')
     if len(parts) >= 2:
         res[parts[0]] = (int(parts[1]), parts[2:])
-check(p.returncode == 0 and res.get('a2e0') == (1, ['192.0.2.2']),
-      'resolve core: a2e0 -> 192.0.2.2', repr(res.get('a2e0')))
-check(res.get('a2e0.wozix.org') == (1, ['192.0.2.2']),
-      'resolve core: a2e0.wozix.org -> 192.0.2.2', repr(res.get('a2e0.wozix.org')))
+check(p.returncode == 0 and res.get('wozix') == (1, ['192.0.2.2']),
+      'resolve core: wozix -> 192.0.2.2', repr(res.get('wozix')))
+check(res.get('wozix.wozix.org') == (1, ['192.0.2.2']),
+      'resolve core: wozix.wozix.org -> 192.0.2.2', repr(res.get('wozix.wozix.org')))
 ae = res.get('apple2e', (0, []))
 check(ae[0] == 2 and '127.0.0.1' in ae[1] and '192.0.2.2' in ae[1],
       'resolve core: apple2e lists both loopback and 192.0.2.2', repr(ae))

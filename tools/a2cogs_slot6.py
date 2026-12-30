@@ -17,6 +17,7 @@ encoders/decoders, and a deterministic card model used by
 tools/test-a2cogs_slot6.py.  It never opens /dev/ttyUSB0, MAME or Docker.
 """
 import ipaddress
+import os
 import struct
 
 # I/O register offsets from docs/hardware/a2cogs/techref.md Chapter 2.
@@ -455,9 +456,11 @@ class CogsCard:
     firmware does.  `sent_data` returns the bytes delivered from SEND frames.
     """
 
-    def __init__(self, host_ip='192.0.2.1', host_port=6504, caps=0xFF,
+    # host_ip/status_ip default from A2_HOST_IP/A2_APPLE_IP, else RFC 5737
+    # documentation addresses; pass them explicitly in tests.
+    def __init__(self, host_ip=None, host_port=6504, caps=0xFF,
                  fw_major=1, fw_minor=51, proto=4):
-        self.host_ip = host_ip
+        self.host_ip = host_ip or os.environ.get('A2_HOST_IP') or '192.0.2.1'
         self.host_port = host_port
         self.caps = caps
         self.fw_major = fw_major
@@ -474,7 +477,7 @@ class CogsCard:
         self.timer_probe_bytes = 0
         self.cardcfg = encode_cardcfg()
         self.link_state = 2
-        self.status_ip = '192.0.2.2'
+        self.status_ip = os.environ.get('A2_APPLE_IP') or '192.0.2.2'
         self.rssi_dbm = -55
         self.free_heap_kb = 180
         self.temp_c10 = 412

@@ -39,8 +39,8 @@ static void test_hosts(void)
     n = rc_hosts_lookup("127.0.0.1 localhost\n", 20, "localhost", out, sizeof out);
     check(n == 1 && strcmp(out, "127.0.0.1") == 0, "hosts: one line, one name");
 
-    n = rc_hosts_lookup("203.0.113.5 lab1 lab-host apple2e\n", 30, "lab-host", out, sizeof out);
-    check(n == 1 && strcmp(out, "203.0.113.5") == 0, "hosts: several names per line");
+    n = rc_hosts_lookup("192.0.2.5 lab1 lab-host apple2e\n", 31, "lab-host", out, sizeof out);
+    check(n == 1 && strcmp(out, "192.0.2.5") == 0, "hosts: several names per line");
 
     n = rc_hosts_lookup("127.0.0.1 lab.local\n", 21, "LAB.LOCAL", out, sizeof out);
     check(n == 1, "hosts: names match case-insensitively");
@@ -54,9 +54,9 @@ static void test_hosts(void)
     n = rc_hosts_lookup("\r\n127.0.0.1\tlab.local\r\n\r\n", 26, "lab.local", out, sizeof out);
     check(n == 1 && strcmp(out, "127.0.0.1") == 0, "hosts: blank lines and CRLF tolerated");
 
-    n = rc_hosts_lookup("127.0.0.1 a\n203.0.113.2 a\n", 24, "a", out, sizeof out);
+    n = rc_hosts_lookup("127.0.0.1 a\n192.0.2.2 a\n", 25, "a", out, sizeof out);
     check(n == 2 && strcmp(out, "127.0.0.1") == 0 &&
-          strcmp(out + 10, "203.0.113.2") == 0, "hosts: two lines, two addresses in order");
+          strcmp(out + 10, "192.0.2.2") == 0, "hosts: two lines, two addresses in order");
 
     n = rc_hosts_lookup("127.0.0.1 lab1\n", 16, "lab", out, sizeof out);
     check(n == 0, "hosts: a name must match a whole field");
@@ -67,7 +67,7 @@ static void test_hosts(void)
     n = rc_hosts_lookup("# only a comment\n", 17, "x", out, sizeof out);
     check(n == 0, "hosts: comment-only text");
 
-    n = rc_hosts_lookup("127.0.0.1 a\n203.0.113.2 a\n203.0.113.3 a\n", 37, "a", out, sizeof out);
+    n = rc_hosts_lookup("127.0.0.1 a\n192.0.2.2 a\n192.0.2.3 a\n", 39, "a", out, sizeof out);
     check(n == 3, "hosts: three matching lines");
 
     {
@@ -137,25 +137,25 @@ static void test_resolv(void)
     rc_resolv r;
     const char *s;
 
-    s = "nameserver 192.0.2.1\n";
+    s = "nameserver 198.51.100.1\n";
     check(rc_resolv_parse(s, L(s), &r) == 1 && r.has_ns &&
-          r.ns == 0xC0000201u, "resolv: one nameserver");
+          r.ns == 0xC6336401u, "resolv: one nameserver");
 
-    s = "nameserver 192.0.2.1\nnameserver 203.0.113.1\nnameserver 1.1.1.1\nnameserver 8.8.8.8\n";
-    check(rc_resolv_parse(s, L(s), &r) == 1 && r.has_ns && r.ns == 0xC0000201u,
+    s = "nameserver 198.51.100.1\nnameserver 203.0.113.1\nnameserver 1.1.1.1\nnameserver 8.8.8.8\n";
+    check(rc_resolv_parse(s, L(s), &r) == 1 && r.has_ns && r.ns == 0xC6336401u,
           "resolv: only the first nameserver is kept");
 
-    s = "nameserver 300.1.1.1\nnameserver 203.0.113.1\n";
+    s = "nameserver 300.1.1.1\nnameserver 192.0.2.1\n";
     check(rc_resolv_parse(s, L(s), &r) == 1 && r.has_ns &&
-          r.ns == 0x0A000001u, "resolv: an invalid nameserver is skipped");
+          r.ns == 0xC0000201u, "resolv: an invalid nameserver is skipped");
 
     s = "search a.com b.org\n";
     check(rc_resolv_parse(s, L(s), &r) == 0 && r.nsearch == 2 &&
           strcmp(r.search[0], "a.com") == 0 && strcmp(r.search[1], "b.org") == 0,
           "resolv: search keeps the domains");
 
-    s = "# comment\n\nnameserver\t203.0.113.1 # trailing\n";
-    check(rc_resolv_parse(s, L(s), &r) == 1 && r.ns == 0x0A000001u,
+    s = "# comment\n\nnameserver\t192.0.2.1 # trailing\n";
+    check(rc_resolv_parse(s, L(s), &r) == 1 && r.ns == 0xC0000201u,
           "resolv: comments, tabs and blank lines");
 
     s = "domain b.com\nsearch a.com\n";
@@ -166,7 +166,7 @@ static void test_resolv(void)
     check(rc_resolv_parse(s, L(s), &r) == 0 && r.nsearch == RC_SEARCH_MAX,
           "resolv: search domains capped at RC_SEARCH_MAX");
 
-    s = "nameserver 203.0.113.1\r\n";
+    s = "nameserver 192.0.2.1\r\n";
     check(rc_resolv_parse(s, L(s), &r) == 1 && r.has_ns, "resolv: CRLF nameserver line");
 
     s = "nameserver 1.1.1.1";
@@ -476,16 +476,16 @@ static void test_text(void)
 
     check(rc_ip4_format(0, buf, sizeof buf) == 7 && strcmp(buf, "0.0.0.0") == 0,
           "format: 0.0.0.0");
-    check(rc_ip4_format(0xC0000202u, buf, sizeof buf) == 9 &&
-          strcmp(buf, "192.0.2.2") == 0, "format: 192.0.2.2");
-    check(rc_ip4_format(0xCB0071FAu, buf, sizeof buf) == 14 &&
+    check(rc_ip4_format(0xC6336402u, buf, sizeof buf) == 12 &&
+          strcmp(buf, "198.51.100.2") == 0, "format: 198.51.100.2");
+    check(rc_ip4_format(0xCB0071FAu, buf, sizeof buf) == 13 &&
           strcmp(buf, "203.0.113.250") == 0, "format: three-digit octets");
     check(rc_ip4_format(0xFFFFFFFFu, buf, sizeof buf) == 15 &&
           strcmp(buf, "255.255.255.255") == 0, "format: 255.255.255.255");
     check(rc_ip4_format(1, buf, 8) == 0, "format: a cap below 16 fails");
 
-    rc_ip4_bytes(0xC0000202u, b);
-    check(b[0] == 10 && b[1] == 42 && b[2] == 0 && b[3] == 2,
+    rc_ip4_bytes(0xC6336402u, b);
+    check(b[0] == 198 && b[1] == 51 && b[2] == 100 && b[3] == 2,
           "bytes: wire order");
 }
 

@@ -1,4 +1,4 @@
-# /etc/ssh/sshd_config.d/wozix.conf on bench-a (A2-1075, Stage 1)
+# /etc/ssh/sshd_config.d/wozix.conf on a Linux host (A2-1075, Stage 1)
 #
 # SSH terminates here; this Match block turns an authenticated session into
 # the bridge to the Apple IIe's terminal.  No credentials live in this file or
@@ -12,16 +12,17 @@
 #
 # Users: add an entry for the //e in ~/.ssh/config:
 #   Host apple2e
-#       HostName bench-a            # or bench-a.lan on the LAN
+#       HostName wozix            # replace with the host's LAN address
 #       User wozix
 #       IdentityFile ~/.ssh/id_ed25519
 # then `ssh apple2e` lands on the Wozix login prompt.
 #
 # A2-1471: public-key-only access.  Requires OpenSSH >= 8.4 for
 # ExposeAuthInfo.  Only the listed account may log in over SSH (global
-# directive; drop it if bench-a serves other SSH users).  For a private-only
+# directive; drop it if the host serves other SSH users).  For a private-only
 # door, also add `ListenAddress 192.0.2.1` here (global) so sshd itself
-# binds the private net0 link.
+# binds the private link.  The 192.0.2.x addresses are RFC 5737 documentation
+# placeholders; use loopback or RFC1918 addresses in a real deployment.
 AllowUsers wozix
 
 Match User wozix
@@ -29,7 +30,8 @@ Match User wozix
     # hangs up after 10 idle minutes and never outlives an hour.  The bridge
     # re-checks the key-only policy itself: --require-ssh-auth refuses to
     # start unless $SSH_USER_AUTH proves a publickey authentication, and the
-    # default private-target guard refuses a non-loopback/RFC1918 --host.
+    # default private-target guard refuses a non-loopback/RFC1918 --host
+    # (pass --allow-public explicitly only when that is intended).
     ForceCommand /opt/wozix/wozix-ssh-bridge.py --host 192.0.2.2 --port 23 --idle-timeout 600 --max-session 3600 --crlf --strip-iac --require-ssh-auth --max-sessions 4 --bind 192.0.2.1
     PermitTTY yes
     # Key-only: no password, no keyboard-interactive, no empty password, and

@@ -6,8 +6,8 @@ then on the machine is an instrument with no keyboard: this tool talks to it ove
 (UDP, the port a2pxe sends from, 6503 on the bench) or the Super Serial Card in slot 2 (9600 8N1,
 which also takes the text console help/status/info/boot/reboot).
 
-    a2pxed.py --payload build/a2pxe/a2bench.bin            # once, on 192.0.2.1; boots the //e
-    a2benchctl.py ping                                      # --udp 192.0.2.2:6503 is the default
+    a2pxed.py --payload build/a2pxe/a2bench.bin            # once, on the host; boots the //e
+    a2benchctl.py ping                                      # --udp defaults to $A2_BENCH_UDP
     a2benchctl.py info
     a2benchctl.py peek 0x0800 64                            # main memory; --aux for the other bank
     a2benchctl.py poke 0x2000 a9ff8d00c060                  # or --file; --unsafe for page 0-1, I/O
@@ -45,7 +45,7 @@ try:
 except ImportError:                         # not on this platform: UDP only
     termios = None
 
-DEFAULT_UDP = '192.0.2.2:6503'
+DEFAULT_UDP = os.environ.get('A2_BENCH_UDP') or ('%s:6503' % os.environ.get('A2_APPLE_IP', '192.0.2.2'))
 BC_PING, BR_PONG = 0x20, 0x21
 BC_INFO, BR_INFO = 0x22, 0x23
 BC_PEEK, BR_DATA = 0x24, 0x25

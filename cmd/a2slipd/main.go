@@ -21,12 +21,22 @@ import (
 	"syscall"
 )
 
+// envOr returns the environment value for name, or def when unset or empty.
+// Lab addresses come from the environment (or -peer/-ip flags), never from
+// baked-in defaults; the fallback is an RFC 5737 documentation address.
+func envOr(name, def string) string {
+	if v := os.Getenv(name); v != "" {
+		return v
+	}
+	return def
+}
+
 func main() {
 	listen := flag.String("listen", "", "TCP address to listen on (host:port)")
 	dev := flag.String("dev", "", "serial device or FIFO to open instead")
 	pcapFile := flag.String("pcap", "", "write a raw-IP pcap here")
-	peerAddr := flag.String("peer", "198.51.100.1", "our address (the gateway)")
-	appleAddr := flag.String("ip", "198.51.100.2", "the Apple's address")
+	peerAddr := flag.String("peer", envOr("A2_GATEWAY_IP", "192.0.2.1"), "our address (the gateway); env A2_GATEWAY_IP")
+	appleAddr := flag.String("ip", envOr("A2_APPLE_IP", "192.0.2.2"), "the Apple's address; env A2_APPLE_IP")
 	mtu := flag.Int("mtu", 576, "link MTU (240..576)")
 	tunName := flag.String("tun", "", "route raw IPv4 through this Linux TUN interface (needs CAP_NET_ADMIN); empty = the built-in zero-root peer")
 	pppMode := flag.Bool("ppp", false, "speak PPP (RFC 1661/1662/1332 + VJHC) instead of SLIP")

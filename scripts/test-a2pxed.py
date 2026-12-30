@@ -486,14 +486,18 @@ class ImageBuilder(Tmp):
         if not (os.path.exists(self.STAGE1) and os.path.exists(self.LOADER)):
             self.skipTest('build/a2boot/stage1.bin and build/a2pxe/a2pxe.bin are not built')
 
-    def run_builder(self, *opts, loader=None, stage1=None):
+    def run_builder(self, *opts, loader=None, stage1=None, env=None):
         out = os.path.join(self.dir.name, 'out.po')
+        child_env = {k: v for k, v in os.environ.items()
+                     if k not in ('A2_APPLE_IP', 'A2_GATEWAY_IP', 'A2_PXE_SERVER', 'A2_PXE_MAC')}
+        if env:
+            child_env.update(env)
         r = subprocess.run([sys.executable, '-I', '-B', os.path.join(ROOT, 'scripts/a2pxe_image.py'),
                             '--stage1', stage1 or self.STAGE1, '--loader', loader or self.LOADER,
-                            '--out', out, *opts], capture_output=True, text=True)
+                            '--out', out, *opts], capture_output=True, text=True, env=child_env)
         return r, out
 
-    def test_defaults_are_the_bench(self):
+    def test_defaults_are_neutral_rfc5737(self):
         r, out = self.run_builder()
         self.assertEqual(r.returncode, 0, r.stderr)
         img = rb(out)
@@ -502,7 +506,30 @@ class ImageBuilder(Tmp):
         self.assertEqual(img[0], 0x01, 'the boot signature')
         cfg = img.find(b'PXCF')
         self.assertEqual(img[cfg + 4:cfg + 27], bytes([3, 192, 0, 2, 2, 255, 255, 255, 0, 192, 0, 2, 1, 192, 0, 2, 1])
-                         + bytes.fromhex('02a22e198301'))
+                         + bytes.fromhex('02a200000001'))
+
+    def test_environment_overrides_defaults(self):
+        r, out = self.run_builder(env={'A2_APPLE_IP': '203.0.113.9', 'A2_GATEWAY_IP': '203.0.113.254',
+                                       'A2_PXE_SERVER': '203.0.113.1', 'A2_PXE_MAC': '02:a2:00:00:00:44'})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        img = rb(out)
+        self.assertIn('server 203.0.113.1 port 6502', r.stdout)
+        cfg = img.find(b'PXCF')
+        self.assertEqual(img[cfg + 4:cfg + 27], bytes([3, 203, 0, 113, 9, 255, 255, 255, 0, 203, 0, 113, 254, 203, 0, 113, 1])
+                         + bytes.fromhex('02a200000044'))
+
+    def test_image_from_explicit_inputs(self):
+        # Explicit RFC 5737 CLI inputs; the clean-env defaults have their own test.
+        r, out = self.run_builder('--ip', '192.0.2.2', '--gw', '192.0.2.1',
+                                  '--server', '192.0.2.1', '--mac', '02:a2:00:00:00:01')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        img = rb(out)
+        self.assertEqual(len(img), 143360)
+        self.assertIn('server 192.0.2.1 port 6502', r.stdout)
+        self.assertEqual(img[0], 0x01, 'the boot signature')
+        cfg = img.find(b'PXCF')
+        self.assertEqual(img[cfg + 4:cfg + 27], bytes([3, 192, 0, 2, 2, 255, 255, 255, 0, 192, 0, 2, 1, 192, 0, 2, 1])
+                         + bytes.fromhex('02a200000001'))
 
     def test_the_same_inputs_give_the_same_bytes(self):
         a = rb(self.run_builder()[1])
@@ -521,18 +548,18 @@ class ImageBuilder(Tmp):
 
     def test_options_reach_the_image(self):
         r, out = self.run_builder('--ip', '203.0.113.9', '--mask', '255.255.0.0', '--gw', '203.0.113.254',
-                                  '--server', '203.0.113.1', '--mac', 'REDACTED-MAC-22', '--port', '7000',
+                                  '--server', '203.0.113.1', '--mac', '02:a2:00:00:00:22', '--port', '7000',
                                   '--local-port', '7001', '--w5100-slot', '5', '--name', 'boot')
         self.assertEqual(r.returncode, 0, r.stderr)
         img = rb(out)
         c = img.find(b'PXCF')
-        self.assertEqual(img[c + 4:c + 31], bytes([5, 192, 168, 7, 9, 255, 255, 0, 0, 192, 168, 7, 254, 192, 168, 7, 1,
-                                                  0xAA, 0xBB, 0xCC, 0, 0x11, 0x22]) + struct.pack('<HH', 7000, 7001))
+        self.assertEqual(img[c + 4:c + 31], bytes([5, 203, 0, 113, 9, 255, 255, 0, 0, 203, 0, 113, 254, 203, 0, 113, 1,
+                                                  0x02, 0xA2, 0, 0, 0, 0x22]) + struct.pack('<HH', 7000, 7001))
         self.assertEqual(img[c + 31:c + 35], b'boot')
         self.assertEqual(img[c + 35], 0)
 
     def test_refusals(self):
-        for what, opts in (('ip', ('--ip', '10.42.0')), ('ip range', ('--ip', '10.42.0.256')), ('ip word', ('--server', 'localhost')),
+        for what, opts in (('ip', ('--ip', '192.0.2')), ('ip range', ('--ip', '192.0.2.256')), ('ip word', ('--server', 'localhost')),
                            ('mac', ('--mac', '02:a2:2e:19:83')), ('mac hex', ('--mac', '02:a2:2e:19:83:zz')),
                            ('slot 0', ('--w5100-slot', '0')), ('slot 8', ('--w5100-slot', '8')),
                            ('port 0', ('--port', '0')), ('port 65536', ('--local-port', '65536')),

@@ -48,6 +48,7 @@ this drop-in in --host-only mode when no card is staged.
 import argparse
 import hashlib
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -81,7 +82,7 @@ EXPECTED = {
     ),
     "route": (
         27749,
-        "fa584da35f4870bd97fd4abb22d0f8c12f4ce70b668bde36df6639e96fa0f48a",
+        "6acd5ff2fff1b2162800b0c28052c9f44c714fe84e6882a1f976fecbca230587",
     ),
 }
 
@@ -318,12 +319,23 @@ def ip4_parse_bytes(b: bytes) -> Optional[int]:
     return (b[0] << 24) | (b[1] << 16) | (b[2] << 8) | b[3]
 
 
+def c_ip4_default(name: str) -> int:
+    header = (ROOT / "os/maux/netd/ipv4_core.h").read_text()
+    m = re.search(r"^#define\s+%s\s+(0x[0-9a-fA-F]+)u?\b" % name,
+                  header, re.M)
+    if m is None:
+        raise SetupError("ipv4_core.h has no %s default" % name)
+    return int(m.group(1), 16)
+
+
 def netd_conf_default() -> Dict[str, int]:
+    ip = c_ip4_default("IP4_A2")
+    peer = c_ip4_default("IP4_PEER")
     return {
-        "ip": ip4_parse_dotted("198.51.100.2"),
-        "mask": ip4_parse_dotted("255.255.255.0"),
-        "gw": ip4_parse_dotted("198.51.100.1"),
-        "dns": ip4_parse_dotted("198.51.100.1"),
+        "ip": ip,
+        "mask": 0xFFFFFF00,
+        "gw": peer,
+        "dns": peer,
         "mtu": 576,
     }
 
@@ -813,8 +825,8 @@ ROUTE_USAGE = ("usage: route [-n] | route get <dest> | route show | "
                "route add default gw <ip>\n")
 ROUTE_DEFAULT_TEXT = (
     "192.0.2.0/24 dev w5100 src 192.0.2.2\n"
-    "203.0.113.0/24 dev cogs\n"
-    "default dev w5100 via 10.42.0.1 metric 100 src 192.0.2.2\n"
+    "198.51.100.0/24 dev cogs\n"
+    "default dev w5100 via 192.0.2.1 metric 100 src 192.0.2.2\n"
 )
 RT_MAX = 32
 RT_TOK_MAX = 24
@@ -2617,7 +2629,7 @@ def ifconfig_display(g: Guest) -> None:
          "trailing extra usage"),
         (["ifconfig", "sl0", "1.2.3.4", "netmask", "255.255.255.0",
           "mtu", "240"], "valid all"),
-        (["ifconfig", "sl0", "203.0.113.9", "mtu", "576", "netmask",
+        (["ifconfig", "sl0", "198.51.100.9", "mtu", "576", "netmask",
           "255.255.0.0", "mtu", "241"], "duplicate last wins"),
     ):
         expect_model(g, "ifconfig", argv, cfg={}, what="ifconfig " + label)
@@ -2632,13 +2644,13 @@ def ifconfig_apply(g: Guest) -> None:
                  ["ifconfig", "sl0", "203.0.113.7", "netmask",
                   "255.255.255.0"], cfg=cfg, what="ifconfig partial update")
     expect_model(g, "ifconfig",
-                 ["ifconfig", "sl0", "203.0.113.2", "netmask",
+                 ["ifconfig", "sl0", "198.51.100.2", "netmask",
                   "255.0.0.0", "mtu", "512"], cfg=cfg,
                  what="ifconfig full update")
-    r = g.run("ifconfig", ["ifconfig", "sl0", "203.0.113.3"], wfiles={
+    r = g.run("ifconfig", ["ifconfig", "sl0", "198.51.100.3"], wfiles={
         "NETD.CONF": initial})
     want = (b"# netd.conf -- written by ifconfig/route (A2-663)\n"
-            b"ip 203.0.113.3\nmask 255.255.0.0\ngw 198.51.100.1\ndns 9.9.9.9\n"
+            b"ip 198.51.100.3\nmask 255.255.0.0\ngw 198.51.100.1\ndns 9.9.9.9\n"
             b"mtu 300\n")
     expect(r, rc=0, out=b"", err=b"", what="ifconfig write only")
     eq_bytes(r.wfiles["NETD.CONF"], want, "ifconfig conf bytes")
@@ -2648,7 +2660,7 @@ def ifconfig_apply(g: Guest) -> None:
     # open error leaves file unchanged and still exits 0
     cfg_err = dict(wfiles={"NETD.CONF": initial},
                    open_errors={"NETD.CONF": 0x45})
-    expect_model(g, "ifconfig", ["ifconfig", "sl0", "203.0.113.3"],
+    expect_model(g, "ifconfig", ["ifconfig", "sl0", "198.51.100.3"],
                  cfg=cfg_err, what="ifconfig open error silent rc0")
     # usage/invalid paths must leave an existing netd.conf untouched
     for argv, label in (
@@ -2700,26 +2712,26 @@ def route_table(g: Guest) -> None:
     # readable empty conf adds only SL0 bit, no sl0 routes
     expect_model(g, "route", ["route"], cfg=dict(files={"NETD.CONF": b""}),
                  what="route sl0 readable no routes")
-    cfg = dict(files={"NETD.CONF": b"ip 203.0.113.9\nmask 255.255.0.0\n"
-                                   b"gw 203.0.113.1\nmtu 576\n",
+    cfg = dict(files={"NETD.CONF": b"ip 198.51.100.9\nmask 255.255.0.0\n"
+                                   b"gw 198.51.100.1\nmtu 576\n",
                       "DMESG": dmesg_tag("w5100", "3")})
     expect_model(g, "route", ["route"], cfg=cfg,
                  what="route sl0 routes + w5100")
     # custom route.conf parsing and display spacing
     conf = (
         "# header comment\n\n"
-        "203.0.113.0/8 dev w5100\n"
-        "203.0.113.55/12 dev cogs # masked to 203.0.113.0\n"
+        "198.51.100.0/8 dev w5100\n"
+        "198.51.100.55/12 dev cogs # masked to 198.51.100.0\n"
         "172.16.0.0 netmask 255.240.0.0 dev sl0 metric 5\n"
         "203.0.113.7 dev cogs\n"
-        "default dev w5100 via 203.0.113.1 metric 100 src 203.0.113.2\n"
+        "default dev w5100 via 198.51.100.1 metric 100 src 198.51.100.2\n"
         "default dev cogs via 203.0.113.1 metric 50\n"
-        "203.0.113.0/33 dev w5100\n"
-        "203.0.113.0/8 dev eth0\n"
-        "203.0.113.0/8\n"
+        "198.51.100.0/33 dev w5100\n"
+        "198.51.100.0/8 dev eth0\n"
+        "198.51.100.0/8\n"
         "default dev w5100 foo\n"
-        "203.0.113.1 netmask 255.0.255.0 dev w5100\n"
-        "203.0.113.0/8\tdev\tw5100\n"
+        "198.51.100.1 netmask 255.0.255.0 dev w5100\n"
+        "198.51.100.0/8\tdev\tw5100\n"
         "1.2.3.4/32 dev w5100 metric 255 src 9.9.9.9\n"
         "0.0.0.0/0 dev cogs metric 1\n"
         "default#comment dev w5100\n"
@@ -2737,7 +2749,7 @@ def route_table(g: Guest) -> None:
                       "DMESG": dmesg_tag("w5100", "3")})
     expect_model(g, "route", ["route"], cfg=cfg, what="route cap 32")
     # route.conf present but all malformed -> default table
-    cfg = dict(files={"ROUTE.CONF": b"bogus\n203.0.113.0/8 dev eth0\n",
+    cfg = dict(files={"ROUTE.CONF": b"bogus\n198.51.100.0/8 dev eth0\n",
                       "DMESG": dmesg_tag("cogs", "6")})
     expect_model(g, "route", ["route"], cfg=cfg,
                  what="route malformed falls back default")
@@ -2746,20 +2758,20 @@ def route_table(g: Guest) -> None:
 @case("route_get_show_and_add", "route")
 def route_get_show_add(g: Guest) -> None:
     conf = (
-        "192.0.2.0/24 dev w5100 src 192.0.2.2\n"
-        "192.0.2.0/28 dev cogs metric 5\n"
-        "192.0.2.0/28 dev w5100 metric 1\n"
-        "192.0.2.5/32 dev cogs metric 9\n"
-        "default dev w5100 via 10.42.0.1 metric 100 src 192.0.2.2\n"
-        "default dev cogs via 192.0.2.254 metric 50\n"
+        "198.51.100.0/24 dev w5100 src 198.51.100.2\n"
+        "198.51.100.0/28 dev cogs metric 5\n"
+        "198.51.100.0/28 dev w5100 metric 1\n"
+        "198.51.100.5/32 dev cogs metric 9\n"
+        "default dev w5100 via 198.51.100.1 metric 100 src 198.51.100.2\n"
+        "default dev cogs via 198.51.100.254 metric 50\n"
     ).encode("latin1")
     cfg = dict(files={"ROUTE.CONF": conf,
                       "DMESG": dmesg_tag("w5100", "3") +
                                dmesg_tag("cogs", "6")})
     for dst, label in (
-        ("192.0.2.5", "host /32"),
-        ("192.0.2.6", "tie lowest metric"),
-        ("192.0.2.200", "longest /24"),
+        ("198.51.100.5", "host /32"),
+        ("198.51.100.6", "tie lowest metric"),
+        ("198.51.100.200", "longest /24"),
         ("8.8.8.8", "default tie metric"),
         ("bad", "bad address"),
         ("10.42.0.1.2", "bad address extra"),
@@ -2769,17 +2781,17 @@ def route_get_show_add(g: Guest) -> None:
                      what="route get " + label)
     # single-chip fallback when no route matches
     for kind, slot in (("w5100", "3"), ("cogs", "6")):
-        empty_conf = "203.0.113.0/24 dev sl0\n"
+        empty_conf = "198.51.100.0/24 dev sl0\n"
         cfg2 = dict(files={"ROUTE.CONF": empty_conf.encode("latin1"),
                            "DMESG": dmesg_tag(kind, slot)})
         expect_model(g, "route", ["route", "get", "8.8.8.8"], cfg=cfg2,
                      what="route get fallback " + kind)
     # no chip interface -> no route rc1
-    cfg_none = dict(files={"ROUTE.CONF": b"203.0.113.0/24 dev sl0\n"})
+    cfg_none = dict(files={"ROUTE.CONF": b"198.51.100.0/24 dev sl0\n"})
     expect_model(g, "route", ["route", "get", "8.8.8.8"], cfg=cfg_none,
                  what="route get no route")
     # two chips mismatch -> no route
-    cfg_two = dict(files={"ROUTE.CONF": b"203.0.113.0/24 dev sl0\n",
+    cfg_two = dict(files={"ROUTE.CONF": b"198.51.100.0/24 dev sl0\n",
                           "DMESG": dmesg_tag("w5100", "3") +
                                    dmesg_tag("cogs", "6")})
     expect_model(g, "route", ["route", "get", "8.8.8.8"], cfg=cfg_two,
@@ -2788,7 +2800,7 @@ def route_get_show_add(g: Guest) -> None:
     cfg_sl0 = dict(files={
         "NETD.CONF": b"ip 198.51.100.2\nmask 255.255.255.0\n"
                      b"gw 198.51.100.1\nmtu 576\n",
-        "ROUTE.CONF": b"default dev w5100 via 10.42.0.1 metric 100\n",
+        "ROUTE.CONF": b"default dev w5100 via 198.51.100.1 metric 100\n",
         "DMESG": dmesg_tag("w5100", "3"),
     })
     for dst, label in (("198.51.100.9", "sl0 /24"), ("8.8.8.8", "sl0 default")):
@@ -3197,7 +3209,7 @@ def ping_chip_icmp(g: Guest) -> None:
     # /etc/hosts case-insensitive lookup and malformed lines fall through
     cfg_hosts2 = dict(files={
         "DMESG": dmesg_tag("w5100", "3"),
-        "HOSTS": b"not-an-ip router\n203.0.113.1 other\n"
+        "HOSTS": b"not-an-ip router\n198.51.100.1 other\n"
                  b"198.51.100.5 ROUTER alias\n"}, net_ops={7: 3},
         sock_read=bytes(reply2), poll_ready=1 << 3, tick_step=60)
     expect_model(g, "ping", ["ping", "-c", "1", "router"], cfg=cfg_hosts2,

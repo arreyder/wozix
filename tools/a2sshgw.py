@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""a2sshgw -- Stage-1 private SSHv2 -> Wozix telnet gateway for bench-a (A2-2034).
+"""a2sshgw -- Stage-1 private SSHv2 -> Wozix telnet gateway (A2-2034).
 
-OpenSSH on bench-a does all SSH work (key-gated authorized_keys, ForceCommand).
+OpenSSH on the gateway host does all SSH work (key-gated authorized_keys, ForceCommand).
 This program is the ForceCommand.  It pumps bytes between the SSH session's PTY
-and the Apple //e Wozix telnet service on the private link (192.0.2.2:23).
+and the Apple //e Wozix telnet service on the private link (default
+192.0.2.2:23, an RFC 5737 documentation address; set A2_APPLE_IP / --host).
 
 The W5100 has a single port-23 socket, so the gateway's main job is to never
 strand it:
@@ -226,7 +227,7 @@ def _validate_args(a):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--host", default="192.0.2.2")
+    ap.add_argument("--host", default=os.environ.get("A2_APPLE_IP", "192.0.2.2"), help="guest address; env A2_APPLE_IP")
     ap.add_argument("--port", type=int, default=23)
     ap.add_argument("--bind", help="local source address (e.g. 192.0.2.1)")
     ap.add_argument("--lock-file", default=DEFAULT_LOCK)
@@ -243,7 +244,7 @@ def main(argv=None):
     ap.add_argument("--read-only-banner", metavar="TEXT",
                     help="notice printed to the SSH user before bridging")
     ap.add_argument("--allow-public", action="store_true",
-                    help="permit a non-private --host (not for bench-a)")
+                    help="permit a non-private --host (not for the gateway host)")
     a = ap.parse_args(argv)
 
     out_fd, in_fd = sys.stdout.fileno(), sys.stdin.fileno()

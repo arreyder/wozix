@@ -26,7 +26,7 @@ import a2flash  # noqa: E402
 import a2w5500 as w5  # noqa: E402
 
 TOOL = os.path.join(ROOT, 'tools', 'a2flash.py')
-MAC = '02:00:5e:10:20:30'
+MAC = '02:a2:00:00:00:30'
 IP = '192.0.2.197'
 SUBNET = '255.255.255.0'
 GATEWAY = '192.0.2.1'
@@ -331,15 +331,15 @@ class W5500ProbeRegressions(unittest.TestCase):
         for value in (4, -1, True, False, None, 1.5):
             with self.assertRaises(w5.W5500Error, msg=repr(value)):
                 w5._ipv4_bytes(value, 'IP')
-        self.assertEqual(w5._ipv4_bytes('192.0.2.197', 'IP'), b'\n*\x00\xc5')
-        self.assertEqual(w5._ipv4_bytes(b'\n*\x00\xc5', 'IP'), b'\n*\x00\xc5')
+        self.assertEqual(w5._ipv4_bytes('192.0.2.197', 'IP'), b'\xc0\x00\x02\xc5')
+        self.assertEqual(w5._ipv4_bytes(b'\xc0\x00\x02\xc5', 'IP'), b'\xc0\x00\x02\xc5')
         for mac in (0, 1, True, '+2:00:5e:10:20:30', '-0:00:5e:10:20:30',
-                    '0g:00:5e:10:20:30', '02:00:5e:10:20', 'REDACTED-MAC-30',
-                    'REDACTED-MAC-00', 'REDACTED-MAC-ff'):
+                    '0g:00:5e:10:20:30', '02:00:5e:10:20', '01' + MAC[2:],
+                    ':'.join(['00'] * 6), ':'.join(['ff'] * 6)):
             with self.assertRaises(w5.W5500Error, msg=repr(mac)):
                 w5._mac_bytes(mac)
-        self.assertEqual(w5._mac_bytes('02-00-5e-10-20-30'), b'\x02\x00^\x10\x20\x30')
-        self.assertEqual(w5._mac_bytes('02:00:5E:10:20:30'), b'\x02\x00^\x10\x20\x30')
+        self.assertEqual(w5._mac_bytes('02-a2-00-00-00-30'), b'\x02\xa2\x00\x00\x00\x30')
+        self.assertEqual(w5._mac_bytes(MAC.upper()), b'\x02\xa2\x00\x00\x00\x30')
 
         dev = w5.W5500Device()
         before = (bytes(dev.common), bytes(dev.sreg[0]), bytes(dev.sreg[1]), dev.link_up)
@@ -481,7 +481,7 @@ class CoGSHostProbeRegressions(unittest.TestCase):
         self.assertEqual(cogs.parse_ping(b'\x01\x02\x03\xff'),
                          {'fw_major': 1, 'fw_minor': 2, 'proto': 3, 'caps': 255})
         self.assertEqual(cogs.connect_payload(0, 6504, '192.0.2.1'),
-                         b'\x00\x00h\x19\x0910.42.0.1')
+                         b'\x00\x00h\x19\x09192.0.2.1')
 
     def test_card_model_socket_and_payload_validation(self):
         stream = cogs.FrameStream()
@@ -490,7 +490,7 @@ class CoGSHostProbeRegressions(unittest.TestCase):
                 stream.feed(value)
         self.assertEqual(cogs.FrameStream().feed(cogs.frame(cogs.OP_PING)),
                          [(cogs.OP_PING, b'')])
-        card = cogs.CogsCard()
+        card = cogs.CogsCard(host_ip='192.0.2.1')
         for call in (lambda: card.peer_send(-1, b'x'),
                      lambda: card.peer_send(4, b'x'),
                      lambda: card.sent_data(-1),

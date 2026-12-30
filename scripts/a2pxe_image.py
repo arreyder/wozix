@@ -2,8 +2,10 @@
 """A2-935: build a2pxe.po, the 140 KiB network boot volume.
 
   a2pxe_image.py --stage1 stage1.bin --loader a2pxe.bin --out a2pxe.po
-                 [--w5100-slot 3] [--ip 192.0.2.2] [--mask 255.255.255.0]
-                 [--gw 192.0.2.1] [--server 192.0.2.1] [--mac REDACTED-MAC-01]
+                 [--w5100-slot 3] [--ip ADDR] [--mask 255.255.255.0]
+                 [--gw ADDR] [--server ADDR] [--mac MAC]
+  (addresses default from A2_APPLE_IP / A2_GATEWAY_IP / A2_PXE_SERVER /
+   A2_PXE_MAC, else RFC 5737 documentation addresses)
                  [--port 6502] [--local-port 6503] [--name NAME]
   a2pxe_image.py --check a2pxe.po      what is in it, and does it hang together
 
@@ -19,6 +21,7 @@ at its PXCF mark. Nothing here depends on the time or the host: the same inputs 
 bytes.
 """
 import argparse
+import os
 import struct
 import sys
 
@@ -221,11 +224,11 @@ def main():
     ap.add_argument('--out')
     ap.add_argument('--check', metavar='PO')
     ap.add_argument('--w5100-slot', type=int, default=3)
-    ap.add_argument('--ip', default='192.0.2.2')
+    ap.add_argument('--ip', default=os.environ.get('A2_APPLE_IP', '192.0.2.2'))
     ap.add_argument('--mask', default='255.255.255.0')
-    ap.add_argument('--gw', default='192.0.2.1')
-    ap.add_argument('--server', default='192.0.2.1')
-    ap.add_argument('--mac', default='REDACTED-MAC-01')
+    ap.add_argument('--gw', default=os.environ.get('A2_GATEWAY_IP', '192.0.2.1'))
+    ap.add_argument('--server', default=os.environ.get('A2_PXE_SERVER', os.environ.get('A2_GATEWAY_IP', '192.0.2.1')))
+    ap.add_argument('--mac', default=os.environ.get('A2_PXE_MAC', '02:a2:00:00:00:01'))
     ap.add_argument('--port', type=int, default=6502)
     ap.add_argument('--local-port', type=int, default=6503)
     ap.add_argument('--name', default='')

@@ -2,11 +2,11 @@
 """a2pxed -- the A2PXE network boot server (A2-935).
 
 Serves a 65C02 payload to an Apple //e that booted a2pxe.po, over UDP: the //e's Uthernet II
-(192.0.2.2 on the bench) asks 192.0.2.1 (this host) what to load and fetches it in 1 KiB
+(the guest address, --bind/--host) asks this host (--bind, env A2_HOST_IP) what to load and fetches it in 1 KiB
 chunks, each with a CRC-16, then checks the whole thing with a CRC-32 and runs it at its
 entry address. Rebuild the payload, power-cycle (or PR#5) the //e, and the new one runs.
 
-    tools/a2pxed.py --payload build/hello.bin --load-addr 0x4000            # on 192.0.2.1:6502
+    tools/a2pxed.py --payload build/hello.bin --load-addr 0x4000            # on $A2_HOST_IP:6502
     tools/a2pxed.py --bind 0.0.0.0 --port 6502 --payload NAME=FILE ...       # named payloads
     tools/a2pxed.py --payload build/a2pxe/a2nbd.bin --blockdev disk.hdv      # a2nbd: boot from blocks
 
@@ -300,7 +300,7 @@ def parse_payload_arg(text):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description='A2PXE network boot server for the Apple //e')
-    ap.add_argument('--bind', default='192.0.2.1', help='address to bind (default 192.0.2.1)')
+    ap.add_argument('--bind', default=os.environ.get('A2_HOST_IP', '192.0.2.1'), help='address to bind; env A2_HOST_IP')
     ap.add_argument('--port', type=int, default=6502, help='UDP port (default 6502; 0: any)')
     ap.add_argument('--payload', action='append', default=[], metavar='[NAME=]FILE',
                     help='a payload; without NAME the default. Read again at each boot')
@@ -346,7 +346,7 @@ def main(argv=None):
         sock.bind((a.bind, a.port))
     except OSError as e:
         sys.exit('a2pxed: cannot bind %s:%d: %s%s' % (a.bind, a.port, e.strerror, (
-            ' (is 192.0.2.1 on an interface? --bind 0.0.0.0 listens everywhere)'
+            ' (is the bind address on an interface? --bind 0.0.0.0 listens everywhere)'
             if e.errno == 99 else '')))
     host, port = sock.getsockname()
     print('a2pxed: listening on %s:%d, %d payload(s)%s' % (

@@ -2,7 +2,8 @@
  *
  *   ask [-H host:port] [-m model] <prompt...>
  *
- * The server is OLLAMA_HOST or -H (default 203.0.113.250:11434) and the model
+ * The server is OLLAMA_HOST or -H (default 192.0.2.250:11434, a documentation
+ * address; set OLLAMA_HOST for a real server) and the model
  * is -m (default llama3.2). ask sends POST /api/generate with "stream":false
  * over a raw tcp:// connection, extracts the "response" string and prints it
  * wrapped to 80 columns. The JSON and the wrap live in ask_core.h (host-tested);
@@ -21,7 +22,7 @@
 #define ASK_RESP_MAX  8192
 #define ASK_OUT_MAX   8192
 #define ASK_COLS      80
-#define ASK_DEF_HOST  "203.0.113.250:11434"
+#define ASK_DEF_HOST  "192.0.2.250:11434"
 #define ASK_DEF_MODEL "llama3.2"
 
 static char body[ASK_BODY_MAX];

@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """wozix-ssh-bridge -- Stage-1 SSH-to-//e bridge (A2-1075, hardened A2-1471).
 
-Run as the sshd ForceCommand on bench-a: SSH terminates on the host, then this
+Run as the sshd ForceCommand on the gateway host: SSH terminates on the host, then this
 bridge pumps bytes between the session's PTY and the Apple IIe's TCP terminal
 (the card's inetd speaks RFC 854 on port 23 and runs /bin/login).  The lab
-network is the private net0 link (bench-a 192.0.2.1, the //e 192.0.2.2);
+network is a private link (gateway A2_HOST_IP default 192.0.2.1, the //e
+A2_APPLE_IP default 192.0.2.2 \u2014 RFC 5737 documentation addresses);
 nothing here stores or prompts for credentials.
 
 A2-1471 hardening for interactive PTY sessions (vi/top/less, ^C, resize):
@@ -566,7 +567,7 @@ def main(argv=None):
     global SESSION
     ap = argparse.ArgumentParser(description='SSH Stage-1 bridge to the Wozix //e terminal',
                                  allow_abbrev=False)
-    ap.add_argument('--host', default='192.0.2.2', help='the //e (default 192.0.2.2)')
+    ap.add_argument('--host', default=os.environ.get('A2_APPLE_IP', '192.0.2.2'), help='the //e; env A2_APPLE_IP')
     ap.add_argument('--port', type=int, default=23, help='the card terminal port (default 23)')
     ap.add_argument('--connect-timeout', type=float, default=5.0)
     ap.add_argument('--idle-timeout', type=float, default=600.0,

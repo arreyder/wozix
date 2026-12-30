@@ -157,7 +157,7 @@ static void fx_reset(struct fake *f)
 static void put_status(unsigned char *p, int full)
 {
     /* link up, 192.0.2.23, rssi -52, heap 212 KB, 1 socket */
-    p[0] = 2; p[1] = 10; p[2] = 42; p[3] = 0; p[4] = 23;
+    p[0] = 2; p[1] = 192; p[2] = 0; p[3] = 2; p[4] = 23;
     p[5] = (unsigned char)(signed char)-52;
     p[6] = 212; p[7] = 0; p[8] = 1;
     if (full >= 11) {           /* temp 41.2 C */
@@ -186,7 +186,7 @@ int main(void)
         memset(p, 0, sizeof p);
         put_status(p, 9);
         check(top_cogs_parse(p, 9, &st) == 0, "parse: a 9-byte STATUS reply");
-        check(st.link == 2 && st.ip[0] == 10 && st.ip[3] == 23 && st.rssi == -52 &&
+        check(st.link == 2 && st.ip[0] == 192 && st.ip[1] == 0 && st.ip[2] == 2 && st.ip[3] == 23 && st.rssi == -52 &&
               st.heap_kb == 212 && st.sockets == 1 && !st.have_temp &&
               !st.have_supply && !st.have_uptime,
               "parse: link/ip/rssi/heap/sockets, no optional fields");

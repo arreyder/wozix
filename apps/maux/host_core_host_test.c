@@ -29,8 +29,8 @@ static void test_hosts(void)
     check(n == 1, "hosts: one line, one name");
     check(n == 1 && strcmp(out, "127.0.0.1") == 0, "hosts: the address is the first field");
 
-    n = hc_hosts_lookup("203.0.113.5 lab1 lab-host apple2e\n", 30, "lab-host", out, sizeof out);
-    check(n == 1 && strcmp(out, "203.0.113.5") == 0, "hosts: several names per line");
+    n = hc_hosts_lookup("192.0.2.5 lab1 lab-host apple2e\n", 31, "lab-host", out, sizeof out);
+    check(n == 1 && strcmp(out, "192.0.2.5") == 0, "hosts: several names per line");
 
     n = hc_hosts_lookup("127.0.0.1 lab.local\n", 21, "LAB.LOCAL", out, sizeof out);
     check(n == 1, "hosts: names match case-insensitively");
@@ -44,10 +44,10 @@ static void test_hosts(void)
     n = hc_hosts_lookup("\r\n127.0.0.1\tlab.local\r\n\r\n", 26, "lab.local", out, sizeof out);
     check(n == 1 && strcmp(out, "127.0.0.1") == 0, "hosts: blank lines and CRLF tolerated");
 
-    n = hc_hosts_lookup("127.0.0.1 a\n203.0.113.2 a\n", 24, "a", out, sizeof out);
+    n = hc_hosts_lookup("127.0.0.1 a\n192.0.2.2 a\n", 25, "a", out, sizeof out);
     check(n == 2, "hosts: a name on two lines yields two addresses");
     check(n == 2 && strcmp(out, "127.0.0.1") == 0 &&
-          strcmp(out + 10, "203.0.113.2") == 0, "hosts: both addresses in file order");
+          strcmp(out + 10, "192.0.2.2") == 0, "hosts: both addresses in file order");
 
     n = hc_hosts_lookup("127.0.0.1 lab1\n", 16, "lab", out, sizeof out);
     check(n == 0, "hosts: a name must match a whole field");

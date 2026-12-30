@@ -9,6 +9,7 @@
 #   3. the server (scripts/test-a2pxed.py), against the C core and on a real socket
 #   4. the loader booted from slot 5 against the server (scripts/check-a2pxe.py)
 set -euo pipefail
+unset A2_APPLE_IP A2_GATEWAY_IP A2_PXE_SERVER A2_PXE_MAC
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 . "$ROOT/scripts/lib/stage-preflight.sh"

@@ -10,6 +10,7 @@
 #      (tools/a2pxed.py's own tests of --blockdev are in scripts/test-a2pxed.py, run by
 #      test-a2pxe.sh)
 set -euo pipefail
+unset A2_APPLE_IP A2_GATEWAY_IP A2_PXE_SERVER A2_PXE_MAC
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 . "$ROOT/scripts/lib/stage-preflight.sh"

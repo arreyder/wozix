@@ -578,7 +578,7 @@ def main(argv=None):
     ap.add_argument('--cogs', action='store_true', help='Slot-6 CoGS transport: listen for an AF TCP stream instead of UDP')
     ap.add_argument('--bind', default='0.0.0.0', help='with --cogs, the local TCP address to listen on')
     ap.add_argument('--first-block', type=number, default=0)
-    ap.add_argument('--host', default='192.0.2.2', help='the Uthernet II')
+    ap.add_argument('--host', default=os.environ.get('A2_APPLE_IP', '192.0.2.2'), help='the Uthernet II; env A2_APPLE_IP')
     ap.add_argument('--port', type=number, default=PORT)
     ap.add_argument('--no-crc', action='store_true', help='rely on the UDP checksum (faster)')
     ap.add_argument('--fast', action='store_true',
@@ -592,7 +592,7 @@ def main(argv=None):
     ap.add_argument('--timeout', type=float, default=0.5)
     ap.add_argument('--retries', type=int, default=20)
     ap.add_argument('--launch', action='store_true', help='load and start a2flash.bin through a2bench')
-    ap.add_argument('--bench', default='192.0.2.2:6503', help='a2bench, with --launch')
+    ap.add_argument('--bench', default=os.environ.get('A2_BENCH_UDP') or ('%s:6503' % os.environ.get('A2_APPLE_IP', '192.0.2.2')), help='a2bench, with --launch; env A2_BENCH_UDP')
     ap.add_argument('--payload', default=os.path.join(HERE, '..', 'build', 'a2flash', 'a2flash.bin'))
     a = ap.parse_args(argv)
     say = lambda text: print('a2flash: ' + text,

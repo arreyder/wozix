@@ -19,7 +19,7 @@ sys.path.insert(0, os.path.join(ROOT, 'tools'))
 import a2w5500 as w5  # noqa: E402
 
 TOOL = os.path.join(ROOT, 'tools', 'a2w5500.py')
-MAC = 'REDACTED-MAC-30'
+MAC = '02:a2:00:00:00:30'
 IP = '192.0.2.197'
 SUBNET = '255.255.255.0'
 GATEWAY = '192.0.2.1'
@@ -193,12 +193,12 @@ class Slot6ConfigTests(unittest.TestCase):
 
     def test_config_rejects_bad_mac_ip_and_buffers(self):
         dev = w5.W5500Device()
-        for bad_mac in ('REDACTED-MAC-00', 'REDACTED-MAC-ff',
-                        'REDACTED-MAC-01', '02:00:5e:10:20',
+        for bad_mac in ('00:00:00' ':00:00:00', 'ff:ff:ff' ':ff:ff:ff',
+                        '01:00:5e' ':00:00:01', '02:00:5e:10:20',
                         'zz:00:5e:10:20:30', b'\x02\x00\x5e'):
             with self.assertRaises(w5.W5500Error, msg=str(bad_mac)):
                 w5._mac_bytes(bad_mac)
-        for bad_ip in ('10.42.0', 'not-an-ip', '256.1.1.1', b'\x01\x02\x03',
+        for bad_ip in ('192.0.2', 'not-an-ip', '256.1.1.1', b'\x01\x02\x03',
                        '192.0.2.197/24'):
             with self.assertRaises(w5.W5500Error, msg=str(bad_ip)):
                 w5.slot6_configure(dev, MAC, bad_ip, SUBNET, GATEWAY)

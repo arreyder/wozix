@@ -9,6 +9,9 @@
 # Cases: PPP negotiation + ICMP ping req, TCP echo (small and 580 B
 # >512 B response), daytime, HTTP 200, RST refused, stat counters.
 set -eu
+# UP-2: a2slipd defaults to neutral RFC 5737 192.0.2.1 <-> 192.0.2.2;
+# scrub ambient overrides so the peer addresses below are deterministic.
+unset A2_GATEWAY_IP A2_APPLE_IP
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 . "$ROOT/scripts/lib/stage-preflight.sh"
@@ -129,7 +132,7 @@ def txn(tag, reqline, timeout=25.0):
 before = stat_map().get("rx_packets", 0)
 up = False
 for _ in range(12):
-    write_req("ping 198.51.100.1 4660 3\n")
+    write_req("ping 192.0.2.1 4660 3\n")
     deadline = time.time() + 3.0
     while time.time() < deadline:
         if stat_map().get("rx_packets", 0) > before:
@@ -141,31 +144,31 @@ for _ in range(12):
 case("ppp-negotiate+ping", up, "stat=%s" % stat_map())
 
 # --- TCP echo small ---
-rep = txn("t1", "tcp 198.51.100.1 7 t1 %s\n" % b"hello-715".hex())
+rep = txn("t1", "tcp 192.0.2.1 7 t1 %s\n" % b"hello-715".hex())
 case("tcp-echo-small", rep is not None and rep.get("status") == "0"
      and rep.get("_data") == b"hello-715", "rep=%s" % (rep and {k: rep[k] for k in rep if k != "_data"}))
 
 # --- TCP echo >512B response (580 B) ---
 pat = bytes((i * 37 + 11) & 0xFF for i in range(580))
-rep = txn("t2", "tcp 198.51.100.1 7 t2 %s\n" % pat.hex(), timeout=40.0)
+rep = txn("t2", "tcp 192.0.2.1 7 t2 %s\n" % pat.hex(), timeout=40.0)
 case("tcp-echo-580B", rep is not None and rep.get("status") == "0"
      and rep.get("_data") == pat,
      "rep=%s len=%s" % (rep and rep.get("status"), rep and len(rep.get("_data", b""))))
 
 # --- daytime (no TX; peer holds then daemon idle-finishes) ---
-rep = txn("t3", "tcp 198.51.100.1 13 t3\n")
+rep = txn("t3", "tcp 192.0.2.1 13 t3\n")
 case("tcp-daytime", rep is not None and rep.get("status") == "0"
      and rep.get("_data", b"").startswith(b"A2SLIPD DAYTIME"),
      "data=%r" % (rep and rep.get("_data", b"")[:40]))
 
 # --- HTTP 200 ---
 req = b"GET / HTTP/1.0\r\n\r\n"
-rep = txn("t4", "tcp 198.51.100.1 80 t4 %s\n" % req.hex())
+rep = txn("t4", "tcp 192.0.2.1 80 t4 %s\n" % req.hex())
 case("tcp-http", rep is not None and rep.get("status") == "0"
      and b"HTTP/1.0 200 OK" in rep.get("_data", b""))
 
 # --- RST refused on closed port ---
-rep = txn("t5", "tcp 198.51.100.1 9999 t5 00\n")
+rep = txn("t5", "tcp 192.0.2.1 9999 t5 00\n")
 case("tcp-rst-refused", rep is not None and rep.get("status") == "1"
      and rep.get("bytes") == "0", "rep=%s" % rep)
 
@@ -179,8 +182,8 @@ say("pppnetd-e2e cases: %s" % ("ALL PASS" if not fails else "FAILURES %s" % fail
 sys.exit(1 if fails else 0)
 PYEOF
 
-python3 "$ROOT/build/pppnetd_e2e_cases.py" "$STATE" > "$ROOT/build/pppnetd-e2e-cases.log" 2>&1
-rc=$?
+rc=0
+python3 "$ROOT/build/pppnetd_e2e_cases.py" "$STATE" > "$ROOT/build/pppnetd-e2e-cases.log" 2>&1 || rc=$?
 cat "$ROOT/build/pppnetd-e2e-cases.log" | tee -a "$LOG"
 if [ $rc -eq 0 ]; then
     say "test-pppnetd-e2e: PASS"

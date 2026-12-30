@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """spflash-send -- stream a disk image to Wozix `spflash` over UDP (A2-1298).
 
-    spflash-send.py --unit 2 --host 192.0.2.2 image.po              # full 1024-byte DATA frames
-    spflash-send.py --unit 2 --host 192.0.2.2 --chunk 128 \
+    spflash-send.py --unit 2 --host <guest> image.po              # full 1024-byte DATA frames
+    spflash-send.py --unit 2 --host <guest> --chunk 128 \
+  (--host defaults to $A2_APPLE_IP or an RFC 5737 documentation address)
         --local-port 6504 image.po                                  # sub-255-byte chunks
 
 The peer is the guest's `spflash` (apps/maux/spflash.c), which speaks the
@@ -21,6 +22,7 @@ Exit: 0 written, 1 refused or failed, 2 usage, 3 no answer.
 """
 import argparse
 import binascii
+import os
 import socket
 import struct
 import sys
@@ -165,7 +167,7 @@ def main(argv=None):
     ap.add_argument('image')
     ap.add_argument('--unit', type=lambda s: int(s, 0), required=True,
                     help='the SmartPort unit in slot 5, 1..8')
-    ap.add_argument('--host', default='192.0.2.2', help='the guest (spflash)')
+    ap.add_argument('--host', default=os.environ.get('A2_APPLE_IP', '192.0.2.2'), help='the guest (spflash); env A2_APPLE_IP')
     ap.add_argument('--port', type=lambda s: int(s, 0), default=PORT,
                     help='guest UDP port (spflash --port)')
     ap.add_argument('--local-port', type=lambda s: int(s, 0), default=0,

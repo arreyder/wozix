@@ -37,6 +37,10 @@ import sys
 import threading
 import zlib
 
+# Keep a2pxe_image.py defaults deterministic when the lab shell exports A2_*.
+for _env in ('A2_APPLE_IP', 'A2_GATEWAY_IP', 'A2_PXE_SERVER', 'A2_PXE_MAC'):
+    os.environ.pop(_env, None)
+
 SIM, W, PO, ROOT = sys.argv[1:5]
 sys.path.insert(0, os.path.join(ROOT, 'tools'))
 import a2pxed as px  # noqa: E402
@@ -46,6 +50,7 @@ fails = []
 os.makedirs(W, exist_ok=True)
 APPLESOFT, MONITOR = 0xE000, 0xFF69
 DONE5, DONE7 = 'SLOT 5!!', 'SLOT 7!!'      # the end of the test payload's message
+DEFAULT_MAC = '02:a2:00:00:00:01'          # lowercase literal; scrub-safe, guest prints uppercase
 
 
 def check(ok, what, detail=()):
@@ -188,8 +193,8 @@ def ends(b, pc, what):
 # ---- the cases -------------------------------------------------------------------------------------
 print('the volume')
 out = sh(sys.executable, '-I', '-B', os.path.join(ROOT, 'scripts/a2pxe_image.py'), '--check', PO)
-check('volume A2PXE, file A2PXE' in out and 'W5100 slot 3, 192.0.2.2 mask 255.255.255.0 gw 192.0.2.1, '
-      'server 192.0.2.1 port 6502 (we send from 6503), MAC REDACTED-MAC-01' in out,
+check('volume A2PXE, file A2PXE' in out and ('W5100 slot 3, 192.0.2.2 mask 255.255.255.0 gw 192.0.2.1, '
+      'server 192.0.2.1 port 6502 (we send from 6503), MAC %s' % DEFAULT_MAC.upper()) in out,
       'a2pxe_image.py --check reads it back: ' + out.splitlines()[1].strip())
 check(os.path.getsize(PO) == 143360, 'the volume is 143,360 bytes (280 blocks)')
 # A2-2316: cp2 is an optional cross-check (absent from the CI image).
@@ -204,14 +209,14 @@ print('cold boot, stock 128 KB //e, slot 5 SmartPort, W5100 in slot 3')
 b = boot(payload=write('hello.bin', CODE), until=DONE5, dump=True)
 ran(b, 'boot', CODE)
 for text in ('A2PXE 1.0  network boot', 'Boot     slot 5 SmartPort unit 1',
-             'W5100    slot 3 Uthernet II RTR=07D0 RCR=08 MAC REDACTED-MAC-01',
+             'W5100    slot 3 Uthernet II RTR=07D0 RCR=08 MAC %s' % DEFAULT_MAC.upper(),
              'Network  192.0.2.2 mask 255.255.255.0 gw 192.0.2.1', 'Server   192.0.2.1:6502',
              'Payload  %d bytes at $4000, entry $4000, CRC-32 ' % len(CODE),
              'Transfer [' + '#' * 50 + '] 1/1 chunks', 'running the payload'):
     check(text in b.text, 'screen: ' + text, b.screen)
 check(b.state['cols'] == '80' and b.state['80store'] == '1', 'the screen is 80 columns (80STORE on)')
 n = b.net
-check((n['mac'], n['ip'], n['mask'], n['gw']) == ('REDACTED-MAC-01', '192.0.2.2', '255.255.255.0', '192.0.2.1'),
+check((n['mac'], n['ip'], n['mask'], n['gw']) == (DEFAULT_MAC.upper(), '192.0.2.2', '255.255.255.0', '192.0.2.1'),
       'W5100 common registers: MAC %s IP %s mask %s gateway %s' % (n['mac'], n['ip'], n['mask'], n['gw']))
 check((n['dip'], n['dport'], n['sport'], n['s0mr'], n['sr'], n['rmsr'], n['tmsr']) ==
       ('192.0.2.1', '6502', '6503', '02', '22', '55', '55'),
@@ -225,7 +230,7 @@ check(m[0x300:0x304] == b'A2BI' and m[0x30A] == 5 and m[0x30B] == 1 and m[0x313]
 info = m[0x380:0x380 + 39]
 check(info[:4] == b'A2PX' and info[4] == 3 and info[5:9] == bytes([192, 0, 2, 2]) and info[9:13] == bytes([255, 255, 255, 0])
       and info[13:17] == bytes([192, 0, 2, 1]) and info[17:21] == bytes([192, 0, 2, 1])
-      and info[21:27] == bytes.fromhex('02a22e198301') and struct.unpack_from('<HHII', info, 27) ==
+      and info[21:27] == bytes.fromhex(DEFAULT_MAC.replace(':', '')) and struct.unpack_from('<HHII', info, 27) ==
       (0x4000, 0x4000, len(CODE), px.crc32(CODE)),
       'netboot block at $0380: slot, IP, mask, gateway, server, MAC, load, entry, length, CRC-32')
 check(m[0x4000 - 16:0x4000] == bytes(16) and m[0x4000 + len(CODE):0x4000 + len(CODE) + 16] == bytes(16),
@@ -437,13 +442,14 @@ ends(b, APPLESOFT, 'a wrong CRC-32')
 check(b.hellos == 3 and 'PAYLOAD' not in b.text, '    asked for the whole payload 3 times (%d HELLOs), never ran it' % b.hellos)
 
 print('configuration the builder patches')
+cfg_mac = '02:a2:00:00:00:55'
 img = volume('cfg.po', '--ip', '203.0.113.9', '--mask', '255.255.0.0', '--gw', '203.0.113.254',
-             '--server', '203.0.113.1', '--mac', 'REDACTED-MAC-55', '--port', '7000', '--local-port', '7001')
+             '--server', '203.0.113.1', '--mac', cfg_mac, '--port', '7000', '--local-port', '7001')
 b = boot(image=img, payload=good, until=DONE5, dump=True)
 ran(b, 'other network', data5)
 n = b.net
 check((n['mac'], n['ip'], n['mask'], n['gw'], n['dip'], n['dport'], n['sport']) ==
-      ('REDACTED-MAC-55', '203.0.113.9', '255.255.0.0', '203.0.113.254', '203.0.113.1', '7000', '7001'),
+      (cfg_mac.upper(), '203.0.113.9', '255.255.0.0', '203.0.113.254', '203.0.113.1', '7000', '7001'),
       'registers: %s %s/%s via %s -> %s:%s from %s' % (n['mac'], n['ip'], n['mask'], n['gw'], n['dip'], n['dport'], n['sport']))
 check('Network  203.0.113.9 mask 255.255.0.0 gw 203.0.113.254' in b.text and 'Server   203.0.113.1:7000' in b.text, 'and the screen says so', b.screen)
 img = volume('slot4.po', '--w5100-slot', '4')

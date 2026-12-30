@@ -8,6 +8,7 @@ minute of wall clock.
 
 usage: check-direct-ppp.py SIM SPROM CARD ROOT"""
 from pathlib import Path
+import os
 import re
 import shutil
 import socket
@@ -16,14 +17,14 @@ import subprocess
 import sys
 import tempfile
 
-# echo hello-ppp | nc 198.51.100.1 7, echo x | nc 198.51.100.1 13: 8 to 11 s measured, nc waits 30
+# echo hello-ppp | nc 192.0.2.1 7, echo x | nc 192.0.2.1 13: 8 to 11 s measured, nc waits 30
 NC_LIMIT = 18.0
 
 GUEST = r'''pppnetd -t -n 3000 > /dev/null 2>&1 &
 sleep 8
-httpget http://198.51.100.1:80/ >/tmp/h 2>&1; echo R80=$? >/tmp/r
-echo hello-ppp | nc 198.51.100.1 7 >/tmp/e 2>&1; echo R7=$? >>/tmp/r
-echo x | nc 198.51.100.1 13 >/tmp/d 2>&1; echo R13=$? >>/tmp/r
+httpget http://192.0.2.1:80/ >/tmp/h 2>&1; echo R80=$? >/tmp/r
+echo hello-ppp | nc 192.0.2.1 7 >/tmp/e 2>&1; echo R7=$? >>/tmp/r
+echo x | nc 192.0.2.1 13 >/tmp/d 2>&1; echo R13=$? >>/tmp/r
 netstat >/tmp/n
 clear
 cat /tmp/e
@@ -51,6 +52,10 @@ def durations(pcap):
 
 def main():
     sim, sprom, card, root = map(Path, sys.argv[1:])
+    # UP-2: a2slipd defaults to neutral RFC 5737 192.0.2.1 <-> 192.0.2.2;
+    # scrub ambient overrides so the guest target is deterministic.
+    for var in ('A2_GATEWAY_IP', 'A2_APPLE_IP'):
+        os.environ.pop(var, None)
     with tempfile.TemporaryDirectory() as directory:
         tmp = Path(directory)
         disk = tmp / 'card.hdv'
@@ -78,11 +83,16 @@ def main():
         server = subprocess.Popen([root / 'build/tools/a2slipd', '-ppp', '-listen', '127.0.0.1:0',
                                    '-pcap', pcap], stderr=subprocess.PIPE, text=True)
         try:
-            port = int(re.search(r'listening on 127\.0\.0\.1:(\d+)', server.stderr.readline())[1])
+            banner = server.stderr.readline()
+            m = re.search(r'listening on 127\.0\.0\.1:(\d+) as 192\.0\.2\.1 <-> 192\.0\.2\.2', banner)
+            if not m:
+                raise SystemExit(f'check-direct-ppp: unexpected a2slipd banner: {banner!r}')
+            port = int(m[1])
             with socket.create_connection(('127.0.0.1', port)) as link:
+                # A2-1814: the console prompt ends in "0$ "; wait on that suffix.
                 run = subprocess.run(
                     [sim, tmp / 'boot', sprom, disk, '--mockingboard', '--max', '400000000',
-                     '--on', 'a2e0$', r'service getty stop; msh /etc/ppp.msh\r', '--until', 'PPPDONE', '--ssc', tmp / 'tx',  # A2-1247: free the SSC from AUTO getty
+                     '--on', '0$', r'service getty stop; msh /etc/ppp.msh\r', '--until', 'PPPDONE', '--ssc', tmp / 'tx',  # A2-1247: free the SSC from AUTO getty
                      '--ssc-peer', str(link.fileno()), '--ssc-noirq'],
                     capture_output=True, check=True, pass_fds=(link.fileno(),), timeout=600)
         finally:

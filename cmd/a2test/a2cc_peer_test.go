@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -18,7 +19,9 @@ import (
 )
 
 // a2ccTestRoot resolves a checkout with the built maux SDK + toolchains:
-// A2CC_TEST_ROOT, else this repo root, else the canonical integ checkout.
+// A2CC_TEST_ROOT or A2_REPO_ROOT, else a checkout found by walking up from
+// this file (runtime.Caller) or the working directory to a tree carrying
+// toolchains/.install + build/sdk/maux/libmaux.a. No personal paths.
 func a2ccTestRoot(t *testing.T) string {
 	t.Helper()
 	cand := func(p string) bool {
@@ -28,13 +31,34 @@ func a2ccTestRoot(t *testing.T) string {
 		_, err := os.Stat(filepath.Join(p, "build", "sdk", "maux", "libmaux.a"))
 		return err == nil
 	}
-	if r := os.Getenv("A2CC_TEST_ROOT"); r != "" && cand(r) {
+	for _, env := range []string{"A2CC_TEST_ROOT", "A2_REPO_ROOT"} {
+		if r := os.Getenv(env); r != "" && cand(r) {
+			return r
+		}
+	}
+	// Walk up from this source file, then from the working directory,
+	// looking for a checkout that carries the built SDK + toolchains.
+	var seeds []string
+	if _, file, _, ok := runtime.Caller(0); ok {
+		seeds = append(seeds, filepath.Dir(file))
+	}
+	if wd, err := os.Getwd(); err == nil {
+		seeds = append(seeds, wd)
+	}
+	for _, seed := range seeds {
+		for dir := seed; ; dir = filepath.Dir(dir) {
+			if cand(dir) {
+				return dir
+			}
+			if parent := filepath.Dir(dir); parent == dir {
+				break
+			}
+		}
+	}
+	if r, err := filepath.Abs(filepath.Join("..", "..")); err == nil {
 		return r
 	}
-	if r, err := filepath.Abs(filepath.Join("..", "..")); err == nil && cand(r) {
-		return r
-	}
-	return "~/wozix"
+	return "."
 }
 
 type a2ccTestWire struct {

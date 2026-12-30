@@ -8,13 +8,13 @@
 #
 # It is deliberately non-destructive: without `apply` it only prints. It sets up
 # the a2slip TUN interface, forwarding and a NAT rule so the Apple IIe at
-# 198.51.100.2 can reach the LAN and the Internet through this host. Needs
+# $APPLE_IP can reach the LAN and the Internet through this host. Needs
 # CAP_NET_ADMIN (root); the default zero-root peer mode needs none of this.
 set -eu
 
 IFACE="${IFACE:-a2slip}"
-HOST_IP="${HOST_IP:-198.51.100.1}"
-APPLE_IP="${APPLE_IP:-198.51.100.2}"
+HOST_IP="${HOST_IP:-${A2_HOST_IP:-192.0.2.1}}"
+APPLE_IP="${APPLE_IP:-${A2_APPLE_IP:-192.0.2.2}}"
 PREFIX="${PREFIX:-24}"
 UPLINK="${UPLINK:-}"
 
