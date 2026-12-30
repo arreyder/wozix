@@ -1,0 +1,16 @@
+Public-domain headers of the pinned sbase libutil hash implementations.
+Upstream: https://git.suckless.org/sbase @ c546c3a5724c81cee9a11d816a38ccdf17472129
+These source-file header lines are quoted verbatim; the rest of sbase
+remains under the MIT License in LICENSES/upstream/sbase-MIT.txt.
+
+libutil/md5.c:1
+/* public domain md5 implementation based on rfc1321 and libtomcrypt */
+
+libutil/sha1.c:1
+/* public domain sha1 implementation based on rfc3174 and libtomcrypt */
+
+libutil/sha256.c:1
+/* public domain sha256 implementation based on fips180-3 */
+
+libutil/sha512.c:1
+/* public domain sha256 implementation based on fips180-3 */

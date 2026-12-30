@@ -1,0 +1,456 @@
+# Wozix public-path SPDX metadata (REUSE Specification v3.3).
+# Approved owner policy: MIT for Wozix software, CC-BY-4.0 for original
+# Wozix documentation (code examples MIT), branding assets excluded under
+# LicenseRef-Wozix-Branding (see BRANDING.md), third-party licenses untouched.
+# No historical commit rewrite or per-file header churn is required.
+
+version = 1
+
+# project MIT license notice
+[[annotations]]
+path = "LICENSE"
+SPDX-FileCopyrightText = "Copyright (c) 2026 Christopher Rhodes and Wozix contributors"
+SPDX-License-Identifier = "MIT"
+precedence = "closest"
+
+# canonical MIT license text
+[[annotations]]
+path = "LICENSES/MIT.txt"
+SPDX-FileCopyrightText = "Copyright (c) 2026 Christopher Rhodes and Wozix contributors"
+SPDX-License-Identifier = "MIT"
+precedence = "closest"
+
+# official CC-BY-4.0 legal code
+[[annotations]]
+path = "LICENSES/CC-BY-4.0.txt"
+SPDX-FileCopyrightText = "Creative Commons (official CC-BY-4.0 legal code)"
+SPDX-License-Identifier = "CC-BY-4.0"
+precedence = "closest"
+
+# machine-readable REUSE metadata
+[[annotations]]
+path = "REUSE.toml"
+SPDX-FileCopyrightText = "Copyright (c) 2026 Christopher Rhodes and Wozix contributors"
+SPDX-License-Identifier = "CC-BY-4.0"
+precedence = "closest"
+
+# original Wozix documentation (CC-BY-4.0); code examples remain MIT
+[[annotations]]
+path = [
+  "BRANDING.md",
+  "CONTRIBUTING.md",
+  "LICENSING.md",
+  "LINEAGE.md",
+  "README-licensing-snippet.md",
+  "README.md",
+  "THIRD_PARTY_NOTICES.md",
+  "UPSTREAM.md",
+  "apps/a2pxe/README.md",
+  "benchmarks/bin-hotspot-map.md",
+  "firmware/open-cogs/README.md",
+  "firmware/wpu-fpga/README.md",
+  "firmware/wpu-fpga/rtl/README.md",
+  "firmware/wpu-rp2350/README.md",
+  "os/maux/README.md",
+  "os/maux/a2boot/README.md",
+  "os/maux/direct/README.md",
+  "os/maux/direct/drv/cogs-abi.md",
+  "os/maux/direct/drv/sock-abi.md",
+  "os/maux/direct/drv/w5100-abi.md",
+  "os/maux/direct/test/sweep-bench/README.md",
+  "os/maux/vfs/b59-patches/README.md",
+  "os/maux/vfs/maux/README.md",
+  "os/maux/vfs/slim/README.md",
+  "ports/sbase/README.md",
+  "roms/README.md",
+  "scripts/host-tests.d/README.md",
+  "sdk/maux/POSIX.md",
+  "sdk/maux/README.md",
+  "tests/README.md",
+  "tests/ephyra/README.md",
+  "third_party/README.md",
+  "third_party/decoders/README.md",
+  "tools/README.md",
+  "tools/wpu-predictor/README.md",
+]
+SPDX-FileCopyrightText = "Copyright (c) 2026 Christopher Rhodes and Wozix contributors"
+SPDX-License-Identifier = "CC-BY-4.0"
+precedence = "closest"
+
+# original Wozix docs incl. existing public retrospective
+[[annotations]]
+path = "docs/**"
+SPDX-FileCopyrightText = "Copyright (c) 2026 Christopher Rhodes and Wozix contributors"
+SPDX-License-Identifier = "CC-BY-4.0"
+precedence = "closest"
+
+# existing public Rocky artwork
+[[annotations]]
+path = "assets/wozix-rocky.png"
+SPDX-FileCopyrightText = "Copyright (c) 2026 Christopher Rhodes and Wozix contributors (branding artwork excluded from MIT/CC-BY-4.0; see BRANDING.md)"
+SPDX-License-Identifier = "LicenseRef-Wozix-Branding"
+precedence = "closest"
+
+# vendored LZSA 6502 decoders (zlib)
+[[annotations]]
+path = "third_party/decoders/lzsa/**"
+SPDX-FileCopyrightText = "Upstream copyright holders (see LICENSING.md and THIRD_PARTY_NOTICES.md)"
+SPDX-License-Identifier = "Zlib"
+precedence = "closest"
+
+# ZX02 decoder MIT license text
+[[annotations]]
+path = "third_party/decoders/zx02/LICENSE"
+SPDX-FileCopyrightText = "Upstream copyright holders (see LICENSING.md and THIRD_PARTY_NOTICES.md)"
+SPDX-License-Identifier = "MIT"
+precedence = "closest"
+
+# ZX0 format BSD-3-Clause license text
+[[annotations]]
+path = "third_party/decoders/zx02/LICENSE.zx0"
+SPDX-FileCopyrightText = "Upstream copyright holders (see LICENSING.md and THIRD_PARTY_NOTICES.md)"
+SPDX-License-Identifier = "BSD-3-Clause"
+precedence = "closest"
+
+# vendored ZX02 6502 decoders (MIT)
+[[annotations]]
+path = "third_party/decoders/zx02/zx02-*.asm"
+SPDX-FileCopyrightText = "Upstream copyright holders (see LICENSING.md and THIRD_PARTY_NOTICES.md)"
+SPDX-License-Identifier = "MIT"
+precedence = "closest"
+
+# ii-pix lazy-import patch (BSD-2-Clause)
+[[annotations]]
+path = "third_party/patches/ii-pix/**"
+SPDX-FileCopyrightText = "Upstream copyright holders (see LICENSING.md and THIRD_PARTY_NOTICES.md)"
+SPDX-License-Identifier = "BSD-2-Clause"
+precedence = "closest"
+
+# llvm-mos patch (Apache-2.0 WITH LLVM-exception)
+[[annotations]]
+path = "third_party/patches/llvm-mos/**"
+SPDX-FileCopyrightText = "Upstream copyright holders (see LICENSING.md and THIRD_PARTY_NOTICES.md)"
+SPDX-License-Identifier = "Apache-2.0 WITH LLVM-exception"
+precedence = "closest"
+
+# maux patches (MIT)
+[[annotations]]
+path = "third_party/patches/maux/**"
+SPDX-FileCopyrightText = "Upstream copyright holders (see LICENSING.md and THIRD_PARTY_NOTICES.md)"
+SPDX-License-Identifier = "MIT"
+precedence = "closest"
+
+# tnfsd bind patch (MIT)
+[[annotations]]
+path = "third_party/patches/tnfsd/**"
+SPDX-FileCopyrightText = "Upstream copyright holders (see LICENSING.md and THIRD_PARTY_NOTICES.md)"
+SPDX-License-Identifier = "MIT"
+precedence = "closest"
+
+# sbase port patches (MIT; public-domain hash code noted)
+[[annotations]]
+path = "ports/sbase/**"
+SPDX-FileCopyrightText = "Upstream copyright holders (see LICENSING.md and THIRD_PARTY_NOTICES.md)"
+SPDX-License-Identifier = "MIT"
+precedence = "closest"
+
+# vendored A2Pico library (MIT)
+[[annotations]]
+path = "firmware/wpu-rp2350/pico/vendor/a2pico/**"
+SPDX-FileCopyrightText = "Upstream copyright holders (see LICENSING.md and THIRD_PARTY_NOTICES.md)"
+SPDX-License-Identifier = "MIT"
+precedence = "closest"
+
+# A2Pico board header with pico-sdk BSD-3 template
+[[annotations]]
+path = "firmware/wpu-rp2350/pico/boards/a2pico2.h"
+SPDX-FileCopyrightText = "Upstream copyright holders (see LICENSING.md and THIRD_PARTY_NOTICES.md)"
+SPDX-License-Identifier = "MIT AND BSD-3-Clause"
+precedence = "closest"
+
+# A2Pico MIT notice header
+[[annotations]]
+path = "firmware/wpu-rp2350/include/wpu_a2pico2_slot1.h"
+SPDX-FileCopyrightText = "Upstream copyright holders (see LICENSING.md and THIRD_PARTY_NOTICES.md)"
+SPDX-License-Identifier = "MIT"
+precedence = "closest"
+
+# a2fpga_core MIT top patch
+[[annotations]]
+path = "firmware/wpu-fpga/synth/a2n20v2_top_ring9.patch"
+SPDX-FileCopyrightText = "Upstream copyright holders (see LICENSING.md and THIRD_PARTY_NOTICES.md)"
+SPDX-License-Identifier = "MIT"
+precedence = "closest"
+
+# bounded ZX02 decoder derivation (MIT)
+[[annotations]]
+path = "firmware/zcodec/zx02b.s"
+SPDX-FileCopyrightText = "Upstream copyright holders (see LICENSING.md and THIRD_PARTY_NOTICES.md)"
+SPDX-License-Identifier = "MIT"
+precedence = "closest"
+
+# vendored vrEmu6502 core/harness (MIT; Bruce Clark PD tests)
+[[annotations]]
+path = "tools/vendor/vrEmu6502/**"
+SPDX-FileCopyrightText = "Upstream copyright holders (see LICENSING.md and THIRD_PARTY_NOTICES.md)"
+SPDX-License-Identifier = "MIT"
+precedence = "closest"
+
+# CiderPress II LegalStuff (Apache-2.0)
+[[annotations]]
+path = "tools/vendor/cp2/LegalStuff.txt"
+SPDX-FileCopyrightText = "Upstream copyright holders (see LICENSING.md and THIRD_PARTY_NOTICES.md)"
+SPDX-License-Identifier = "Apache-2.0"
+precedence = "closest"
+
+# CiderPress II sample config (Apache-2.0)
+[[annotations]]
+path = "tools/vendor/cp2/sample.cp2rc"
+SPDX-FileCopyrightText = "Upstream copyright holders (see LICENSING.md and THIRD_PARTY_NOTICES.md)"
+SPDX-License-Identifier = "Apache-2.0"
+precedence = "closest"
+
+# CiderPress II documentation (CC-BY-SA-4.0)
+[[annotations]]
+path = [
+  "tools/vendor/cp2/README.md",
+  "tools/vendor/cp2/Manual-cp2.md",
+]
+SPDX-FileCopyrightText = "Upstream copyright holders (see LICENSING.md and THIRD_PARTY_NOTICES.md)"
+SPDX-License-Identifier = "CC-BY-SA-4.0"
+precedence = "closest"
+
+# sbase-derived public-domain SHA-256 code
+[[annotations]]
+path = [
+  "apps/bench/sha/sha_opt.c",
+  "apps/bench/sha/sha_ref.c",
+  "apps/bench/sha/sha256k.h",
+]
+SPDX-FileCopyrightText = "Public domain (sbase libutil hash code)"
+SPDX-License-Identifier = "LicenseRef-Public-Domain"
+precedence = "closest"
+
+# Wozix project software/data (MIT)
+[[annotations]]
+path = "apps/**"
+SPDX-FileCopyrightText = "Copyright (c) 2026 Christopher Rhodes and Wozix contributors"
+SPDX-License-Identifier = "MIT"
+precedence = "closest"
+
+# Wozix project software/data (MIT)
+[[annotations]]
+path = "os/**"
+SPDX-FileCopyrightText = "Copyright (c) 2026 Christopher Rhodes and Wozix contributors"
+SPDX-License-Identifier = "MIT"
+precedence = "closest"
+
+# Wozix project software/data (MIT)
+[[annotations]]
+path = "sdk/**"
+SPDX-FileCopyrightText = "Copyright (c) 2026 Christopher Rhodes and Wozix contributors"
+SPDX-License-Identifier = "MIT"
+precedence = "closest"
+
+# Wozix WPU end-to-end predictive offload sources/tests (MIT; A2-4352 B1)
+[[annotations]]
+path = "firmware/wpu-e2e/**"
+SPDX-FileCopyrightText = "Copyright (c) 2026 Christopher Rhodes and Wozix contributors"
+SPDX-License-Identifier = "MIT"
+precedence = "closest"
+
+# Wozix project software/data (MIT)
+[[annotations]]
+path = "firmware/**"
+SPDX-FileCopyrightText = "Copyright (c) 2026 Christopher Rhodes and Wozix contributors"
+SPDX-License-Identifier = "MIT"
+precedence = "closest"
+
+# Wozix project software/data (MIT)
+[[annotations]]
+path = "cmd/**"
+SPDX-FileCopyrightText = "Copyright (c) 2026 Christopher Rhodes and Wozix contributors"
+SPDX-License-Identifier = "MIT"
+precedence = "closest"
+
+# Wozix project software/data (MIT)
+[[annotations]]
+path = "internal/**"
+SPDX-FileCopyrightText = "Copyright (c) 2026 Christopher Rhodes and Wozix contributors"
+SPDX-License-Identifier = "MIT"
+precedence = "closest"
+
+# Wozix project software/data (MIT)
+[[annotations]]
+path = "emulator/**"
+SPDX-FileCopyrightText = "Copyright (c) 2026 Christopher Rhodes and Wozix contributors"
+SPDX-License-Identifier = "MIT"
+precedence = "closest"
+
+# Wozix project software/data (MIT)
+[[annotations]]
+path = "etc/**"
+SPDX-FileCopyrightText = "Copyright (c) 2026 Christopher Rhodes and Wozix contributors"
+SPDX-License-Identifier = "MIT"
+precedence = "closest"
+
+# Wozix project software/data (MIT)
+[[annotations]]
+path = "tests/**"
+SPDX-FileCopyrightText = "Copyright (c) 2026 Christopher Rhodes and Wozix contributors"
+SPDX-License-Identifier = "MIT"
+precedence = "closest"
+
+# Wozix project software/data (MIT)
+[[annotations]]
+path = "tools/**"
+SPDX-FileCopyrightText = "Copyright (c) 2026 Christopher Rhodes and Wozix contributors"
+SPDX-License-Identifier = "MIT"
+precedence = "closest"
+
+# Wozix project software/data (MIT)
+[[annotations]]
+path = "scripts/**"
+SPDX-FileCopyrightText = "Copyright (c) 2026 Christopher Rhodes and Wozix contributors"
+SPDX-License-Identifier = "MIT"
+precedence = "closest"
+
+# Wozix project software/data (MIT)
+[[annotations]]
+path = "benchmarks/**"
+SPDX-FileCopyrightText = "Copyright (c) 2026 Christopher Rhodes and Wozix contributors"
+SPDX-License-Identifier = "MIT"
+precedence = "closest"
+
+# Wozix project software/data (MIT)
+[[annotations]]
+path = "toolchains/**"
+SPDX-FileCopyrightText = "Copyright (c) 2026 Christopher Rhodes and Wozix contributors"
+SPDX-License-Identifier = "MIT"
+precedence = "closest"
+
+# MAME target machine profile (MIT)
+[[annotations]]
+path = "machines/**"
+SPDX-FileCopyrightText = "Copyright (c) 2026 Christopher Rhodes and Wozix contributors"
+SPDX-License-Identifier = "MIT"
+precedence = "closest"
+
+# ROM manifest documentation (CC-BY-4.0)
+[[annotations]]
+path = "roms/manifest.json"
+SPDX-FileCopyrightText = "Copyright (c) 2026 Christopher Rhodes and Wozix contributors"
+SPDX-License-Identifier = "CC-BY-4.0"
+precedence = "closest"
+
+# Wozix project software/data (MIT)
+[[annotations]]
+path = "Makefile"
+SPDX-FileCopyrightText = "Copyright (c) 2026 Christopher Rhodes and Wozix contributors"
+SPDX-License-Identifier = "MIT"
+precedence = "closest"
+
+# Wozix project software/data (MIT)
+[[annotations]]
+path = ".gitignore"
+SPDX-FileCopyrightText = "Copyright (c) 2026 Christopher Rhodes and Wozix contributors"
+SPDX-License-Identifier = "MIT"
+precedence = "closest"
+
+# Wozix project software/data (MIT)
+[[annotations]]
+path = "go.mod"
+SPDX-FileCopyrightText = "Copyright (c) 2026 Christopher Rhodes and Wozix contributors"
+SPDX-License-Identifier = "MIT"
+precedence = "closest"
+
+# Wozix project software/data (MIT)
+[[annotations]]
+path = "go.sum"
+SPDX-FileCopyrightText = "Copyright (c) 2026 Christopher Rhodes and Wozix contributors"
+SPDX-License-Identifier = "MIT"
+precedence = "closest"
+
+# Verbatim upstream license texts: third-party terms, NOT relicensed under
+# Wozix MIT or CC-BY-4.0. See LICENSING.md and THIRD_PARTY_NOTICES.md.
+[[annotations]]
+path = [
+  "LICENSES/upstream/sbase-MIT.txt",
+  "LICENSES/upstream/maux-MIT.txt",
+  "LICENSES/upstream/PLASMA-MIT.txt",
+  "LICENSES/upstream/zx02-MIT.txt",
+  "LICENSES/upstream/a2pico-MIT.txt",
+  "LICENSES/upstream/vrEmu6502-MIT.txt",
+  "LICENSES/upstream/tinyusb-MIT.txt",
+  "LICENSES/upstream/tnfsd-MIT.txt",
+]
+SPDX-FileCopyrightText = "Upstream copyright holders (see THIRD_PARTY_NOTICES.md and the verbatim license text)"
+SPDX-License-Identifier = "MIT"
+precedence = "closest"
+
+[[annotations]]
+path = [
+  "LICENSES/upstream/lzsa-LICENSE.txt",
+  "LICENSES/upstream/lzsa-Zlib.txt",
+  "LICENSES/upstream/cc65-Zlib.txt",
+]
+SPDX-FileCopyrightText = "Upstream copyright holders (see THIRD_PARTY_NOTICES.md and the verbatim license text)"
+SPDX-License-Identifier = "Zlib"
+precedence = "closest"
+
+[[annotations]]
+path = [
+  "LICENSES/upstream/zx02-BSD-3-Clause.txt",
+  "LICENSES/upstream/pico-sdk-BSD-3-Clause.txt",
+]
+SPDX-FileCopyrightText = "Upstream copyright holders (see THIRD_PARTY_NOTICES.md and the verbatim license text)"
+SPDX-License-Identifier = "BSD-3-Clause"
+precedence = "closest"
+
+[[annotations]]
+path = "LICENSES/upstream/ii-pix-BSD-2-Clause.txt"
+SPDX-FileCopyrightText = "Copyright (c) 2021 Kris Kennaway"
+SPDX-License-Identifier = "BSD-2-Clause"
+precedence = "closest"
+
+[[annotations]]
+path = "LICENSES/upstream/sbase-hash-public-domain-headers.txt"
+SPDX-FileCopyrightText = "Public domain (sbase libutil hash implementation headers)"
+SPDX-License-Identifier = "LicenseRef-Public-Domain"
+precedence = "closest"
+
+[[annotations]]
+path = "LICENSES/upstream/LLVM-MOS-Apache-2.0-LLVM-exception.txt"
+SPDX-FileCopyrightText = "Copyright 2003-2019 University of Illinois at Urbana-Champaign (LLVM); LLVM-MOS Project (see NOTICE)"
+SPDX-License-Identifier = "Apache-2.0 WITH LLVM-exception"
+precedence = "closest"
+
+[[annotations]]
+path = "LICENSES/upstream/LLVM-MOS-NOTICE.txt"
+SPDX-FileCopyrightText = "Copyright 2022 LLVM-MOS Project; Marco Paland (see verbatim NOTICE)"
+SPDX-License-Identifier = "Apache-2.0 WITH LLVM-exception AND MIT"
+precedence = "closest"
+
+[[annotations]]
+path = "LICENSES/upstream/maux-man-BSD-LICENSE.txt"
+SPDX-FileCopyrightText = "The Regents of the University of California (see verbatim BSD notice)"
+SPDX-License-Identifier = "LicenseRef-BSD-4.3BSD-Reno"
+precedence = "closest"
+
+[[annotations]]
+path = "LICENSES/upstream/maux-man-CALDERA-LICENSE.txt"
+SPDX-FileCopyrightText = "Copyright (C) Caldera International Inc. 2001-2002 (see verbatim Caldera grant)"
+SPDX-License-Identifier = "LicenseRef-Caldera-Ancient-UNIX"
+precedence = "closest"
+
+[[annotations]]
+path = "LICENSES/upstream/CiderPress-II-LegalStuff.txt"
+SPDX-FileCopyrightText = "Copyright faddenSoft (see verbatim LegalStuff.txt)"
+SPDX-License-Identifier = "Apache-2.0 AND CC-BY-SA-4.0"
+precedence = "closest"
+
+[[annotations]]
+path = "LICENSES/upstream/CiderPress-II-CC-BY-SA-4.0.txt"
+SPDX-FileCopyrightText = "Creative Commons Corporation (official CC BY-SA 4.0 legal code)"
+SPDX-License-Identifier = "CC-BY-SA-4.0"
+precedence = "closest"
