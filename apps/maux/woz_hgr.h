@@ -45,7 +45,9 @@
  *          MIXCLR ($C052) -> TXTCLR ($C050)
  *   flip:  page 1 -> $C054, page 2 -> $C055 ONLY (no 80STORE; with 80STORE=0
  *          DISPLAY_PAGE2 = PAGE2, so Page-2 snap cannot happen)
- *   leave: PAGE1 ($C054) -> LORES ($C056) -> TXTON ($C051)
+ *   leave: PAGE1 ($C054) -> LORES ($C056) -> TXTON ($C051), then restore
+ *          SET80STORE ($C001) if saved RD80STORE ($C018) bit 7 was set
+ *          (after HIRES/PAGE2 are cleared, per kernel-abi softswitch restore)
  *   woz_hgr_leave_bus() writes nothing when enter failed or already left.
  *   hgrtest installs SIGINT/SIGTERM/SIGHUP handlers that set a stop flag;
  *   every normal/error/signal exit path calls woz_hgr_present_leave().
@@ -415,10 +417,14 @@ WOZ_HGR_INLINE void woz_hgr_leave_bus(woz_hgr_saved_t *st,
         return;
     if (!st->entered || !(st->profile1 || st->synthetic))
         return;
-    /* Canonical clean console restore: PAGE1 -> LORES -> TXTON. */
+    /* Canonical clean console restore: PAGE1 -> LORES -> TXTON.  Restore
+     * 80STORE ($C001 SET80STORE) only after HIRES and PAGE2 are clear so an
+     * 80-column console does not come back with 80STORE left disabled. */
     bus->write(0xC054u, 0u, bus->ctx);  /* PAGE1 / LOWSCR */
     bus->write(0xC056u, 0u, bus->ctx);  /* LORES */
     bus->write(0xC051u, 0u, bus->ctx);  /* TXTSET */
+    if (st->store80 & 0x80u)
+        bus->write(0xC001u, 0u, bus->ctx);  /* SET80STORE (restore saved) */
     st->entered = 0u;
     st->page = 0u;
 }

@@ -27,6 +27,7 @@ typedef struct {
     uint16_t read_addr[32];
     uint16_t write_addr[256];
     uint8_t write_val[256];
+    uint8_t store80; /* RD80STORE ($C018) value: 0x00 or 0x80 */
 } mock_bus_t;
 
 static uint8_t mock_read(uint16_t addr, void *ctx)
@@ -41,7 +42,7 @@ static uint8_t mock_read(uint16_t addr, void *ctx)
     case 0xC01Bu: return 0x00u; /* MIXED */
     case 0xC01Cu: return 0x80u; /* PAGE2 */
     case 0xC01Du: return 0x80u; /* HIRES */
-    case 0xC018u: return 0x00u; /* 80STORE */
+    case 0xC018u: return m->store80; /* 80STORE (default 0x00) */
     default: return 0u;
     }
 }
@@ -479,6 +480,56 @@ static void test_fail_closed_and_canonical_switches(void)
     CHECK(mock.writes == 0);
 }
 
+static void test_80store_restore(void)
+{
+    static uint8_t p1[WOZ_HGR_BYTES], p2[WOZ_HGR_BYTES];
+    mock_bus_t mock;
+    woz_hgr_bus_t bus = { mock_read, mock_write, &mock };
+    woz_hgr_present_ops_t ops;
+    woz_hgr_switch_present_t sctx;
+    woz_hgr_caps_t profile1 = { 1u, 0u };
+    static const uint16_t leave4_addrs[4] = {
+        0xC054u, 0xC056u, 0xC051u, 0xC001u
+    };
+    int i;
+
+    memset(p1, 0, sizeof(p1));
+    memset(p2, 0, sizeof(p2));
+    CHECK(woz_hgr_switch_ops_init(&ops, &sctx, &bus, p1, p2) == 0);
+
+    /* Saved RD80STORE=1: enter clears 80STORE, leave restores SET80STORE
+     * ($C001) only after PAGE1 -> LORES -> TXTON. */
+    mock_reset(&mock);
+    mock.store80 = 0x80u;
+    CHECK(woz_hgr_present_enter(&ops, &profile1) == 0);
+    CHECK(sctx.saved.store80 == 0x80u);
+    CHECK(mock.writes == 5);
+    CHECK(mock.write_addr[0] == 0xC000u);
+    mock_reset(&mock);
+    woz_hgr_present_leave(&ops);
+    CHECK(mock.writes == 4);
+    for (i = 0; i < 4; ++i) {
+        CHECK(mock.write_addr[i] == leave4_addrs[i]);
+        CHECK(mock.write_val[i] == 0u);
+    }
+    CHECK(mock.reads == 0);
+    CHECK(sctx.entered == 0u && sctx.saved.entered == 0u);
+
+    /* Saved RD80STORE=0 keeps the exact 3-write leave sequence. */
+    mock_reset(&mock);
+    CHECK(woz_hgr_present_enter(&ops, &profile1) == 0);
+    CHECK(sctx.saved.store80 == 0x00u);
+    mock_reset(&mock);
+    woz_hgr_present_leave(&ops);
+    CHECK(mock.writes == 3);
+    for (i = 0; i < 3; ++i) {
+        CHECK(mock.write_addr[i] == leave4_addrs[i]);
+        CHECK(mock.write_val[i] == 0u);
+    }
+    CHECK(mock.reads == 0);
+    CHECK(sctx.entered == 0u && sctx.saved.entered == 0u);
+}
+
 static void test_sigint_console_restore(void)
 {
     static uint8_t p1[WOZ_HGR_BYTES], p2[WOZ_HGR_BYTES];
@@ -530,6 +581,7 @@ int main(void)
     test_clear_line_and_holes();
     test_dirty_spans();
     test_fail_closed_and_canonical_switches();
+    test_80store_restore();
     test_sigint_console_restore();
     if (g_fail == 0) {
         printf("WOZ_HGR_HOST PASS (%d checks)\n", g_checks);
