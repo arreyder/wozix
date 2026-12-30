@@ -1333,6 +1333,12 @@ $(BIN)/maux-llvm/hgrtest.bin: apps/maux/hgrtest.c apps/maux/woz_hgr.h apps/maux/
 	@mkdir -p $(@D)
 	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -ffunction-sections -fdata-sections -Ifirmware/wpu-runtime/include -Wl,-Map=$(@:.bin=.map) -o $@ $<
 
+# A2-4331: single-page 560x192 mono / 140x192 16-colour native DHGR reference
+# layer (woz_dhgr.h) and rotating cube/torus32 harness (dhgrdemo.c).
+$(BIN)/maux-llvm/dhgrdemo.bin: apps/maux/dhgrdemo.c apps/maux/woz_dhgr.h firmware/wpu-runtime/include/wpu_geom_ref.h $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
+	@mkdir -p $(@D)
+	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -ffunction-sections -fdata-sections -Wl,-Map=$(@:.bin=.map) -o $@ $<
+
 ##@ Housekeeping
 .PHONY: clean distclean
 clean: ## Remove build outputs

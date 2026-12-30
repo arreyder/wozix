@@ -1,0 +1,230 @@
+/* woz_dhgr_host_test.c -- host ASan/UBSan oracle for woz_dhgr.h (A2-4331).
+ * Checks every mono boundary, all 16 colours x 4 horizontal phases, exact
+ * bar byte patterns vs apps/video/dhgr.s / dhgrcolour.go order, zero writes
+ * to 512 Main + 512 Aux holes across all modes and 32-frame cube/torus32,
+ * and fail-closed EOPNOTSUPP/zero-bus-writes when kernel DHGR cap absent. */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "woz_dhgr.h"
+
+static int fails;
+#define CK(cond, ...) do { if (!(cond)) { fails++; printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
+
+static uint8_t g_main[WOZ_DHGR_BYTES], g_aux[WOZ_DHGR_BYTES];
+static woz_dhgr_t D = { g_main, g_aux };
+
+static void get_xy(const woz_dhgr_t *d, int x, int y, int *on)
+{
+    int b = x / 7, bit = x % 7;
+    uint16_t off = (uint16_t)(woz_dhgr_row_off[y] + b / 2);
+    uint8_t v = (b & 1) ? d->main[off] : d->aux[off];
+    *on = (v >> bit) & 1;
+}
+
+static int decode_color(const woz_dhgr_t *d, int x, int y)
+{
+    int g = x / 7, j = x % 7, bit, c = 0;
+    uint16_t row = woz_dhgr_row_off[y];
+    for (bit = 0; bit < 4; ++bit) {
+        int pb = j * 4 + bit, lane = pb / 7, b = pb % 7;
+        uint16_t off = (uint16_t)(row + 2 * g + (lane >= 2 ? 1 : 0));
+        uint8_t v = (lane == 0 || lane == 2) ? d->aux[off] : d->main[off];
+        if (v & (1u << b)) c |= 1 << (3 - bit);
+    }
+    return c;
+}
+
+static void init_holes(void)
+{
+    woz_dhgr_hole_init_bank(g_main, 0x00);
+    woz_dhgr_hole_init_bank(g_aux, 0x00);
+}
+
+static void check_holes(const char *tag)
+{
+    CK(woz_dhgr_holes_intact_bank(g_main), "%s: Main holes mutated", tag);
+    CK(woz_dhgr_holes_intact_bank(g_aux), "%s: Aux holes mutated", tag);
+}
+
+static uint32_t bus_writes;
+static void bus_write(uint16_t a, uint8_t v, void *ctx) { (void)v; (void)ctx; bus_writes++; if (bus_writes <= 32) { (void)a; } }
+static uint8_t bus_read(uint16_t a, void *ctx) { (void)ctx; if (a == 0xC018) return 0x80; if (a == 0xC01F) return 0x80; return 0; }
+
+int main(void)
+{
+    int y, x, c, ph, i;
+    static const int bx[] = {0, 6, 7, 13, 14, 255, 256, 279, 280, 558, 559};
+    static const int by[] = {0, 1, 63, 64, 127, 128, 191};
+    static const uint8_t pat[16][4] = {
+        {0x00,0x00,0x00,0x00},{0x08,0x11,0x22,0x44},{0x44,0x08,0x11,0x22},{0x4C,0x19,0x33,0x66},
+        {0x22,0x44,0x08,0x11},{0x2A,0x55,0x2A,0x55},{0x66,0x4C,0x19,0x33},{0x6E,0x5D,0x3B,0x77},
+        {0x11,0x22,0x44,0x08},{0x19,0x33,0x66,0x4C},{0x55,0x2A,0x55,0x2A},{0x5D,0x3B,0x77,0x6E},
+        {0x33,0x66,0x4C,0x19},{0x3B,0x77,0x6E,0x5D},{0x77,0x6E,0x5D,0x3B},{0x7F,0x7F,0x7F,0x7F}};
+
+    CK(memcmp(woz_dhgr_color_pat, pat, sizeof(pat)) == 0, "color pat table mismatch vs dhgr.s");
+    /* 1. Mono boundary mapping */
+    for (i = 0; i < (int)(sizeof(by)/sizeof(by[0])); ++i) {
+        for (int k = 0; k < (int)(sizeof(bx)/sizeof(bx[0])); ++k) {
+            int xx = bx[k], yy = by[i], b = xx / 7, bit = xx % 7;
+            uint16_t off = (uint16_t)(woz_dhgr_row_off[yy] + b / 2);
+            init_holes();
+            CK(woz_dhgr_putpixel_mono(&D, xx, yy, 1) == 0, "mono set %d,%d", xx, yy);
+            if ((b & 1) == 0) {
+                CK((g_aux[off] & (1u << bit)) != 0, "aux mono %d,%d", xx, yy);
+                CK(g_main[off] == 0, "main untouched %d,%d", xx, yy);
+            } else {
+                CK((g_main[off] & (1u << bit)) != 0, "main mono %d,%d", xx, yy);
+                CK(g_aux[off] == 0, "aux untouched %d,%d", xx, yy);
+            }
+            CK((g_main[off] & 0x80) == 0 && (g_aux[off] & 0x80) == 0, "bit7 nonzero");
+            check_holes("mono set");
+            {
+                int on = -1;
+                get_xy(&D, xx, yy, &on);
+                CK(on == 1, "readback mono %d,%d", xx, yy);
+            }
+            CK(woz_dhgr_putpixel_mono(&D, xx, yy, 0) == 0, "mono clear");
+            CK((((b & 1) ? g_main[off] : g_aux[off]) & (1u << bit)) == 0, "mono erase");
+            check_holes("mono clear");
+        }
+    }
+    /* OOB rejection, no buffer mutation */
+    {
+        uint8_t mcopy[WOZ_DHGR_BYTES], acopy[WOZ_DHGR_BYTES];
+        init_holes(); memcpy(mcopy, g_main, sizeof(mcopy)); memcpy(acopy, g_aux, sizeof(acopy));
+        CK(woz_dhgr_putpixel_mono(&D, -1, 0, 1) == -WOZ_DHGR_EINVAL, "oob x<0");
+        CK(woz_dhgr_putpixel_mono(&D, 560, 0, 1) == -WOZ_DHGR_EINVAL, "oob x=560");
+        CK(woz_dhgr_putpixel_mono(&D, 0, -1, 1) == -WOZ_DHGR_EINVAL, "oob y<0");
+        CK(woz_dhgr_putpixel_mono(&D, 0, 192, 1) == -WOZ_DHGR_EINVAL, "oob y=192");
+        CK(woz_dhgr_putpixel_color16(&D, 140, 0, 0) == -WOZ_DHGR_EINVAL, "oob color x");
+        CK(woz_dhgr_putpixel_color16(&D, 0, 192, 0) == -WOZ_DHGR_EINVAL, "oob color y");
+        CK(woz_dhgr_putpixel_color16(&D, 0, 0, 16) == -WOZ_DHGR_EINVAL, "oob color c");
+        CK(memcmp(mcopy, g_main, sizeof(mcopy)) == 0 && memcmp(acopy, g_aux, sizeof(acopy)) == 0, "OOB mutated buffers");
+        CK(woz_dhgr_clear(NULL) == -WOZ_DHGR_EINVAL, "null clear");
+        woz_dhgr_t bad = { NULL, g_aux };
+        CK(woz_dhgr_clear(&bad) == -WOZ_DHGR_EINVAL, "null main");
+    }
+    /* 2. Color16 per-pixel mapping: all 16 colors x all 4 x%4 phases */
+    for (c = 0; c < 16; ++c) {
+        for (ph = 0; ph < 4; ++ph) {
+            int xx = (ph < 4) ? (ph == 0 ? 0 : (ph == 1 ? 1 : (ph == 2 ? 2 : 3))) : 0;
+            xx += 4 * ((c + ph) % 35);
+            if (xx >= 140) xx = ph + 4 * ((c + ph) % 34);
+            if (xx >= 140) xx = ph;
+            init_holes();
+            CK(woz_dhgr_putpixel_color16(&D, xx, 5, c) == 0, "color set c=%d x=%d", c, xx);
+            CK(decode_color(&D, xx, 5) == c, "decode c=%d x=%d got=%d", c, xx, decode_color(&D, xx, 5));
+            CK((g_main[woz_dhgr_row_off[5]] & 0x80) == 0, "color bit7");
+            check_holes("color set");
+            CK(woz_dhgr_putpixel_color16(&D, xx, 5, 0) == 0, "color clear");
+            CK(decode_color(&D, xx, 5) == 0, "color clear decode c=%d x=%d", c, xx);
+        }
+    }
+    /* 3. Exact color16 bars bytes for all rows */
+    init_holes();
+    CK(woz_dhgr_pattern_color16_bars(&D) == 0, "bars rc");
+    check_holes("color16 bars");
+    for (y = 0; y < 192; ++y) {
+        uint16_t row = woz_dhgr_row_off[y];
+        for (x = 0; x < 20; ++x) {
+            int cc = (4 * x) / 5;
+            uint16_t off = (uint16_t)(row + 2 * x);
+            CK(g_aux[off] == pat[cc][0] && g_main[off] == pat[cc][1] &&
+               g_aux[off + 1] == pat[cc][2] && g_main[off + 1] == pat[cc][3],
+               "bars bytes y=%d g=%d c=%d", y, x, cc);
+            for (int j = 0; j < 7; ++j)
+                CK(decode_color(&D, x * 7 + j, y) == cc, "bar decode y=%d g=%d j=%d", y, x, j);
+        }
+    }
+    /* 4. Mono alternating pattern + line clipping/Bresenham */
+    init_holes();
+    CK(woz_dhgr_pattern_mono_alt(&D) == 0, "mono alt rc");
+    check_holes("mono alt");
+    for (y = 0; y < 192; y += 37) {
+        uint16_t row = woz_dhgr_row_off[y];
+        for (i = 0; i < 40; ++i) {
+            int odd = (i + y) & 1;
+            CK(g_aux[row + i] == (odd ? 0x2A : 0x55), "alt aux y=%d i=%d", y, i);
+            CK(g_main[row + i] == (odd ? 0x55 : 0x2A), "alt main y=%d i=%d", y, i);
+        }
+    }
+    init_holes();
+    CK(woz_dhgr_clear(&D) == 0, "line clear");
+    CK(woz_dhgr_line_mono(&D, -50, 10, 100, 10) == 0, "clipped line");
+    check_holes("line");
+    {
+        int on = 0; get_xy(&D, 0, 10, &on); CK(on == 1, "line start pixel");
+        get_xy(&D, 100, 10, &on); CK(on == 1, "line end pixel");
+        get_xy(&D, 101, 10, &on); CK(on == 0, "line past end");
+    }
+    /* 5. 32-frame cube + torus32 rotations: holes intact, deterministic non-empty */
+    {
+        uint32_t cube_crc[32], tor_crc[32];
+        uint8_t ax = 0, ay = 0, az = 0;
+        for (i = 0; i < 32; ++i) {
+            init_holes();
+            CK(woz_dhgr_wireframe_mesh(&D, WOZ_DHGR_MESH_CUBE, ax, ay, az) == 0, "cube frame %d", i);
+            check_holes("cube");
+            cube_crc[i] = woz_dhgr_crc32_visible_bank(g_main) ^ (woz_dhgr_crc32_visible_bank(g_aux) << 1);
+            CK(cube_crc[i] != 0, "cube empty frame %d", i);
+            ax = (uint8_t)(ax + 7); ay = (uint8_t)(ay + 11); az = (uint8_t)(az + 3);
+        }
+        ax = 0; ay = 0; az = 0;
+        for (i = 0; i < 32; ++i) {
+            init_holes();
+            CK(woz_dhgr_wireframe_mesh(&D, WOZ_DHGR_MESH_TORUS32, ax, ay, az) == 0, "torus frame %d", i);
+            check_holes("torus32");
+            tor_crc[i] = woz_dhgr_crc32_visible_bank(g_main) ^ (woz_dhgr_crc32_visible_bank(g_aux) << 1);
+            CK(tor_crc[i] != 0, "torus empty frame %d", i);
+            ax = (uint8_t)(ax + 5); ay = (uint8_t)(ay + 9); az = (uint8_t)(az + 2);
+        }
+        CK(woz_dhgr_wireframe_mesh(&D, 1, 0, 0, 0) == -WOZ_DHGR_EINVAL, "invalid mesh");
+        /* deterministic repeat */
+        init_holes();
+        CK(woz_dhgr_wireframe_mesh(&D, WOZ_DHGR_MESH_TORUS32, (uint8_t)(5*31), (uint8_t)(9*31), (uint8_t)(2*31)) == 0, "torus repeat");
+        check_holes("torus repeat");
+        CK((woz_dhgr_crc32_visible_bank(g_main) ^ (woz_dhgr_crc32_visible_bank(g_aux) << 1)) == tor_crc[31], "torus deterministic");
+    }
+    /* 6. Fail-closed capability + zero bus writes */
+    {
+        woz_dhgr_caps_t caps;
+        woz_dhgr_saved_t st;
+        woz_dhgr_bus_t bus = { bus_read, bus_write, NULL };
+        int rc;
+        unsetenv(WOZ_DHGR_PROFILE1_ENV);
+        rc = woz_dhgr_probe_caps(&caps);
+        CK(rc == -WOZ_DHGR_EOPNOTSUPP, "default host probe rc=%d", rc);
+        CK(!woz_dhgr_caps_ok(&caps), "default caps ok");
+        memset(&caps, 0, sizeof(caps));
+        caps.enhanced_iie = 1; caps.aux0_80col = 1; /* missing kernel_dhgr */
+        bus_writes = 0;
+        CK(woz_dhgr_enter_bus(&st, &caps, &bus) == -WOZ_DHGR_EOPNOTSUPP, "missing kernel cap rc");
+        CK(bus_writes == 0, "switch writes without kernel cap: %u", bus_writes);
+        woz_dhgr_caps_synthetic(&caps);
+        CK(!woz_dhgr_caps_ok(&caps), "synthetic must not unlock hardware");
+        bus_writes = 0;
+        CK(woz_dhgr_enter_bus(&st, &caps, &bus) == -WOZ_DHGR_EOPNOTSUPP, "synthetic hw rc");
+        CK(bus_writes == 0, "synthetic wrote switches: %u", bus_writes);
+        caps.enhanced_iie = 1; caps.aux0_80col = 1; caps.kernel_dhgr = 1;
+        CK(woz_dhgr_caps_ok(&caps), "full caps ok");
+        bus_writes = 0;
+        CK(woz_dhgr_enter_bus(&st, &caps, &bus) == 0, "enter rc");
+        CK(bus_writes == 7, "enter writes=%u", bus_writes);
+        CK(st.entered == 1, "entered flag");
+        bus_writes = 0;
+        woz_dhgr_leave_bus(&st, &bus);
+        CK(bus_writes == 8, "leave writes=%u", bus_writes);
+        CK(st.entered == 0, "left flag");
+        bus_writes = 0;
+        woz_dhgr_leave_bus(&st, &bus);
+        CK(bus_writes == 0, "double leave wrote");
+        setenv(WOZ_DHGR_PROFILE1_ENV, "1", 1);
+        rc = woz_dhgr_probe_caps(&caps);
+        CK(rc == 0 && woz_dhgr_caps_ok(&caps), "env probe rc=%d", rc);
+        unsetenv(WOZ_DHGR_PROFILE1_ENV);
+    }
+    if (fails) { printf("WOZ_DHGR_HOST FAIL (%d)\n", fails); return 1; }
+    printf("WOZ_DHGR_HOST PASS (11x7 mono boundaries, 16x4 color phases, 192-row bars, holes 512+512, 32+32 frames, fail-closed)\n");
+    return 0;
+}
