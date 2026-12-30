@@ -15,10 +15,16 @@ instance:
   other privileged step allowed is `pr-qualify`, the `queue/pr-*`
   landing gate whose refs only the integrator may create (its trust
   boundary is server-side — see docs/integration/ci-isolation-provenance.md),
-* Tier 3 runs `a2-ephyra campaign --cases 300` on the nightly cron and
-  leaves `--failure-ticket-dir` tickets,
+* Tier 3 provisions `build/direct` DUT artifacts (`os/maux/build.sh patched`
+  + `build-direct-minix-image.sh`), runs `rock-doctor.py` preflight, then
+  runs `a2-ephyra campaign --cases 300` on the nightly cron and leaves
+  `--failure-ticket-dir` tickets,
 * a `when: status: [failure]` step emits the A2-1111-schema ticket into
-  `coordination/ci-failures/` via `tests/ephyra/scripts/ci-failure-ticket.py`,
+  the mounted `ci-failures` volume (`/ci-failures`) via
+  `tests/ephyra/scripts/ci-failure-ticket.py`, attributing the failing
+  step from the pipeline event/branch (cron -> tier3, main push ->
+  trunk-ci, queue/pr-* push -> pr-qualify, PR -> pr-preflight, other
+  pushes -> tier1-ci-selfcheck, else unknown),
 * the stale `--emit-failure-ticket` flag (the A2-1111 pre-A2-1110 draft)
   never comes back.
 
@@ -274,13 +280,65 @@ def check(path):
          "tier3: --failure-ticket-dir missing")
     need("$${CARGO_TARGET_DIR:-tests/ephyra/target}/debug/a2-ephyra" in nightly,
          "tier3: CARGO_TARGET_DIR not escaped for ci")
+    need("A2_MAUX_DEPS_CACHE" in nightly and "/cache/maux-deps" in nightly,
+         "tier3: A2_MAUX_DEPS_CACHE=/cache/maux-deps missing")
+    need("A2_THIRD_PARTY_CACHE" in nightly and "/cache/third-party-cache" in nightly,
+         "tier3: A2_THIRD_PARTY_CACHE=/cache/third-party-cache missing")
+    tier3_cmds = command_entries(nightly)
+
+    def tier3_index(needle):
+        return next((i for i, cmd in enumerate(tier3_cmds) if needle in cmd), -1)
+
+    i_maux = tier3_index("bash os/maux/build.sh patched")
+    i_direct = tier3_index(
+        "bash scripts/build-direct-minix-image.sh --tmpfs --rebuild "
+        "--out build/disks/maux-direct.hdv")
+    i_doctor = tier3_index("tests/ephyra/scripts/rock-doctor.py")
+    i_build = tier3_index("cargo build --manifest-path tests/ephyra/Cargo.toml")
+    i_campaign = tier3_index("campaign --cases 300")
+    need(min(i_maux, i_direct, i_doctor, i_build, i_campaign) >= 0,
+         "tier3: build/direct provisioning or rock-doctor preflight missing")
+    need(i_maux >= 0 and i_direct >= 0 and i_doctor >= 0 and
+         i_build >= 0 and i_campaign >= 0 and
+         i_maux < i_direct < i_doctor < i_build < i_campaign,
+         "tier3: build/direct + rock-doctor preflight must precede cargo build/campaign")
 
     failure = step("emit-failure-ticket")
     need("status: [failure]" in failure, "failure step: status missing")
     need("ci-failure-ticket.py" in failure,
          "failure step: emitter missing")
-    need("coordination/ci-failures" in failure,
-         "failure step: coordination/ci-failures missing")
+    need("/ci-failures" in failure,
+         "failure step: mounted /ci-failures output dir missing")
+    need("coordination/ci-failures" not in failure,
+         "failure step: ephemeral coordination/ci-failures path must not be used")
+    need('--out-dir "${CI_FAILURE_DIR:-/ci-failures}"' in failure,
+         "failure step: --out-dir must target mounted /ci-failures")
+    need('CI_FAILURE_DIR: /ci-failures' in failure,
+         "failure step: CI_FAILURE_DIR=/ci-failures missing")
+    need("CI_PIPELINE_EVENT" in failure and "CI_COMMIT_BRANCH" in failure,
+         "failure step: per-event/branch attribution context missing")
+    need("$${CI_PIPELINE_EVENT:-" in failure and
+         "$${CI_COMMIT_BRANCH:-" in failure,
+         "failure step: pipeline context vars must be escaped from ci parse-time expansion")
+    for pattern, want_step in (
+            ("cron:*)", "tier3-nightly-rock-campaign"),
+            ("push:main|push:refs/heads/main)", "trunk-ci"),
+            ("push:queue/pr-*)", "pr-qualify"),
+            ("pull_request:*)", "pr-preflight"),
+            ("push:*)", "tier1-ci-selfcheck"),
+            ("*)", "unknown")):
+        needle = '%s failing_step="%s" ;;' % (pattern, want_step)
+        need(needle in failure,
+             "failure step: missing attribution mapping %s -> %s" %
+             (pattern, want_step))
+    need('--failing-step "$failing_step"' in failure,
+         "failure step: --failing-step must use the derived failing_step")
+    need('step $failing_step failed' in failure,
+         "failure step: counterexample summary must use derived failing_step")
+    need("CI_STEP_NAME" not in failure,
+         "failure step: must not use per-step CI_STEP_NAME for attribution")
+    need('${CI_STEP_NAME:-tier3-nightly-rock-campaign}' not in failure,
+         "failure step: hardcoded nightly fallback must be removed")
 
     need("--emit-failure-ticket" not in text,
          "stale --emit-failure-ticket flag present (A2-1111 drift)")

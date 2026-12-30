@@ -835,6 +835,27 @@ pub fn release_state(state: u8, sha_sel: u8, utc_sel: u8) -> u8 {
     }
 }
 
+/// Effective build identity of a valid stamp. Drive-1 rebuild selectors
+/// `b=0` and `b=2` share `ACU_SHA[0]` by design, so stamp-distinct must
+/// compare the resolved `(sha, utc)` identity instead of raw selectors.
+pub fn stamp_identity(sha_sel: u8, utc_sel: u8) -> (&'static str, &'static str) {
+    (
+        ACU_SHA[(sha_sel as usize) % ACU_SHA.len()],
+        ACU_UTC[(utc_sel as usize) % ACU_UTC.len()],
+    )
+}
+
+/// True when two valid stamps have distinct effective identities but render
+/// the same version token (the oracle collision `stamp-distinct` rejects).
+pub fn stamp_collision(
+    id1: (&str, &str),
+    v1: &str,
+    id2: (&str, &str),
+    v2: &str,
+) -> bool {
+    id1 != id2 && v1 == v2
+}
+
 /// Version token: valid stamp -> `1.0+g<sha8>+<HHMM>`, else `1.0`.
 pub fn version_model(state: u8, sha_sel: u8, utc_sel: u8) -> String {
     match parse_model(state, sha_sel, utc_sel) {
@@ -968,7 +989,7 @@ fn run_case(case: &AcuCase, mode: AcuMut) -> Result<AcuRun, String> {
 
     // Bounded-token and build-distinguishability checks read the
     // actual versions directly (they are the contract).
-    let mut versions: Vec<(u8, u8, String)> = Vec::new();
+    let mut versions: Vec<((&str, &str), String)> = Vec::new();
     let mut all_valid_ok = true;
     for &(i, b, c) in &valid_idx {
         let line = actual.get(i).copied().unwrap_or("");
@@ -979,14 +1000,14 @@ fn run_case(case: &AcuCase, mode: AcuMut) -> Result<AcuRun, String> {
         if ver.len() > ACU_VERSION_MAX {
             return Ok(AcuRun { passed: false, failure_signature: Some("acu:stamp-bound".into()), transcript_sha: sha });
         }
-        versions.push((b, c, ver));
+        versions.push((stamp_identity(b, c), ver));
     }
     if all_valid_ok {
         for i in 0..versions.len() {
             for j in (i + 1)..versions.len() {
-                let (b1, c1, v1) = &versions[i];
-                let (b2, c2, v2) = &versions[j];
-                if (b1, c1) != (b2, c2) && v1 == v2 {
+                let (id1, v1) = &versions[i];
+                let (id2, v2) = &versions[j];
+                if stamp_collision(*id1, v1, *id2, v2) {
                     return Ok(AcuRun { passed: false, failure_signature: Some("acu:stamp-distinct".into()), transcript_sha: sha });
                 }
             }
@@ -1070,6 +1091,27 @@ mod tests {
         assert!(case.in_support());
         let r = run_acu(&case, AcuMut::Clean).expect("run");
         assert!(r.passed, "clean witness failed: {:?}", r.failure_signature);
+    }
+
+    #[test]
+    fn stamp_distinct_uses_effective_build_identity() {
+        // Valid Drive-1 rebuild aliases (b=0 vs b=2, same ACU_SHA[0]) with
+        // the same UTC selector are one build and must not fail stamp-distinct.
+        for c in 0u8..4 {
+            let id0 = stamp_identity(0, c);
+            let id2 = stamp_identity(2, c);
+            assert_eq!(id0, id2);
+            let v0 = version_model(0, 0, c);
+            let v2 = version_model(0, 2, c);
+            assert_eq!(v0, v2);
+            assert!(!stamp_collision(id0, &v0, id2, &v2));
+        }
+        // Distinct full identities whose rendered version still collides fail.
+        let v = version_model(0, 0, 0);
+        let id_a = stamp_identity(0, 0);
+        let id_b = stamp_identity(1, 0);
+        assert_ne!(id_a, id_b);
+        assert!(stamp_collision(id_a, &v, id_b, &v));
     }
 
     #[test]
