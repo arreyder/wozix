@@ -41,9 +41,9 @@
  * CPU == WPU parity on the real wpu_rt_host + 0xA2C3 module), driven by
  * scripts/host-tests.d/test-a2-A2-4106-wozgl.py and the ROCK crate test
  * tests/ephyra/tests/wozgl_geom_parity.rs. ASCII output is checked against
- * glyph fixtures only. An opt-in software GLES 1.1 pixel probe (bench-a has
- * libGLESv1_CM 1.0 + libEGL_mesa 1.5) may compare rendered *scenes* later;
- * it is never an ASCII oracle and never a fast-CI dependency.
+ * glyph fixtures only. An opt-in software GLES 1.1 pixel probe (a development
+ * host has libGLESv1_CM 1.0 + libEGL_mesa 1.5) may compare rendered *scenes*
+ * later; it is never an ASCII oracle and never a fast-CI dependency.
  */
 #ifndef WOZGL_H
 #define WOZGL_H

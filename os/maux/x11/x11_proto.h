@@ -111,7 +111,7 @@ struct x11_setup {
     unsigned short root_depth;
 };
 
-/* DISPLAY parsing: "host:display[.screen]", ":0", "203.0.113.10:0".
+/* DISPLAY parsing: "host:display[.screen]", ":0", "192.0.2.10:0".
  * Fills host (NUL-terminated) and the TCP port 6000 + display. Returns 1 on a
  * usable string, 0 otherwise. A missing host means "localhost". */
 int x11_parse_display(const char *display, char *host, int hostcap,

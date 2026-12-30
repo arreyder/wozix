@@ -1,8 +1,9 @@
 package slipbridge
 
 // Minimal userspace TCP peer for the zero-root a2slipd peer (A2-714):
-// RFC 793 passive-open server on the peer address (198.51.100.1) answering
-// port 7 (echo), port 13 (daytime) and port 80 (minimal HTTP/1.0 200),
+// RFC 793 passive-open server on the peer address (documentation example
+// 192.0.2.1) answering port 7 (echo), port 13 (daytime) and port 80 (minimal
+// HTTP/1.0 200),
 // with RST for closed ports. MSS is negotiated at 256 (the C tcp_core's
 // cap), sends are window- and MSS-segmented, duplicate/retransmitted
 // segments are deduped by sequence number and re-ACKed, and unacked data

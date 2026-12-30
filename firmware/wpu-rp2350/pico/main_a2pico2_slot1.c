@@ -212,8 +212,8 @@ static uint8_t *wpu_shadow_inactive_locked(void)
  * results (RT_EXEC/EXEC_END) are published by poll() into rt_out (up to
  * WPU_RT_MAX_OUTPUT_BYTES) with rt_out_active set; classic ops (SHA-256,
  * CRC-32, ...) use the 32-byte out_buf.  Draining out_buf for an rt result
- * returned stale/out-of-bounds bytes on real silicon (a2e0, 2c99a6c7).
- * Both sources are bounds-checked.  Ordering: Core 0 writes rt_out/out_buf
+ * returned stale/out-of-bounds bytes on real silicon (development hardware,
+ * 2c99a6c7). Both sources are bounds-checked.  Ordering: Core 0 writes rt_out/out_buf
  * and rt_out_active before the release store of g_active_shadow; Core 1
  * acquires g_active_shadow before any drain, so the bytes are visible. */
 static inline uint8_t wpu_out_byte(uint16_t pos)

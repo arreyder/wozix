@@ -5,7 +5,7 @@
  * validation and transfer logic runs against the host hardware mock and,
  * in a future task, a 65C02 slot-7 build.
  *
- * Hardware facts proven on a2e0 (gh#79):
+ * Hardware facts proven on development hardware (gh#79):
  *   slot s in 1..7 (never slot 3), registers at $C080 + s*16:
  *     +0 ADDRL, +1 ADDRM, +2 ADDRH (full 8-bit), +3 DATA (auto-increment)
  *   DATA auto-increments the 24-bit pointer across every boundary, and the

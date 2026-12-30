@@ -97,8 +97,8 @@ const wpu_a2pico2_pinout_t *wpu_a2pico2_pinout(void);
 /* Safe default: UNPROBED, bus-silent. Armed opt-in (A2-3627): the same
  * pinout with WPU_PINMAP_FLAG_CONTINUITY_VERIFIED asserted on the basis
  * of the upstream-published MIT oliverschmidt/a2pico @ 3dde515a
- * standard pinout plus the spare's live factory identity (chipid
- * REDACTED_DEVICE_ID, RP2350B QFN-80, 2 MiB W25Q080) -- NOT a metered
+ * standard pinout plus the spare's live factory identity (RP2350B QFN-80,
+ * 2 MiB W25Q080) -- NOT a metered
  * per-net continuity measurement. Both descriptors are always compiled;
  * wpu_a2pico2_slot1_active_board() selects the armed one only when
  * WPU_A2PICO2_SLOT1_ARMED=1. The default descriptor never changes, and

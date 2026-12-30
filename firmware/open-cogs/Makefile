@@ -18,7 +18,7 @@ ARM_SRCS = src/cogs_proto.c src/cogs_bus_model.c src/cogs_w5500.c
 .PHONY: all test test-asan clean pioasm-check arm-check rp2350
 
 # Phase 1C RP2350 image (opt-in). Auto-detects the lab's pinned SDK.
-PICO_SDK_PATH ?= $(firstword $(wildcard $(CURDIR)/../../../../tools/pico-sdk-2.1.1 ~/wozix/tools/pico-sdk-2.1.1))
+PICO_SDK_PATH ?= $(firstword $(wildcard $(A2_PICO_SDK_PATH) $(CURDIR)/../../../../tools/pico-sdk-2.1.1 $(CURDIR)/../../../tools/pico-sdk-2.1.1))
 
 all: $(TESTBIN) $(W5500BIN)
 

@@ -58,9 +58,9 @@ static unsigned long ticks_now(void)
 
 static void conf_defaults(lm_conf *c)
 {
-    c->ip = 0x0A4D0002u;    /* 10.77.0.2 */
+    c->ip = 0x0A4D0002u;    /* IPv4 address (packed) */
     c->mask = 0xFFFFFF00u;
-    c->gw = 0x0A4D0001u;    /* 10.77.0.1 */
+    c->gw = 0x0A4D0001u;    /* IPv4 gateway (packed) */
     c->dns = 0x0A4D0001u;
     c->mtu = 576;
 }

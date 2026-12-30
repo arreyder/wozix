@@ -7,7 +7,7 @@ Subject: [PATCH 01/15] kernel: move VFS wrappers to CSEG, flat jmp trampolines
 ---
  src/kernel/cutseg.s  |  84 +++++++++++++++++++++++++++
  src/kernel/procdev.s | 134 ++++++++++++-------------------------------
- 3 files changed, 123 insertions(+), 96 deletions(-)
+ 2 files changed, 122 insertions(+), 96 deletions(-)
 
 diff --git a/src/kernel/cutseg.s b/src/kernel/cutseg.s
 index bce876e..795ae44 100644

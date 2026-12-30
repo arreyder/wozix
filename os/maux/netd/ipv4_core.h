@@ -4,10 +4,11 @@
  * host-tested with gcc and cross-compiled with llvm-mos -Oz. It is the packet
  * layer that sits between the SLIP/CRC framer and Batch B's netd.
  *
- * Rules come from docs/hardware/native-ipv4.md: the Apple is 10.77.0.2, the
- * peer 10.77.0.1, the link MTU is 240..576 bytes, and the core answers the
- * peer's pings and UDP echo while also building outbound pings and UDP (so DNS
- * over port 53 and UDP echo port 7 work). Every rejected packet is counted and
+ * Rules come from docs/hardware/native-ipv4.md: the Apple and peer use
+ * configured link addresses, the link MTU is 240..576 bytes, and the core
+ * answers the peer's pings and UDP echo while also building outbound pings and
+ * UDP (so DNS over port 53 and UDP echo port 7 work). Every rejected packet is
+ * counted and
  * dropped, never guessed at: bad version, short/over-long lengths, a bad header
  * checksum and fragments are all refused.
  *
@@ -38,8 +39,8 @@
 
 typedef uint32_t ip4_addr;
 
-#define IP4_A2   0x0A4D0002u   /* 10.77.0.2 -- the Apple end */
-#define IP4_PEER 0x0A4D0001u   /* 10.77.0.1 -- the host end */
+#define IP4_A2   0x0A4D0002u   /* IPv4 address -- the Apple end */
+#define IP4_PEER 0x0A4D0001u   /* IPv4 address -- the host end */
 
 #define IP4_TAP_RX 0
 #define IP4_TAP_TX 1

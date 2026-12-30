@@ -10,7 +10,7 @@
  *                 and writes it down a pipe; the parent blocks in
  *                 maux_poll() on the read end and records now-stamp when it
  *                 wakes.  Optional CPU hogs exercise foreground fairness.
- *  - net N : N TCP round trips to the sim W5100 echo peer (203.0.113.1:7),
+ *  - net N : N TCP round trips to the sim W5100 echo peer (192.0.2.1:7),
  *                 stamped in ticks around write+read.
  *  - burn T : count a volatile loop for T ticks (foreground work rate).
  *

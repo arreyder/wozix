@@ -95,10 +95,13 @@ stage_preflight_link_toolchain "$B59WT" || exit 1
 # ... and no build/tools: its stages and the e2e stage shell out to a2disk.
 stage_preflight_build_tools "$B59WT" tools/a2disk || exit 1
 # ... and no third_party/cache: mkdisk.sh needs the pinned ProDOS master image.
-# THIRD_PARTY_SRC defaults to a tree that already has the pinned copy.
-stage_preflight_seed_cache "${THIRD_PARTY_SRC:-~/wozix/a2-438}" "$B59WT" \
+# THIRD_PARTY_SRC defaults to the nearest provisioned lab checkout
+# (stage_preflight_find_lab_root), else this checkout itself.
+THIRD_PARTY_SRC="${THIRD_PARTY_SRC:-$(stage_preflight_find_lab_root "$ROOT" 2>/dev/null || echo "$ROOT")}"
+export THIRD_PARTY_SRC
+stage_preflight_seed_cache "$THIRD_PARTY_SRC" "$B59WT" \
     || exit 1
-stage_preflight_seed_cache "${THIRD_PARTY_SRC:-~/wozix/a2-438}" "$ROOT" \
+stage_preflight_seed_cache "$THIRD_PARTY_SRC" "$ROOT" \
     || exit 1
 # The scratch must be f16211d6 + every b59 patch on this branch. Re-apply
 # them whenever this branch's series differs from what the scratch has,

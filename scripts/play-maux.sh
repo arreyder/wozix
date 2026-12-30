@@ -35,7 +35,13 @@ fi
 src="$ROOT/build/disks/maux-direct-workstation.hdv"
 [[ -f $src ]] || die "run scripts/build-direct-workstation-image.sh first"
 roms="${MAME_ROMS:-$ROOT/roms/mame}"
-[[ -d $roms ]] || roms="$ROOT/../wozix/roms/mame"
+if [[ ! -d $roms ]]; then
+    _common=$(git -C "$ROOT" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)
+    [[ -n $_common && -d $(dirname "$_common")/roms/mame ]] && roms="$(dirname "$_common")/roms/mame"
+fi
+if [[ ! -d $roms ]]; then
+    for _d in "$ROOT"/../*/roms/mame; do [[ -d $_d ]] && { roms=$_d; break; }; done
+fi
 [[ -d $roms ]] || die "set MAME_ROMS to your MAME ROM directory"
 work="$ROOT/build/play-maux"
 mkdir -p "$work/cfg" "$work/roms/a2ssc"

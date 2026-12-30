@@ -1,9 +1,9 @@
 /* a2dump_core.h -- pure-C 80-column tcpdump-lite decoder for a2dump (A2-663).
  *
  * Formats one raw IPv4 datagram into a single diagnostic line:
- *   IP 198.51.100.1 > 198.51.100.2 icmp echo request id=4660 seq=3 len=16
- *   IP 198.51.100.1 > 198.51.100.2 udp 53 > 40000 len=29
- *   IP 198.51.100.2 > 198.51.100.1 tcp 40000 > 23 [PSH,ACK] seq=... ack=... len=...
+ *   IP 192.0.2.1 > 192.0.2.2 icmp echo request id=4660 seq=3 len=16
+ *   IP 192.0.2.1 > 192.0.2.2 udp 53 > 40000 len=29
+ *   IP 192.0.2.2 > 192.0.2.1 tcp 40000 > 23 [PSH,ACK] seq=... ack=... len=...
  * A packet that is not IPv4 (or is too short) still produces a line, so a
  * damaged capture is visible rather than silently dropped. No SDK calls.
  */

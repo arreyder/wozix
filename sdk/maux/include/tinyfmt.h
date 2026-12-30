@@ -167,7 +167,7 @@ static inline int tf_pad(int fd, const char *s, unsigned width)
     return 0;
 }
 
-/* Dotted-quad IPv4, e.g. 198.51.100.2. */
+/* Dotted-quad IPv4, e.g. 192.0.2.2. */
 static inline int tf_ip4(int fd, unsigned a, unsigned b, unsigned c, unsigned d)
 {
     if (tf_u32(fd, a) != 0 || tf_putc(fd, '.') != 0 ||

@@ -277,7 +277,7 @@ static int lss_a2pico2(const volatile unsigned char *page)
  *
  * The bench A2Heaven RamFactor 8M is a SmartPort-family card
  * ($Cn01/$Cn03/$Cn05/$Cn07 = $20 $00 $03 $00) in BOTH DIP-1 positions
- * (captured on a2e0 Slot 7, 2026-12-28; $FC/$FD = $00 in both):
+ * (captured on development hardware Slot 7, 2026-12-28; $FC/$FD = $00 in both):
  *   DIP-1 OFF (Slinky):    $FA=$AE $FB=$01 $FE=$4F $FF=$DB, CRC-16 $945A
  *   DIP-1 ON  (AE 1.04):   $FA=$11 $FB=$01 $FE=$4F $FF=$4E, CRC-16 $853F
  * lss_ramfactor returns 0 = none, 1 = Slinky (DIP-1 OFF), 2 = AE 1.04

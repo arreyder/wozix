@@ -878,7 +878,7 @@ int main(int argc, char **argv)
     (void)state_dir_local(); /* resolve + cache the state directory */
     netd_conf_default(&conf);
     /* No netd.conf adoption in the slim build: addressing stays at
-     * the compiled defaults (198.51.100.2/24 via IPCP assignment);
+     * the compiled IPv4 defaults (/24 via IPCP assignment);
      * publish_conf still creates a default conf for clients. */
     publish_conf();
     netd_stat_zero(&nstat);

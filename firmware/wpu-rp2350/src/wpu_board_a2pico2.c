@@ -90,8 +90,8 @@ const wpu_board_t *wpu_board_a2pico2_slot1(void)
 
 /* Armed opt-in descriptor (A2-3627): identical pinout, but it asserts
  * WPU_PINMAP_FLAG_CONTINUITY_VERIFIED on the basis of the spare standard
- * A2Pico2's live factory identity (chipid REDACTED_DEVICE_ID, RP2350B
- * QFN-80, 2 MiB W25Q080 flash) and the upstream-published MIT
+ * A2Pico2's live factory identity (RP2350B QFN-80, 2 MiB W25Q080 flash)
+ * and the upstream-published MIT
  * oliverschmidt/a2pico @ 3dde515a standard map. This is NOT a metered
  * per-net continuity measurement; the flag is an explicit owner-gated
  * opt-in and the armed UF2 is never flashed by automation (explicit

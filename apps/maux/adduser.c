@@ -4,8 +4,8 @@
  *
  * The new line is name:*:uid:gid::dir:shell (* = locked until chpasswd sets
  * a password). uid defaults to the first free one at or above 1000, gid to
- * 100 (users), dir to /home/name, shell to /bin/msh. The home directory is
- * created (0755) and chowned to the new user after the passwd file is
+ * 100 (users), dir to the user's home directory, shell to /bin/msh. The home
+ * directory is created (0755) and chowned to the new user after the passwd file is
  * rewritten atomically (lock, /etc/passwd.new, rename). Refuses an invalid
  * or duplicate name and a uid already in use. Installed 0700 (root's tool);
  * run it through doas. Exit: 0 ok, 1 refused, 2 usage.

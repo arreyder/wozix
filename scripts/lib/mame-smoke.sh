@@ -45,9 +45,15 @@ mame_smoke_init() {
     fi
     local romsrc="" c
     for c in "$ROOT/roms/mame" "$ROOT/build/roms/mame" \
-             "$(dirname "$ROOT")/wozix/roms/mame"; do
+             "$(dirname "$ROOT")"/*/roms/mame; do
         [ -d "$c/apple2ee" ] && { romsrc="$c"; break; }
     done
+    # Main checkout via git common dir (no checkout name baked in).
+    if [ -z "$romsrc" ]; then
+        _ms_common=$(git -C "$ROOT" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)
+        [ -n "$_ms_common" ] && [ -d "$(dirname "$_ms_common")/roms/mame/apple2ee" ] && \
+            romsrc="$(dirname "$_ms_common")/roms/mame"
+    fi
     if [ -z "$romsrc" ]; then
         echo "mame-smoke: no MAME ROMs (apple2ee) found" >&2
         return 1

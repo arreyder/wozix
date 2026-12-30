@@ -1496,11 +1496,11 @@ index 0000000..d67bbf1
 +set -u
 +cd "$(dirname "$0")/.."
 +ROOT="$PWD"
-+export GOCACHE="${GOCACHE:-/tmp/gocache}"
++export GOCACHE="${GOCACHE:-${TMPDIR:-/tmp}/gocache}"
 +export GOFLAGS="${GOFLAGS:--buildvcs=false}"
 +LLVM="$ROOT/toolchains/.install/llvm-mos-repaired/bin"
 +[ -x "$LLVM/mos-sim-clang" ] || { echo "oracle: toolchain missing" >&2; exit 1; }
-+WORK=$(mktemp -d /tmp/wozix-696-oracle.XXXXXX)
++WORK=$(mktemp -d "${TMPDIR:-/tmp}/a2-696-oracle.XXXXXX")
 +trap 'rm -rf "$WORK"' EXIT
 +mkdir -p "$WORK/cuts"
 +

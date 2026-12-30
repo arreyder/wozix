@@ -89,7 +89,7 @@ if [[ -n $expect_sha ]]; then
 fi
 # CB-11 (A2-1582): resolve/validate the romset BEFORE wiping $out or
 # launching Docker.  A worktree's `$(dirname "$ROOT")` is the worktrees
-# directory, so the old implicit default lost the shared wozix
+# directory, so the old implicit default lost the shared main-checkout
 # set and MAME failed after the container had started.  An explicitly set
 # MAME_ROMPATH/A2_MAME_ROMS is validated fail-fast; otherwise a usable
 # shared set is adopted when one exists (a real run with no set at all is
@@ -115,7 +115,7 @@ elif romdir=$(a2_mame_roms_dir "$ROOT"); then
   MAME_ROMPATH=$(realpath --relative-to="$ROOT" "$romdir")
   export MAME_ROMPATH
 elif ((!preflight_only)); then
-  echo "emu-run: no usable $driver romset found (CB-11); set A2_MAME_ROMS or stage a set under build/roms/mame; candidates: $ROOT/roms/mame, $ROOT/build/roms/mame, the shared wozix/roms/mame" >&2
+  echo "emu-run: no usable $driver romset found (CB-11); set A2_MAME_ROMS or stage a set under build/roms/mame; candidates: $ROOT/roms/mame, $ROOT/build/roms/mame, a sibling/main-checkout roms/mame (see scripts/lib/emu-roms.sh)" >&2
   exit 2
 fi
 ((preflight_only)) && exit 0

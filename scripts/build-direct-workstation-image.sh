@@ -7,7 +7,8 @@
 #   /etc   rc, rc.conf, motd, passwd, group, doas.conf, hosts, inetd.conf
 #   users  root (password "root") and apple, uid 1000 (password "apple"); the
 #          console still boots to root's msh. /tmp is 1777, /root 0700,
-#          /home/apple apple's, su, passwd and doas are set-user-ID root,
+#          the guest user's home directory is theirs, su, passwd and doas
+#          are set-user-ID root,
 #          login, chpasswd, adduser, deluser, bye, shutdown, mount, umount
 #          and fsck are root's alone (A2-893, A2-1070)
 #   /usr   the release manual pages
@@ -15,6 +16,10 @@
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
+# Guest account home inside the image (image content, not a host path);
+# overridable for a differently-named guest user.
+GUEST_USER="${A2_GUEST_USER:-apple}"
+GUEST_HOME="/home/$GUEST_USER"
 OUT="$ROOT/build/disks/maux-direct-workstation.hdv"
 CMDLINE=
 REBUILD=
@@ -260,7 +265,7 @@ cat >"$W/etc/passwd" <<PW
 # Change one with passwd (yours) or chpasswd (root's).
 root:$ROOT_HASH:0:0:Super User:/root:/bin/msh
 bin:*:1:1:System Binaries:/bin:/bin/false
-apple:$APPLE_HASH:1000:100:Apple User:/home/apple:/bin/msh
+apple:$APPLE_HASH:1000:100:Apple User:$GUEST_HOME:/bin/msh
 PW
 cat >"$W/etc/group" <<'GR'
 # /etc/group -- name:password:gid:members
@@ -416,7 +421,7 @@ PY
 scripts/build-direct-drivers.sh "$W/drv" >"$W/drv.log"
 args=(--out "$OUT" --tools "$W/tools" --etc "$W/etc" --drv "$W/drv" --usr
       --tmpfs --zones 16384 --inodes 1024 --mkdir /root --mkdir /usr/log
-      --mkdir /usr/pkg --mkdir /home --mkdir /home/apple)
+      --mkdir /usr/pkg --mkdir "$(dirname "$GUEST_HOME")" --mkdir "$GUEST_HOME")
 [ -z "$CMDLINE" ] || args+=(--cmdline "$CMDLINE")
 [ -z "$REBUILD" ] || args+=("$REBUILD")
 scripts/build-direct-minix-image.sh "${args[@]}"
@@ -443,8 +448,8 @@ rm -f "$W/guestbook.seed"
 # who owns what (A2-893); a tool's gid is its load address, so only chmod
 "$A2M" chmod "$OUT" /tmp 1777
 "$A2M" chmod "$OUT" /root 0700
-"$A2M" chown "$OUT" /home/apple 1000 100
-"$A2M" chmod "$OUT" /home/apple 0755
+"$A2M" chown "$OUT" "$GUEST_HOME" 1000 100
+"$A2M" chmod "$OUT" "$GUEST_HOME" 0755
 "$A2M" chmod "$OUT" /bin/su 4755
 "$A2M" chmod "$OUT" /bin/passwd 4755
 "$A2M" chmod "$OUT" /bin/mesg 4755

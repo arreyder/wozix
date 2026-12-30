@@ -16,7 +16,7 @@ import (
 //
 // The interface is brought up by the caller (see scripts/a2slipd-nat-helper.sh):
 //
-//	ip addr add 198.51.100.1/24 dev a2slip
+//	ip addr add 192.0.2.1/24 dev a2slip
 //	ip link set a2slip up
 func openTUN(name string) (*os.File, error) {
 	fd, err := syscall.Open("/dev/net/tun", syscall.O_RDWR, 0)

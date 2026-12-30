@@ -7,7 +7,7 @@
  * skipped a byte at a time, exactly as the serial scanner in bench.c does.
  *
  * Host address: PX_INFO's gateway when the A2PX netboot block is present and nonzero, else
- * the bench default 10.42.0.1 (docs/architecture/a2cogs-slot6-transport.md section 2).
+ * the default gateway (docs/architecture/a2cogs-slot6-transport.md section 2).
  * Port 6504 is the W5100 deployment's port, kept for continuity. */
 #include "cogs6.h"
 #include "a2bench.h"

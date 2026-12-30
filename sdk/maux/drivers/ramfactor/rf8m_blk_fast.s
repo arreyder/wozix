@@ -1,8 +1,9 @@
 ; RamFactor 8M 65C02 direct absolute $C0F3 transfer loops (GH #78 / A2-4047).
 ;
 ; Staged HOST-only prototype: assembled by tests/host and measured with the
-; cycle-accurate vrEmu6502 harness.  Default slot is 7 ($C0F0-$C0F3, a2e0);
-; override RF8M_SLOT for another 1..7 slot (never slot 3).  Every DATA access
+; cycle-accurate vrEmu6502 harness.  Default slot is 7 ($C0F0-$C0F3,
+; development hardware); override RF8M_SLOT for another 1..7 slot (never slot 3).
+; Every DATA access
 ; is a single `lda abs` or `sta abs` -- no read-modify-write, no double read.
 ;
 ; Zero-page ABI (fixed, no kernel state):

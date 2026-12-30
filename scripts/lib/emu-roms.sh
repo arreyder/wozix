@@ -8,7 +8,7 @@
 #
 # Why it exists: the ROMs live outside every worktree (never committed;
 # roms/.gitignore).  A worktree's `$(dirname "$ROOT")` is the worktrees
-# directory, so the old `$(dirname "$ROOT")/wozix/roms/mame`
+# directory, so the old `$(dirname "$ROOT")/<main-checkout>/roms/mame`
 # fallback only worked in the main checkout: fresh worktrees silently found
 # "no MAME ROMs" (or a half-staged copy) and the failure surfaced deep in
 # MAME instead of before Docker.  This resolver is the single source of
@@ -26,13 +26,17 @@ a2_mame_roms_candidates() {
     [ -n "${A2_MAME_ROMS:-}" ] && printf '%s\n' "$A2_MAME_ROMS"
     printf '%s\n' "$_a2r_root/roms/mame"
     printf '%s\n' "$_a2r_root/build/roms/mame"
-    printf '%s\n' "$(dirname "$_a2r_root")/wozix/roms/mame"
-    printf '%s\n' "$(dirname "$(dirname "$_a2r_root")")/wozix/roms/mame"
-    # The git common dir is the main checkout even inside a linked
-    # worktree, so its sibling `wozix` is the shared lab tree.
+    # Sibling checkouts (the main lab checkout beside a linked worktree,
+    # or any other checkout sharing this parent): discovered by glob, so
+    # no checkout directory name is baked in. The git common dir also
+    # names the main checkout directly, even inside a linked worktree.
+    for _a2r_c in "$(dirname "$_a2r_root")"/*/roms/mame \
+                  "$(dirname "$(dirname "$_a2r_root")")"/*/roms/mame; do
+        printf '%s\n' "$_a2r_c"
+    done
     _a2r_common=$(git -C "$_a2r_root" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)
     if [ -n "$_a2r_common" ]; then
-        printf '%s\n' "$(dirname "$(dirname "$_a2r_common")")/wozix/roms/mame"
+        printf '%s\n' "$(dirname "$_a2r_common")/roms/mame"
     fi
     # A2_MAME_ROMS_FALLBACK is a test/portability hook; no developer-specific
     # default path (A2-3084). CI links $ROOT/roms/mame to /roms/mame.
@@ -55,13 +59,13 @@ a2_mame_roms_dir() {
         return 0
     fi
     for _a2r_c in "$_a2r_root/roms/mame" "$_a2r_root/build/roms/mame" \
-                  "$(dirname "$_a2r_root")/wozix/roms/mame" \
-                  "$(dirname "$(dirname "$_a2r_root")")/wozix/roms/mame"; do
+                  "$(dirname "$_a2r_root")"/*/roms/mame \
+                  "$(dirname "$(dirname "$_a2r_root")")"/*/roms/mame; do
         a2_mame_roms_usable "$_a2r_c" && { printf '%s\n' "$_a2r_c"; return 0; }
     done
     _a2r_common=$(git -C "$_a2r_root" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)
     if [ -n "$_a2r_common" ]; then
-        _a2r_c="$(dirname "$(dirname "$_a2r_common")")/wozix/roms/mame"
+        _a2r_c="$(dirname "$_a2r_common")/roms/mame"
         a2_mame_roms_usable "$_a2r_c" && { printf '%s\n' "$_a2r_c"; return 0; }
     fi
     if [ -n "${A2_MAME_ROMS_FALLBACK:-}" ]; then

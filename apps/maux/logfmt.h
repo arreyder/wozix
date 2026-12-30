@@ -8,7 +8,7 @@
  * PRI = facility*8 + severity (user.notice = 13, kern.info = 6, daemon.err = 27).
  * A2-1818: HOST defaults to "apple2e" and is replaced by lf_set_host() with
  * the first token of /etc/hostname (logger loads it through hn_read() from
- * hostname_core.h), so a card configured as a2e0 logs as a2e0.
+ * hostname_core.h), so a card logs the configured hostname.
  */
 #ifndef MAUX_LOGFMT_H
 #define MAUX_LOGFMT_H

@@ -65,7 +65,7 @@ stage_preflight_env() {
     stage_preflight_ccache_guard
     if [ ! -d "$STAGE_TOOLCHAINS" ]; then
         echo "stage-preflight: $STAGE_TOOLCHAINS missing -- link the toolchain" \
-             "(wozix/toolchains/.install) or run the fetch script" >&2
+             "(the main checkout's toolchains/.install) or run the fetch script" >&2
         return 1
     fi
     return 0
@@ -83,28 +83,30 @@ stage_preflight_try_link_toolchain() {
 }
 
 # stage_preflight_find_lab_root ROOT -- print the first provisioned lab
-# checkout that carries third_party/src/maux. A2-3084: no developer-specific
-# hardcoded path; prefer explicit A2_LAB_INTEG, the checkout itself, sibling
-# wozix beside the worktree, the git common-dir checkout and its
-# sibling wozix, then /opt/wozix.
+# checkout that carries third_party/src/maux. A2-3084/A2-4357: no
+# developer-specific hardcoded path or checkout name; prefer explicit
+# A2_LAB_INTEG, the checkout itself, the git common-dir main checkout,
+# sibling checkouts beside ROOT, then any /opt checkout.
 stage_preflight_find_lab_root() {
     _spl_root=${1:?stage_preflight_find_lab_root: ROOT required}
     _spl_cands=""
     [ -n "${A2_LAB_INTEG:-}" ] && _spl_cands="$A2_LAB_INTEG
 "
     _spl_cands="${_spl_cands}$_spl_root
-$(dirname "$_spl_root")/wozix
-$(dirname "$(dirname "$_spl_root")")/wozix
 "
     _spl_common=$(git -C "$_spl_root" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)
     if [ -n "$_spl_common" ]; then
         _spl_main=$(dirname "$_spl_common")
         _spl_cands="${_spl_cands}$_spl_main
-$(dirname "$_spl_main")/wozix
 "
     fi
-    _spl_cands="${_spl_cands}/opt/wozix
+    # Sibling checkouts by glob (covers a main checkout beside a linked
+    # worktree when git metadata is unavailable), then /opt checkouts.
+    for _spl_c in "$(dirname "$_spl_root")"/* "$(dirname "$(dirname "$_spl_root")")"/* /opt/*; do
+        [ -d "$_spl_c" ] || continue
+        _spl_cands="${_spl_cands}$_spl_c
 "
+    done
     # Prefer a tree with both maux and maux-patched; fall back to one with either.
     _spl_pass=0
     while [ "$_spl_pass" -lt 2 ]; do
@@ -128,9 +130,9 @@ EOF
 # stage_preflight_link_toolchain ROOT [TOOLCHAINS]
 #   A detached scratch worktree has no toolchains/.install (it is gitignored),
 #   so a build there fails with "ca65: No such file or directory". Link the
-#   provisioned install in if the link is missing. A2-3084: resolve portable
-#   candidates (A2_TOOLCHAINS_SRC, sibling wozix, git main checkout,
-#   /opt) instead of a developer-specific default. Idempotent.
+#   provisioned install in if the link is missing. A2-3084/A2-4357: resolve
+#   portable candidates (A2_TOOLCHAINS_SRC, the git main checkout, sibling
+#   checkouts, /opt) instead of a developer-specific default. Idempotent.
 stage_preflight_link_toolchain() {
     _sp_root=${1:?stage-preflight: repo root required}
     _sp_dst="$_sp_root/toolchains/.install"
@@ -139,16 +141,14 @@ stage_preflight_link_toolchain() {
             stage_preflight_try_link_toolchain "$_sp_dst" "$2"
         else
             stage_preflight_try_link_toolchain "$_sp_dst" "${A2_TOOLCHAINS_SRC:-}"
-            stage_preflight_try_link_toolchain "$_sp_dst" "$(dirname "$_sp_root")/wozix/toolchains/.install"
-            stage_preflight_try_link_toolchain "$_sp_dst" "$(dirname "$(dirname "$_sp_root")")/wozix/toolchains/.install"
             _sp_common=$(git -C "$_sp_root" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)
             if [ -n "$_sp_common" ]; then
                 _sp_main=$(dirname "$_sp_common")
                 stage_preflight_try_link_toolchain "$_sp_dst" "$_sp_main/toolchains/.install"
-                stage_preflight_try_link_toolchain "$_sp_dst" "$(dirname "$_sp_main")/wozix/toolchains/.install"
             fi
-            stage_preflight_try_link_toolchain "$_sp_dst" /opt/apple2-toolchains/.install
-            stage_preflight_try_link_toolchain "$_sp_dst" /opt/wozix/toolchains/.install
+            for _sp_c in "$(dirname "$_sp_root")"/* "$(dirname "$(dirname "$_sp_root")")"/* /opt/*; do
+                stage_preflight_try_link_toolchain "$_sp_dst" "$_sp_c/toolchains/.install"
+            done
         fi
     fi
     [ -d "$_sp_dst" ] || {

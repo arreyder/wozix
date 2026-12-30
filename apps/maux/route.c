@@ -6,8 +6,8 @@
  *   route show          netd's sl0 view (A2-663, unchanged)
  *   route add default gw <ip>   validate and write netd.conf (unchanged)
  *
- * The table combines /etc/route.conf (or the built-in default: w5100
- * 192.0.2.0/24, cogs 203.0.113.0/24, default via the W5100 gateway) with the
+ * The table combines /etc/route.conf (or the built-in default link routes
+ * for w5100 and cogs, default via the W5100 gateway) with the
  * sl0 link routes read from netd.conf. Interfaces the machine does not have
  * are skipped. `route get` takes the longest-prefix match; like iproute2 it
  * takes an address, not a name (the shared resolver stays out of this binary).

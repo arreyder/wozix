@@ -110,10 +110,10 @@ static unsigned long mw_timeout(void)
     return CI_DEFAULT_TIMEOUT;
 }
 
-/* A2-1814 (P2-a2e0-PS1-PROMPT): source /etc/profile assignments into the
+/* A2-1814 (P2-PS1-PROMPT): source /etc/profile assignments into the
  * environment before any mode runs, so the relay's own prompt and every
  * spawned shell -- console relay, `-i` telnet passthrough, the serial
- * getty pipes and login's /bin/msh -- see the image's PS1 ("a2e0$ ").
+ * getty pipes and login's /bin/msh -- see the image's configured PS1 prompt.
  * setenv(..., 0) never clobbers an inherited variable, so an explicit
  * PS1 override (a script, a test harness) wins. */
 static void mw_apply_profile(void)

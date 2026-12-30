@@ -1,11 +1,11 @@
 /* profile_core.h -- /etc/profile assignment parser for the msh wrapper
- * (A2-1814, P2-a2e0-PS1-PROMPT).
+ * (A2-1814, P2-PS1-PROMPT).
  *
  * The console/serial/telnet wrapper (/bin/msh = apps/maux/mshwrap.c)
  * sources /etc/profile before it spawns /bin/msh.real, so the image sets
  * the interactive prompt with
  *
- *     PS1="a2e0$ "
+ *     PS1="wozix$ "
  *
  * Recognised: blank lines, leading-whitespace+ '#' comments, an optional
  * "export " prefix and KEY=VALUE assignments whose key is a shell
