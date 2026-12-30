@@ -1324,6 +1324,15 @@ hardware-test: ## [HW][FUTURE] Run the test images on the physical IIe
 mcp: $(TOOLS)/apple2-mcp ## Build the apple2-mcp server (stdio)
 	@echo "built $(TOOLS)/apple2-mcp -- see mcp/README.md for client configuration"
 
+
+# A2-4285: native 280x192 dual-page HGR presentation layer (woz_hgr.h),
+# deterministic verification pattern and CPU-reference WozGL wireframe.
+# Additive userland-only target: no wozcube.c / wozcube_fpga.h / firmware /
+# kernel edits (keeps PR #210/#211 and Option-C PR2/PR3 conflict-free).
+$(BIN)/maux-llvm/hgrtest.bin: apps/maux/hgrtest.c apps/maux/woz_hgr.h apps/maux/wozcube_geom.h apps/maux/wozgl.h firmware/wpu-runtime/include/wpu_geom_ref.h $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
+	@mkdir -p $(@D)
+	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -ffunction-sections -fdata-sections -Ifirmware/wpu-runtime/include -Wl,-Map=$(@:.bin=.map) -o $@ $<
+
 ##@ Housekeeping
 .PHONY: clean distclean
 clean: ## Remove build outputs
