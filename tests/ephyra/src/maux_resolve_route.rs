@@ -61,7 +61,7 @@ pub const MRR_IPV4_TEXT_H_SHA: &str =
     "723e327e8d26050bcad5c2718a9d935b37ea8f6c0b77606368079e94c519fb9d";
 /// `os/maux/netd/ipv4_core.h` (`ip4_addr`, netd types).
 pub const MRR_IPV4_CORE_H_SHA: &str =
-    "6dc1a6fe7dc209775ca4fe669e6126c4355212a0053abd25d6db5c0e5f7e6436";
+    "85620bd81ace17ef7b8a19dc26630c48aee0a2786931be6396bfd818fa7a041d";
 /// `os/maux/netd/dns_core.h` (the shared RFC 1035 codec).
 pub const MRR_DNS_CORE_H_SHA: &str =
     "462d77a7dc6480d30fa28bbc4867c9d0ef246c86e25c173b8cae2f08fd012278";

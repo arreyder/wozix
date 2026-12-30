@@ -1538,7 +1538,7 @@ untouched. Run it under `ulimit -v 4194304`.
   sha256-pinned header closure -- `sdk/maux/include/route_core.h`
   (`7fb4cb43…`), `sdk/maux/include/resolve_core.h` (`f06d458d…`),
   `sdk/maux/include/ipv4_text.h` (`723e327e…`),
-  `os/maux/netd/ipv4_core.h` (`6dc1a6fe…`),
+  `os/maux/netd/ipv4_core.h` (`85620bd8…`),
   `os/maux/netd/dns_core.h` (`462d77a7…`) and `os/maux/netd/vjhc.h`
   (`155885dd…`) -- into a temp dir, compiles it with host
   `gcc -std=gnu99 -O1 -Wall -Wextra -Werror`, and drives the real `rt_*` /
@@ -1660,7 +1660,7 @@ table in the same commit whenever a slice's pin constants change;
 | `route_core.h` `7fb4cb43` | `maux_resolve_route` (73) |
 | `resolve_core.h` `f06d458d` | `maux_resolve_route` (73) |
 | `ipv4_text.h` `723e327e` | `maux_resolve_route` (73) |
-| `ipv4_core.h` `6dc1a6fe` | `maux_resolve_route` (73) |
+| `ipv4_core.h` `85620bd8` | `maux_resolve_route` (73) |
 | `dns_core.h` `462d77a7` | `maux_resolve_route` (73) |
 | `vjhc.h` `155885dd` | `maux_resolve_route` (73) |
 | `route_host_test.c` `bf98980d` | `maux_resolve_route` (73) |
