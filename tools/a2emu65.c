@@ -8,7 +8,14 @@
  *   - Main/Aux $0200-$BFFF ($C002-$C005, status $C013/$C014)
  *   - Main/Aux ZP/Stack/LC ($C008/$C009, status $C016)
  *   - Language Card Bank 1 & Bank 2 ($C080-$C08F, status $C011/$C012)
- *   - Optional IRQ injection at a given cycle (--irq-at <cycles>)
+ *   - Optional Apple //e video/memory softswitch model (--video-mmu):
+ *     80STORE/PAGE2/HIRES/AN3/80COL/TEXT/MIX routing and readback
+ *     ($C018/$C01A-$C01D/$C01F), RamWorks $C073 aux selection, and
+ *     DISPLAY_PAGE2 = PAGE2 && !80STORE.  Off by default so older tests
+ *     that preload status bytes as plain RAM keep their exact behavior.
+ *   - Optional IRQ injection at a given cycle (--irq-at <cycles>, one-cycle
+ *     pulse) or a latched IRQ held pending until first taken
+ *     (--irq-latch-at <cycles>), plus --dump-switch-state for model state
  *   - Optional Mockingboard in slot 4 (--mockingboard): the 6522 VIA at
  *     $C400 whose T1L-L latch answers the kernel's own echo probe, with
  *     the AY-3-8910's data bus on VIA port A and its control bus on port
@@ -20,7 +27,8 @@
  *
  * Usage:
  *   a2emu65 --load main:0x4000:prog.bin --pc 0x4000 [--trace] [--irq-at 50]
- *           [--max-cycles 100000] [--halt-pc 0xFFFF] [--dump main:0x0300:16]
+ *           [--irq-latch-at 50] [--max-cycles 100000] [--halt-pc 0xFFFF]
+ *           [--dump main:0x0300:16] [--video-mmu] [--dump-switch-state]
  *           [--mockingboard] [--mb-trace <file>] [--wpu-fast]
  *           [--wpu-fast-relaxed-limits] [--wpu-fast-stall]
  *           [--wpu-fast-trace <file>]
@@ -59,6 +67,49 @@ static bool sw_lc_read = false;  /* $C012: bit7=1 -> LC RAM read, 0 -> ROM */
 static bool sw_lc_write = false; /* LC RAM write enabled */
 static bool sw_lc_prewrite = false;
 static uint8_t sw_banksel = 0;   /* $C073 RamWorks bank (0..63) */
+
+/* Apple //e video/MMU softswitches -- opt-in (--video-mmu) so existing
+ * fixtures that rely on plain main_ram at $C0xx keep their behavior. */
+static bool video_mmu = false;
+static bool sw_80store = false;  /* $C000/$C001 -> RD $C018 */
+static bool sw_page2 = false;    /* $C054/$C055 -> RD $C01C */
+static bool sw_hires = false;    /* $C056/$C057 -> RD $C01D */
+static bool sw_an3_high = true;  /* $C05E low (DHGR), $C05F high (plain); reset high */
+static bool sw_80col = false;    /* $C00C off, $C00D on -> RD $C01F */
+static bool sw_text = true;      /* $C050 graphics, $C051 text -> RD $C01A */
+static bool sw_mix = false;      /* $C052 off, $C053 on -> RD $C01B */
+static bool dump_switch_state = false;
+
+/* 80STORE overrides RAMRD/RAMWRT for $0400-$07FF and, when HIRES is on,
+ * $2000-$3FFF.  PAGE2 selects Main (0) or Aux (1); on a RamWorks machine
+ * the aux side is the $C073-selected bank (bank 0 is the video bank). */
+static bool video_aux_access(uint16_t addr, bool is_write)
+{
+    if (sw_80store && addr >= 0x0400 && addr < 0x0800)
+        return sw_page2;
+    if (sw_80store && sw_hires && addr >= 0x2000 && addr < 0x4000)
+        return sw_page2;
+    return is_write ? sw_ramwrt : sw_ramrd;
+}
+
+/* $C050-$C057 and $C05E-$C05F are IOU switches triggered by BOTH reads
+ * and writes (BIT/LDA $C05x is idiomatic). $C000-$C00F are write-only. */
+static bool video_io_switch(uint16_t addr)
+{
+    switch (addr) {
+    case 0xC050: sw_text = false; return true;
+    case 0xC051: sw_text = true; return true;
+    case 0xC052: sw_mix = false; return true;
+    case 0xC053: sw_mix = true; return true;
+    case 0xC054: sw_page2 = false; return true;
+    case 0xC055: sw_page2 = true; return true;
+    case 0xC056: sw_hires = false; return true;
+    case 0xC057: sw_hires = true; return true;
+    case 0xC05E: sw_an3_high = false; return true;
+    case 0xC05F: sw_an3_high = true; return true;
+    default: return false;
+    }
+}
 
 static void lc_switch(uint16_t addr, bool is_read)
 {
@@ -497,8 +548,11 @@ static uint8_t mem_read(uint16_t addr, bool isDbg)
     uint8_t b = sw_banksel & (MAX_AUX_BANKS - 1);
     if (addr < 0x0200)
         return sw_altzp ? aux_ram[b][addr] : main_ram[addr];
-    if (addr < 0xC000)
+    if (addr < 0xC000) {
+        if (video_mmu && addr >= 0x0200)
+            return video_aux_access(addr, false) ? aux_ram[b][addr] : main_ram[addr];
         return sw_ramrd ? aux_ram[b][addr] : main_ram[addr];
+    }
     if (addr < 0xD000) {
         if (wf_enabled && addr >= 0xC0D0 && addr <= 0xC0DF)
             return wf_read_reg(addr);
@@ -521,8 +575,22 @@ static uint8_t mem_read(uint16_t addr, bool isDbg)
         case 0xC013: return sw_ramrd ? 0x80 : 0x00;
         case 0xC014: return sw_ramwrt ? 0x80 : 0x00;
         case 0xC016: return sw_altzp ? 0x80 : 0x00;
-        default: return main_ram[addr];
+        default: break;
         }
+        if (video_mmu) {
+            switch (addr) {
+            case 0xC018: return sw_80store ? 0x80 : 0x00;
+            case 0xC01A: return sw_text ? 0x80 : 0x00;
+            case 0xC01B: return sw_mix ? 0x80 : 0x00;
+            case 0xC01C: return sw_page2 ? 0x80 : 0x00;
+            case 0xC01D: return sw_hires ? 0x80 : 0x00;
+            case 0xC01F: return sw_80col ? 0x80 : 0x00;
+            default: break;
+            }
+            if (!isDbg && video_io_switch(addr))
+                return main_ram[addr];
+        }
+        return main_ram[addr];
     }
     /* $D000-$FFFF */
     if (!sw_lc_read)
@@ -546,7 +614,10 @@ static void mem_write(uint16_t addr, uint8_t val)
         return;
     }
     if (addr < 0xC000) {
-        if (sw_ramwrt) aux_ram[b][addr] = val;
+        bool aux = (video_mmu && addr >= 0x0200)
+                       ? video_aux_access(addr, true)
+                       : sw_ramwrt;
+        if (aux) aux_ram[b][addr] = val;
         else main_ram[addr] = val;
         return;
     }
@@ -573,6 +644,19 @@ static void mem_write(uint16_t addr, uint8_t val)
             if (mb)
                 mb_via_write(addr, val);
             return;
+        }
+        if (video_mmu) {
+            switch (addr) {
+            case 0xC000: sw_80store = false; return;
+            case 0xC001: sw_80store = true; return;
+            case 0xC00C: sw_80col = false; return;
+            case 0xC00D: sw_80col = true; return;
+            case 0xC00E: return; /* ALTCHARSETOFF: not modeled */
+            case 0xC00F: return; /* ALTCHARSETON: not modeled */
+            default: break;
+            }
+            if (video_io_switch(addr))
+                return;
         }
         switch (addr) {
         case 0xC002: sw_ramrd = false; break;
@@ -690,7 +774,10 @@ static unsigned profile_region(uint16_t pc)
 {
     unsigned aux = AUX + 4 * (sw_banksel & (MAX_AUX_BANKS - 1));
     if (pc < 0xD000) {
-        bool mapped = pc < 0x0200 ? sw_altzp : pc < 0xC000 && sw_ramrd;
+        bool mapped = pc < 0x0200
+                          ? sw_altzp
+                          : pc < 0xC000 && (video_mmu ? video_aux_access(pc, false)
+                                                     : sw_ramrd);
         return mapped ? aux : MAIN;
     }
     if (!sw_lc_read)
@@ -821,6 +908,8 @@ int main(int argc, char **argv)
     uint16_t halt_pc = 0xFFFF;
     uint64_t max_cycles = 100000;
     int64_t irq_at = -1;
+    int64_t irq_latch_at = -1;
+    bool irq_latched = false;
     bool trace = false;
     bool halt_on_brk = true;
     const char *profile_path = NULL;
@@ -845,6 +934,12 @@ int main(int argc, char **argv)
         } else if (strcmp(argv[i], "--irq-at") == 0 && i + 1 < argc) {
             irq_at = strtoll(argv[++i], NULL, 0);
             halt_on_brk = false;
+        } else if (strcmp(argv[i], "--irq-latch-at") == 0 && i + 1 < argc) {
+            irq_latch_at = strtoll(argv[++i], NULL, 0);
+        } else if (strcmp(argv[i], "--video-mmu") == 0) {
+            video_mmu = true;
+        } else if (strcmp(argv[i], "--dump-switch-state") == 0) {
+            dump_switch_state = true;
         } else if (strcmp(argv[i], "--lc-ram") == 0) {
             sw_lc_read = true;
             sw_lc_write = true;
@@ -876,7 +971,7 @@ int main(int argc, char **argv)
             wf_enabled = true;
             wf_trace_path = argv[++i];
         } else {
-            fprintf(stderr, "usage: a2emu65 --load <region>:<addr>:<file> --pc <addr> [--lc-ram] [--irq-at <cyc>] [--max-cycles <N>] [--halt-pc <addr>] [--trace] [--profile <out.json|out.pb.gz>] [--dump <region>:<addr>:<len>] [--mockingboard] [--mb-trace <file>] [--wpu-fast] [--wpu-fast-relaxed-limits] [--wpu-fast-stall] [--wpu-fast-trace <file>]\n");
+            fprintf(stderr, "usage: a2emu65 --load <region>:<addr>:<file> --pc <addr> [--lc-ram] [--video-mmu] [--irq-at <cyc>] [--irq-latch-at <cyc>] [--dump-switch-state] [--max-cycles <N>] [--halt-pc <addr>] [--trace] [--profile <out.json|out.pb.gz>] [--dump <region>:<addr>:<len>] [--mockingboard] [--mb-trace <file>] [--wpu-fast] [--wpu-fast-relaxed-limits] [--wpu-fast-stall] [--wpu-fast-trace <file>]\n");
             return 2;
         }
     }
@@ -920,7 +1015,6 @@ int main(int argc, char **argv)
     uint64_t cycles = 0;
     const char *reason = "MAX_CYCLES";
     char dis[64];
-
     if (profile_path)
         memset(profile_counts, 0, sizeof(profile_counts));
 
@@ -945,7 +1039,11 @@ int main(int argc, char **argv)
                    sw_lc_read ? (sw_lc_bank2 ? "B2" : "B1") : "RO",
                    sw_lc_write ? 'W' : '-', sw_banksel);
         }
-        if (irq_at >= 0 && (int64_t)cycles >= irq_at) {
+        if (irq_latch_at >= 0 && (int64_t)cycles >= irq_latch_at)
+            irq_latched = true;
+        if (irq_latched) {
+            *vrEmu6502Int(cpu) = IntRequested;
+        } else if (irq_at >= 0 && (int64_t)cycles >= irq_at) {
             *vrEmu6502Int(cpu) = IntRequested;
             irq_at = -1;
         } else {
@@ -968,6 +1066,18 @@ int main(int argc, char **argv)
         } else {
             cycles += vrEmu6502InstCycle(cpu);
         }
+        /* A latched IRQ is a level held until the CPU accepts it. Resolve the
+         * active vector through the current memory map at acceptance time,
+         * since guests may switch ALTZP or Language Card banks at runtime. */
+        if (irq_latched) {
+            uint16_t irq_vec = (uint16_t)(mem_read(0xFFFE, true) |
+                                          ((uint16_t)mem_read(0xFFFF, true) << 8));
+            if (vrEmu6502GetPC(cpu) == irq_vec) {
+                irq_latched = false;
+                irq_latch_at = -1; /* fire once; later iterations keep line clear */
+                *vrEmu6502Int(cpu) = IntCleared;
+            }
+        }
     }
 
     printf("HALT=%s cycles=%llu PC=$%04X A=$%02X X=$%02X Y=$%02X SP=$%02X P=$%02X R=%c W=%c ZP=%c LC=%s%c B=$%02X\n",
@@ -978,6 +1088,16 @@ int main(int argc, char **argv)
            sw_lc_read ? (sw_lc_bank2 ? "B2" : "B1") : "RO",
            sw_lc_write ? 'W' : '-', sw_banksel);
 
+    if (dump_switch_state) {
+        printf("VIDEO_MMU=%d 80STORE=%d PAGE2=%d DISPLAY_PAGE2=%d HIRES=%d "
+               "TEXT=%d MIX=%d COL80=%d AN3HIGH=%d RAMRD=%d RAMWRT=%d "
+               "ALTZP=%d BANKSEL=$%02X\n",
+               video_mmu ? 1 : 0, sw_80store ? 1 : 0, sw_page2 ? 1 : 0,
+               (sw_page2 && !sw_80store) ? 1 : 0, sw_hires ? 1 : 0,
+               sw_text ? 1 : 0, sw_mix ? 1 : 0, sw_80col ? 1 : 0,
+               sw_an3_high ? 1 : 0, sw_ramrd ? 1 : 0, sw_ramwrt ? 1 : 0,
+               sw_altzp ? 1 : 0, sw_banksel & (MAX_AUX_BANKS - 1));
+    }
     for (int i = 0; i < ndumps; i++)
         dump_region(dumps[i]);
 
