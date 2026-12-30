@@ -29,6 +29,15 @@ it returns 0 with the pending batch size and leaves destination state unchanged 
 a retry re-emits the same diff. `wpu_gfx_flush()` never flips `hgr_dst_page` on a
 failed flush, even when the caller passes `needed == NULL`.
 
+> **Later contract correction (post-C1/C2 review):** the submit-time shadow commit
+described above was found unsafe because a partial FIFO drain, busy `CANCEL`, foreign
+`START` or dead owner could leave the shadow permanently ahead of Main RAM. The
+permanent research and license record
+([`docs/architecture/wozgpu-crt-research-record.md`](../../architecture/wozgpu-crt-research-record.md))
+documents the canonical scanline `y=0..191` wire contract (0 screen holes, `0xFFFF`
+EOF sentinel), deferred guest `APPLIED`/`GFX_COMMIT` (`0x39`) completion, and the
+measured scanline B1 vs page-grouped PG/PS comparison.
+
 ## 2. Core pipeline (all elements host-proven in Slice C1)
 
 - **Resources:** owner-scoped, generation-tagged 32-bit handles
