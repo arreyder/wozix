@@ -1695,7 +1695,7 @@ static void test_gfx_wrapper_fifo_drain(void)
     uint8_t info[WPU_GFX_INFO_BYTES];
     uint8_t p[16];
     const uint8_t *exp;
-    const uint16_t flush_len = 9012u;
+    const uint16_t flush_len = 8452u;
     uint32_t handle, res;
     uint16_t n = 0;
 
@@ -1735,8 +1735,9 @@ static void test_gfx_wrapper_fifo_drain(void)
     CHECK(g_out_pos == WPU_GFX_INFO_BYTES);
     CHECK(g_fifo_next == 0u);
 
-    /* Multi-kilobyte full-resync FLUSH_HGR (8192 B payload + 205 * 4 B
-     * headers = 9012 B) drained byte-exact through the wrapper. */
+    /* Multi-kilobyte canonical full-resync FLUSH_HGR (192 logical rows:
+     * 7680 B payload + 192 * 4 B headers + 4 B EOF sentinel = 8452 B)
+     * drained byte-exact through the wrapper. */
     wr32le_t(p, 77u);
     p[4] = WPU_GFX_MESH_TORUS32;
     p[5] = 0u; p[6] = 0u; p[7] = 0u;
@@ -1761,12 +1762,16 @@ static void test_gfx_wrapper_fifo_drain(void)
     exp = g_fast.gfx_out;
     CHECK(exp != NULL);
     if (exp != NULL) {
-        /* Full-resync wire shape: first row header (row 0, off 0, len 40)
-         * and last row header (row 204 = 0xCC 0x00, off 0, len 32). */
+        /* Canonical full-resync wire shape: first row header (row 0,
+         * off 0, len 40); last row header (logical row 191 = 0xBF 0x00,
+         * off 0, len 40) followed by 4-byte EOF {FF,FF,00,00}. */
         CHECK(exp[0] == 0u && exp[1] == 0u && exp[2] == 0u && exp[3] == 40u);
-        CHECK(exp[flush_len - 36u] == 0xCCu &&
-              exp[flush_len - 35u] == 0u &&
-              exp[flush_len - 34u] == 0u && exp[flush_len - 33u] == 32u);
+        CHECK(exp[flush_len - 48u] == 0xBFu &&
+              exp[flush_len - 47u] == 0u &&
+              exp[flush_len - 46u] == 0u && exp[flush_len - 45u] == 40u);
+        CHECK(exp[flush_len - 4u] == 0xFFu &&
+              exp[flush_len - 3u] == 0xFFu &&
+              exp[flush_len - 2u] == 0u && exp[flush_len - 1u] == 0u);
         t_gfx_drain(flush_len, exp);
     }
     CHECK(g_out_pos == flush_len);

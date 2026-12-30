@@ -100,6 +100,13 @@ int wpu_gfx_slot1_reconcile_gen(uint32_t reset_gen)
     (void)reset_gen;
     return 0;
 }
+int wpu_gfx_slot1_abort_pending_gen(uint32_t invalidate_gen)
+    __attribute__((weak));
+int wpu_gfx_slot1_abort_pending_gen(uint32_t invalidate_gen)
+{
+    (void)invalidate_gen;
+    return 0;
+}
 void wpu_gfx_slot1_on_reset(void) __attribute__((weak));
 void wpu_gfx_slot1_on_reset(void) { }
 
@@ -178,6 +185,7 @@ static void s1f_clear_control(wpu_a2pico2_slot1_fast_t *f)
     f->gfx_out_len = 0;
     f->gfx_out_pos = 0;
     f->gfx_out_active = 0;
+    f->gfx_flush_open = 0;
     /* job_gen is intentionally left for the worker to acknowledge and
      * release its bank; try_handoff waits for worker_ack_gen before it
      * overwrites job_gen with a newer generation (no orphaned bank). */
@@ -241,6 +249,37 @@ static int s1f_gfx_reconcile_to(wpu_a2pico2_slot1_fast_t *f,
     return did;
 }
 
+/* A2-4305: monotonic pending-GFX-flush invalidation generation. */
+static uint32_t s1f_gfx_invalidate_gen_load(
+    const wpu_a2pico2_slot1_fast_t *f)
+{
+    return __atomic_load_n(&f->gfx_invalidate_gen, __ATOMIC_ACQUIRE);
+}
+
+static void s1f_gfx_request_invalidate(wpu_a2pico2_slot1_fast_t *f)
+{
+    s1f_rt_gen_bump(&f->gfx_invalidate_gen);
+}
+
+static void s1f_gfx_invalidate_pending(wpu_a2pico2_slot1_fast_t *f)
+{
+    s1f_gfx_request_invalidate(f);
+    f->gfx_flush_open = 0u;
+}
+
+static int s1f_gfx_invalidate_to(wpu_a2pico2_slot1_fast_t *f,
+                                 uint32_t target)
+{
+    int did;
+
+    if (target == 0u ||
+        !s1f_gfx_gen_newer(target, f->gfx_seen_invalidate_gen))
+        return 0;
+    did = wpu_gfx_slot1_abort_pending_gen(target);
+    f->gfx_seen_invalidate_gen = target;
+    return did;
+}
+
 /* Apply an abort in the context that owns publication. */
 static void s1f_apply_abort(wpu_a2pico2_slot1_fast_t *f)
 {
@@ -268,6 +307,9 @@ static void s1f_apply_abort(wpu_a2pico2_slot1_fast_t *f)
      * on the worker), never direct Core-1 mutation. */
     if (kind == WPU_S1F_ABORT_CANCEL) {
         s1f_rt_request_cancel(f);
+        /* A2-4305: a cancelled in-flight/pending GFX_FLUSH_HGR must never
+         * leave an uncommitted shadow; bump the pending-invalidation gen. */
+        s1f_gfx_invalidate_pending(f);
         f->status = (uint8_t)(WPU_S1F_STATUS_ERR | WPU_RT_ERR_CANCELLED);
     } else {
         /* ABORT_RESET (and the unreachable 0 from a direct
@@ -290,6 +332,8 @@ static void s1f_apply_abort(wpu_a2pico2_slot1_fast_t *f)
 
 static void s1f_fail(wpu_a2pico2_slot1_fast_t *f, uint8_t code)
 {
+    if (f->gfx_flush_open)
+        s1f_gfx_invalidate_pending(f);
     f->status = (uint8_t)(WPU_S1F_STATUS_ERR | (code & WPU_S1F_STATUS_CODE_MASK));
     f->computing = 0;
     f->pending_start = 0;
@@ -348,6 +392,8 @@ static void s1f_try_handoff(wpu_a2pico2_slot1_fast_t *f)
      * alongside the RT snapshots before job_gen release. */
     __atomic_store_n(&f->bank_gfx_reset_gen[bank],
                      s1f_gfx_reset_gen_load(f), __ATOMIC_RELAXED);
+    __atomic_store_n(&f->bank_gfx_invalidate_gen[bank],
+                     s1f_gfx_invalidate_gen_load(f), __ATOMIC_RELAXED);
     __sync_synchronize();
     __atomic_store_n(&f->job_gen, gen, __ATOMIC_RELEASE);
     f->pending_start = 0;
@@ -446,6 +492,20 @@ static void s1f_begin(wpu_a2pico2_slot1_fast_t *f)
     else if (f->op == WPU_S1F_OP_SHA256_FINAL ||
              f->op == WPU_S1F_OP_CRC32_FINAL)
         f->stream_op = 0;
+    /* A2-4305: any foreign non-GFX START abandons pending GFX flush
+     * output; other GFX commands that drop a pending flush (everything
+     * except COMMIT/FLUSH) do the same. A new FLUSH is allowed to replace
+     * an uncommitted batch (the core invalidates its page fail-closed). */
+    if (!s1f_is_gfx_op(f->op)) {
+        s1f_gfx_request_invalidate(f);
+        f->gfx_flush_open = 0u;
+    } else if (f->op != WPU_S1F_OP_GFX_COMMIT &&
+               f->op != WPU_S1F_OP_GFX_FLUSH_HGR &&
+               f->gfx_flush_open) {
+        s1f_gfx_invalidate_pending(f);
+    }
+    if (f->op == WPU_S1F_OP_GFX_FLUSH_HGR)
+        f->gfx_flush_open = 1u;
     /* New generation invalidates any older worker result/abort. */
     (void)s1f_gen_bump(f);
     f->pending_bank = f->stage_bank;
@@ -773,6 +833,8 @@ int wpu_a2pico2_slot1_fast_worker_step(wpu_a2pico2_slot1_fast_t *f,
      * snapshotted generation before executing it. */
     gfx_gen = s1f_gfx_reset_gen_load(f);
     reconciled = s1f_gfx_reconcile_to(f, gfx_gen);
+    if (s1f_gfx_invalidate_to(f, s1f_gfx_invalidate_gen_load(f)))
+        reconciled = 1;
     job_gen = __atomic_load_n(&f->job_gen, __ATOMIC_ACQUIRE);
     if (job_gen == 0u || job_gen == f->worker_seen_gen)
         return reconciled;
@@ -818,6 +880,12 @@ int wpu_a2pico2_slot1_fast_worker_step(wpu_a2pico2_slot1_fast_t *f,
                                      __ATOMIC_ACQUIRE),
                      __ATOMIC_RELAXED);
     if (s1f_gfx_reconcile_to(f, f->w_gfx_reset_gen))
+        reconciled = 1;
+    __atomic_store_n(&f->w_gfx_invalidate_gen,
+                     __atomic_load_n(&f->bank_gfx_invalidate_gen[bank],
+                                     __ATOMIC_ACQUIRE),
+                     __ATOMIC_RELAXED);
+    if (s1f_gfx_invalidate_to(f, f->w_gfx_invalidate_gen))
         reconciled = 1;
     (void)reconciled;
     f->w_consumed = 0;
@@ -883,6 +951,8 @@ void wpu_a2pico2_slot1_fast_poll(wpu_a2pico2_slot1_fast_t *f)
     if (s1f_abort_requested(f) || s1f_gen_load(f) != gen)
         return; /* aborted between result arrival and publication */
     if (f->work_err != 0u) {
+        if (f->w_op == WPU_S1F_OP_GFX_FLUSH_HGR)
+            f->gfx_flush_open = 0u;
         /* A2-3688 (FW-STREAM-01): the worker lost the stream
          * context under a live shadow. Publish the error (never
          * a clean DONE), clear the shadow so later UPDATE/FINAL
@@ -928,6 +998,12 @@ void wpu_a2pico2_slot1_fast_poll(wpu_a2pico2_slot1_fast_t *f)
         f->out_len = f->rt_out_len;
         f->out_pos = 0;
     } else if (f->w_gfx) {
+        if (f->w_op == WPU_S1F_OP_GFX_FLUSH_HGR)
+            f->gfx_flush_open =
+                (f->work_gfx_out_active && f->work_gfx_out_len > 0u)
+                    ? 1u : 0u;
+        else if (f->w_op == WPU_S1F_OP_GFX_COMMIT)
+            f->gfx_flush_open = 0u;
         f->rt_out_active = 0;
         f->rt_out_len = 0;
         f->rt_out_pos = 0;
@@ -1080,12 +1156,17 @@ void wpu_a2pico2_slot1_fast_write(wpu_a2pico2_slot1_fast_t *f, unsigned reg,
                 uint32_t cur = WPU_S1F_ABORT_NONE;
                 if (__atomic_compare_exchange_n(
                         &f->abort_pending, &cur, WPU_S1F_ABORT_CANCEL,
-                        0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                        0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
                     (void)s1f_gen_bump(f);
+                    /* A2-4305: even an in-flight/pending GFX flush is
+                     * invalidated immediately by this monotonic bump. */
+                    s1f_gfx_invalidate_pending(f);
+                }
             } else {
                 /* FW-02: request Core-0 reconciliation; clear only
                  * the Core-1-visible output fields here. */
                 s1f_rt_request_cancel(f);
+                s1f_gfx_invalidate_pending(f);
                 f->status = WPU_S1F_STATUS_DONE;
                 f->result = 0;
                 f->out_len = 0;
@@ -1101,6 +1182,9 @@ void wpu_a2pico2_slot1_fast_write(wpu_a2pico2_slot1_fast_t *f, unsigned reg,
         } else if ((val & WPU_S1F_CTRL_CLEAR) != 0u) {
             if (f->computing)
                 break; /* CLEAR ignored while BUSY; RESET aborts */
+            /* A2-4305: CLEAR invalidates any pending/uncommitted GFX
+             * flush output and its pending page shadow. */
+            s1f_gfx_invalidate_pending(f);
             f->status &= (uint8_t)~(WPU_S1F_STATUS_DONE | WPU_S1F_STATUS_ERR);
             f->in_staged = 0;
             f->in_len = 0;

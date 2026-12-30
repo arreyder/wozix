@@ -59,15 +59,23 @@ static void bench_add(bench_t *b, size_t span_bytes) {
 
 #define A2_HZ 1023000.0
 #define A2_FULL_HGR_COPY_CYCLES 131748u
-typedef struct { unsigned long long spans, payload, stream, ram_cycles, fifo_cycles; } span_stats_t;
+typedef struct { unsigned long long spans, payload, stream, ram_cycles, fifo_cycles; int eof; } span_stats_t;
 static int parse_span_stats(const uint8_t *sp, size_t n, span_stats_t *st) {
     size_t i = 0;
     memset(st, 0, sizeof *st);
     st->stream = (unsigned long long)n;
     while (i < n) {
         size_t k;
+        uint32_t row;
         if (i + WPU_GFX_SPAN_HDR > n) return -1;
+        row = (uint32_t)sp[i] | ((uint32_t)sp[i+1] << 8);
         k = sp[i + 3];
+        if (row == WPU_GFX_SPAN_EOF_ROW) {
+            if (sp[i+2] != 0 || k != 0 || i + WPU_GFX_SPAN_HDR != n) return -1;
+            st->eof = 1;
+            i += WPU_GFX_SPAN_HDR;
+            break;
+        }
         if (k == 0 || i + WPU_GFX_SPAN_HDR + k > n) return -1;
         st->spans++;
         st->payload += (unsigned long long)k;
@@ -75,13 +83,58 @@ static int parse_span_stats(const uint8_t *sp, size_t n, span_stats_t *st) {
         st->fifo_cycles += (unsigned long long)(98u + 20u * k);
         i += WPU_GFX_SPAN_HDR + k;
     }
-    return 0;
+    return i == n ? 0 : -1;
 }
 static void stats_add(span_stats_t *a, const span_stats_t *b) {
     a->spans += b->spans; a->payload += b->payload;
     a->stream += b->stream; a->ram_cycles += b->ram_cycles;
     a->fifo_cycles += b->fifo_cycles;
 }
+static uint32_t hgr_scanline_offset_test(uint32_t y) {
+    return (y & 7u) * 1024u + ((y >> 3) & 1u) * 128u +
+           ((y >> 4) & 3u) * 256u +
+           (y >> 6) * WPU_GFX_HGR_ROW_BYTES;
+}
+#define HGR_FULL_WIRE_BYTES ((size_t)WPU_GFX_HGR_FULL_WIRE_BYTES)
+#define HGR_VISIBLE_BYTES ((size_t)WPU_GFX_HGR_SCANLINES * WPU_GFX_HGR_ROW_BYTES)
+
+/* Apply canonical scanline stream and commit deferred shadow state. */
+static int apply_scanlines_and_commit(uint8_t page, const uint8_t *spans,
+                                      size_t n, uint8_t *screen) {
+    if (n == 0) return 0;
+    if (wpu_gfx_apply_hgr_scanlines(screen, spans, n) != 0) return -1;
+    if (wpu_gfx_commit_pending(&ctx, page, 0) != WPU_GFX_OK) return -2;
+    return 0;
+}
+
+static const uint8_t *hgr_visible_mask(void) {
+    static uint8_t mask[WPU_GFX_HGR_BYTES];
+    static int built = 0;
+    if (!built) {
+        uint32_t y;
+        for (y = 0; y < WPU_GFX_HGR_SCANLINES; y++) {
+            uint32_t off = wpu_gfx_hgr_byte_offset(0, (uint16_t)y);
+            memset(mask + off, 1, WPU_GFX_HGR_ROW_BYTES);
+        }
+        built = 1;
+    }
+    return mask;
+}
+static int hgr_visible_matches(const uint8_t *page, const uint8_t *expect) {
+    const uint8_t *mask = hgr_visible_mask();
+    size_t i;
+    for (i = 0; i < WPU_GFX_HGR_BYTES; i++)
+        if (mask[i] && page[i] != expect[i]) return 0;
+    return 1;
+}
+static int hgr_holes_match(const uint8_t *page, uint8_t seed) {
+    const uint8_t *mask = hgr_visible_mask();
+    size_t i;
+    for (i = 0; i < WPU_GFX_HGR_BYTES; i++)
+        if (!mask[i] && page[i] != seed) return 0;
+    return 1;
+}
+
 
 static void render_scene(int scene, int frame, uint32_t torus, uint32_t cube, uint8_t out[WPU_GFX_HGR_BYTES]) {
     uint8_t ang = (uint8_t)(frame * 8);
@@ -292,12 +345,13 @@ static void run_dual_page_scene(const char *name, int scene, uint32_t torus, uin
         CHECK(n == need && n > 0, "%s frame %d n=%zu need=%zu", name, f, n, need);
         CHECK(parse_span_stats(spans, n, &ss) == 0, "%s frame %d parse", name, f);
         if (f < 2) {
-            CHECK(ss.spans == 205 && ss.payload == WPU_GFX_HGR_BYTES && n == 9012,
-                  "%s cold Page %d full-resync spans=%llu payload=%llu n=%zu",
-                  name, page + 1, ss.spans, ss.payload, n);
+            CHECK(ss.spans == 192 && ss.payload == 7680 && n == 8452 && ss.eof == 1,
+                  "%s cold Page %d full-resync spans=%llu payload=%llu eof=%d n=%zu",
+                  name, page + 1, ss.spans, ss.payload, ss.eof, n);
         }
-        CHECK(wpu_gfx_apply_spans(screen[page], WPU_GFX_HGR_BYTES, 40, spans, n) == 0,
-              "%s frame %d apply", name, f);
+        CHECK(ss.eof == 1, "%s frame %d missing EOF", name, f);
+        CHECK(apply_scanlines_and_commit(page, spans, n, screen[page]) == 0,
+              "%s frame %d apply/commit", name, f);
         CHECK(memcmp(screen[page], hgr_a, WPU_GFX_HGR_BYTES) == 0,
               "%s frame %d Page %d bit-exact vs full HGR", name, f, page + 1);
     }
@@ -374,7 +428,7 @@ static void test_occlusion_dual_page(uint32_t torus, uint32_t cube) {
         wpu_gfx_encode_hgr(&ctx, hgr_a);
         n = wpu_gfx_flush_page(&ctx, NULL, (uint8_t)page, spans, sizeof spans, &need);
         CHECK(n == need && n > 0, "occlusion frame %d n=%zu need=%zu", f, n, need);
-        CHECK(wpu_gfx_apply_spans(screen[page], WPU_GFX_HGR_BYTES, 40, spans, n) == 0, "occlusion apply");
+        CHECK(apply_scanlines_and_commit(page, spans, n, screen[page]) == 0, "occlusion apply/commit");
         CHECK(memcmp(screen[page], hgr_a, WPU_GFX_HGR_BYTES) == 0,
               "occlusion frame %d Page %d bit-exact", f, page + 1);
         if (have_prev[page] && prev_center[page] != center) {
@@ -432,16 +486,22 @@ static void test_stale_trails_dual_page(void) {
         CHECK(parse_span_stats(spans, n, &ss) == 0, "stale frame %d parse", f);
         if (f == 20) { /* transport drop: shadow advances, consumer page does not */
             transport_drop_done++;
+            CHECK(wpu_gfx_commit_pending(&ctx, (uint8_t)page, 0) == WPU_GFX_OK,
+                  "stale frame %d drop commit", f);
             wpu_gfx_invalidate_page(&ctx, (uint8_t)page);
             continue;
         }
-        if (ss.spans == 205 && ss.payload == WPU_GFX_HGR_BYTES && n == 9012) full_resyncs++;
-        CHECK(wpu_gfx_apply_spans(screen[page], WPU_GFX_HGR_BYTES, 40, spans, n) == 0,
-              "stale frame %d apply", f);
-        CHECK(memcmp(screen[page], hgr_a, WPU_GFX_HGR_BYTES) == 0,
+        if (ss.spans == 192 && ss.payload == 7680 && n == 8452 && ss.eof == 1) full_resyncs++;
+        CHECK(apply_scanlines_and_commit(page, spans, n, screen[page]) == 0,
+              "stale frame %d apply/commit", f);
+        CHECK(hgr_visible_matches(screen[page], hgr_a),
               "stale frame %d Page %d trail-free bit-exact", f, page + 1);
+        if (f >= 30)
+            CHECK(hgr_holes_match(screen[page],
+                                  page == 0 ? 0xA5u : 0x5Au),
+                  "stale frame %d Page %d screen holes untouched", f, page + 1);
         if (f == 22 || f == 30 || f == 31) {
-            CHECK(ss.spans == 205 && ss.payload == WPU_GFX_HGR_BYTES && n == 9012,
+            CHECK(ss.spans == 192 && ss.payload == 7680 && n == 8452 && ss.eof == 1,
                   "resync frame %d must full-resync spans=%llu payload=%llu n=%zu",
                   f, ss.spans, ss.payload, n);
         }
@@ -577,32 +637,39 @@ static void test_hal_submit_integrity(uint32_t torus) {
     /* cold/invalid page: BUSY and ERR preserve shadow/valid/page/seq/frames */
     mock_reset(WPU_GFX_SUBMIT_BUSY);
     n = wpu_gfx_flush(&ctx, &hal, spans, sizeof spans, &need);
-    CHECK(n == 0 && need == 9012, "HAL BUSY cold n=%zu need=%zu", n, need);
-    CHECK(mock_attempts == 1 && cap_calls == 0, "HAL BUSY cold attempts=%d ok=%d", mock_attempts, cap_calls);
+    CHECK(n == 0 && need == HGR_FULL_WIRE_BYTES, "HAL BUSY cold n=%zu need=%zu", n, need);
+    CHECK(mock_attempts == 1 && cap_calls == 0 &&
+          !wpu_gfx_has_pending(&ctx), "HAL BUSY cold attempts=%d ok=%d", mock_attempts, cap_calls);
     CHECK(ctx.hgr_shadow_valid[page0] == 0 && ctx.hgr_dst_page == page0 &&
           ctx.seq == seq0 && ctx.frames == frames0 &&
           memcmp(ctx.hgr_shadow[page0], saved_shadow, WPU_GFX_HGR_BYTES) == 0,
           "HAL BUSY cold preserves shadow/valid/page/seq/frames");
     mock_reset(WPU_GFX_SUBMIT_ERR);
     n = wpu_gfx_flush(&ctx, &hal, spans, sizeof spans, &need);
-    CHECK(n == 0 && need == 9012, "HAL ERR cold n=%zu need=%zu", n, need);
+    CHECK(n == 0 && need == HGR_FULL_WIRE_BYTES, "HAL ERR cold n=%zu need=%zu", n, need);
     CHECK(mock_attempts == 1 && cap_calls == 0 &&
+          !wpu_gfx_has_pending(&ctx) &&
           ctx.hgr_shadow_valid[page0] == 0 && ctx.hgr_dst_page == page0 &&
           ctx.seq == seq0 && ctx.frames == frames0 &&
           memcmp(ctx.hgr_shadow[page0], saved_shadow, WPU_GFX_HGR_BYTES) == 0,
           "HAL ERR cold preserves shadow/valid/page/seq/frames");
-    /* retry OK emits full resync and commits */
+    /* retry OK emits full canonical resync and stages deferred pending */
     mock_reset(WPU_GFX_SUBMIT_OK);
     n = wpu_gfx_flush(&ctx, &hal, spans, sizeof spans, &need);
-    CHECK(n == need && n == 9012, "HAL cold retry n=%zu need=%zu", n, need);
+    CHECK(n == need && n == HGR_FULL_WIRE_BYTES, "HAL cold retry n=%zu need=%zu", n, need);
     CHECK(mock_attempts == 1 && cap_calls == 1 && cap_len == n &&
-          memcmp(cap_spans, spans, n) == 0 && hal.poll(&hal, cap_seq) == WPU_GFX_POLL_DONE,
-          "HAL cold retry payload/poll");
-    CHECK(ctx.hgr_shadow_valid[page0] == 1 &&
+          memcmp(cap_spans, spans, n) == 0 &&
+          wpu_gfx_has_pending(&ctx) && ctx.pending_page == page0 &&
+          ctx.pending_seq == cap_seq && ctx.seq == seq0 + 1u &&
+          ctx.frames == frames0 && ctx.hgr_shadow_valid[page0] == 0 &&
+          memcmp(ctx.hgr_shadow[page0], saved_shadow, WPU_GFX_HGR_BYTES) == 0 &&
+          ctx.hgr_dst_page == (uint8_t)(page0 ^ 1u),
+          "HAL cold retry stages pending without committing shadow");
+    CHECK(wpu_gfx_commit_pending(&ctx, page0, cap_seq) == WPU_GFX_OK &&
+          !wpu_gfx_has_pending(&ctx) && ctx.hgr_shadow_valid[page0] == 1 &&
           memcmp(ctx.hgr_shadow[page0], ctx.hgr_cur, WPU_GFX_HGR_BYTES) == 0 &&
-          ctx.hgr_dst_page == (uint8_t)(page0 ^ 1u) &&
           ctx.seq == seq0 + 1u && ctx.frames == frames0 + 1u,
-          "HAL cold retry commits shadow/valid/page/seq/frames");
+          "HAL cold retry commit updates shadow/valid/frames");
     /* valid-page diff: BUSY/ERR preserve old shadow; retry diffs cleanly */
     memcpy(saved_shadow, ctx.hgr_shadow[page0], WPU_GFX_HGR_BYTES);
     seq0 = ctx.seq; frames0 = ctx.frames;
@@ -611,7 +678,7 @@ static void test_hal_submit_integrity(uint32_t torus) {
     mock_reset(WPU_GFX_SUBMIT_BUSY);
     n = wpu_gfx_flush_page(&ctx, &hal, page0, spans, sizeof spans, &need);
     CHECK(n == 0 && need > 0, "HAL BUSY valid diff n=%zu need=%zu", n, need);
-    CHECK(mock_attempts == 1 && cap_calls == 0 &&
+    CHECK(mock_attempts == 1 && cap_calls == 0 && !wpu_gfx_has_pending(&ctx) &&
           ctx.hgr_shadow_valid[page0] == 1 &&
           memcmp(ctx.hgr_shadow[page0], saved_shadow, WPU_GFX_HGR_BYTES) == 0 &&
           ctx.hgr_dst_page == (uint8_t)(page0 ^ 1u) &&
@@ -622,6 +689,7 @@ static void test_hal_submit_integrity(uint32_t torus) {
         size_t need2 = 0;
         n = wpu_gfx_flush_page(&ctx, &hal, page0, spans, sizeof spans, &need2);
         CHECK(n == 0 && need2 > 0 && mock_attempts == 1 && cap_calls == 0 &&
+              !wpu_gfx_has_pending(&ctx) &&
               ctx.hgr_shadow_valid[page0] == 1 &&
               memcmp(ctx.hgr_shadow[page0], saved_shadow, WPU_GFX_HGR_BYTES) == 0 &&
               ctx.hgr_dst_page == (uint8_t)(page0 ^ 1u) &&
@@ -633,15 +701,46 @@ static void test_hal_submit_integrity(uint32_t torus) {
     n = wpu_gfx_flush_page(&ctx, &hal, page0, spans, sizeof spans, &need);
     CHECK(n > 0 && n == need, "HAL retry diff n=%zu need=%zu", n, need);
     CHECK(mock_attempts == 1 && cap_calls == 1 && cap_len == n &&
-          memcmp(cap_spans, spans, n) == 0, "HAL retry diff payload");
-    CHECK(ctx.hgr_shadow_valid[page0] == 1 &&
+          memcmp(cap_spans, spans, n) == 0 &&
+          wpu_gfx_has_pending(&ctx) && ctx.pending_page == page0 &&
+          ctx.hgr_shadow_valid[page0] == 1 &&
+          memcmp(ctx.hgr_shadow[page0], saved_shadow, WPU_GFX_HGR_BYTES) == 0 &&
+          ctx.frames == frames0,
+          "HAL retry diff stages pending; old shadow untouched");
+    memcpy(dst_hgr, saved_shadow, WPU_GFX_HGR_BYTES);
+    CHECK(wpu_gfx_apply_hgr_scanlines(dst_hgr, spans, n) == 0 &&
+          hgr_visible_matches(dst_hgr, ctx.hgr_cur),
+          "HAL retry diff applies cleanly");
+    CHECK(wpu_gfx_commit_pending(&ctx, page0, 0) == WPU_GFX_OK &&
+          !wpu_gfx_has_pending(&ctx) &&
+          ctx.hgr_shadow_valid[page0] == 1 &&
           memcmp(ctx.hgr_shadow[page0], ctx.hgr_cur, WPU_GFX_HGR_BYTES) == 0 &&
           ctx.seq == seq0 + 1u && ctx.frames == frames0 + 1u,
-          "HAL retry diff commits shadow/seq/frames");
-    memcpy(dst_hgr, saved_shadow, WPU_GFX_HGR_BYTES);
-    CHECK(wpu_gfx_apply_spans(dst_hgr, WPU_GFX_HGR_BYTES, 40, spans, n) == 0 &&
-          memcmp(dst_hgr, ctx.hgr_cur, WPU_GFX_HGR_BYTES) == 0,
-          "HAL retry diff applies cleanly");
+          "HAL retry diff commit updates shadow/seq/frames");
+    /* A2-4305 fail-closed rule: a new flush while a prior batch is
+     * uncommitted invalidates the prior pending page shadow before flushing. */
+    seq0 = ctx.seq; frames0 = ctx.frames;
+    memcpy(saved_shadow, ctx.hgr_shadow[page0], WPU_GFX_HGR_BYTES);
+    wpu_gfx_clear(&ctx, 0);
+    wpu_gfx_draw_wireframe(&ctx, 7, torus, 44, 8, 0, 15);
+    mock_reset(WPU_GFX_SUBMIT_OK);
+    n = wpu_gfx_flush_page(&ctx, &hal, page0, spans, sizeof spans, &need);
+    CHECK(n > 0 && n < HGR_FULL_WIRE_BYTES && wpu_gfx_has_pending(&ctx) &&
+          ctx.pending_page == page0 && ctx.hgr_shadow_valid[page0] == 1,
+          "HAL pending batch before supersede n=%zu", n);
+    wpu_gfx_clear(&ctx, 0);
+    wpu_gfx_draw_wireframe(&ctx, 7, torus, 52, 8, 0, 15);
+    n = wpu_gfx_flush_page(&ctx, &hal, page0, spans, sizeof spans, &need);
+    CHECK(n == need && n == HGR_FULL_WIRE_BYTES && cap_len == n &&
+          wpu_gfx_has_pending(&ctx) && ctx.pending_page == page0 &&
+          ctx.hgr_shadow_valid[page0] == 0 &&
+          ctx.seq == seq0 + 2u && ctx.frames == frames0,
+          "HAL superseding flush invalidates prior pending page (full resync)");
+    CHECK(wpu_gfx_commit_pending(&ctx, page0, 0) == WPU_GFX_OK &&
+          ctx.hgr_shadow_valid[page0] == 1 &&
+          memcmp(ctx.hgr_shadow[page0], ctx.hgr_cur, WPU_GFX_HGR_BYTES) == 0 &&
+          ctx.frames == frames0 + 1u,
+          "HAL superseding flush commit updates only new batch");
     /* wpu_gfx_flush(needed=NULL) overflow must not flip page or submit */
     page_before = ctx.hgr_dst_page;
     seq0 = ctx.seq; frames0 = ctx.frames;
@@ -655,13 +754,148 @@ static void test_hal_submit_integrity(uint32_t torus) {
         CHECK(n == 0, "HAL needed=NULL tiny cap n=%zu", n);
         CHECK(mock_attempts == 0 && ctx.hgr_dst_page == page_before &&
               ctx.seq == seq0 && ctx.frames == frames0 &&
+              !wpu_gfx_has_pending(&ctx) &&
               memcmp(ctx.hgr_shadow[target], saved_shadow, WPU_GFX_HGR_BYTES) == 0,
               "HAL needed=NULL tiny cap preserves shadow/page/seq/frames/no-submit");
         n = wpu_gfx_flush(&ctx, &hal, spans, sizeof spans, &need);
         CHECK(n > 0 && n == need && ctx.hgr_dst_page == (uint8_t)(page_before ^ 1u) &&
-              ctx.seq == seq0 + 1u && ctx.frames == frames0 + 1u,
-              "HAL tiny-cap retry succeeds/flips n=%zu need=%zu", n, need);
+              ctx.seq == seq0 + 1u && ctx.frames == frames0 &&
+              wpu_gfx_has_pending(&ctx),
+              "HAL tiny-cap retry stages/flips n=%zu need=%zu", n, need);
+        CHECK(wpu_gfx_commit_pending(&ctx, target, 0) == WPU_GFX_OK &&
+              ctx.frames == frames0 + 1u,
+              "HAL tiny-cap retry commit frames");
     }
+}
+
+/* A2-4305 canonical scanline geometry, EOF sentinel, deferred commit,
+ * commit error codes, and unchanged-frame page-alternation behavior. */
+static void test_canonical_scanlines_and_commit(void) {
+    static uint8_t cur[WPU_GFX_HGR_BYTES], page[WPU_GFX_HGR_BYTES];
+    size_t n, need;
+    span_stats_t ss;
+    uint32_t y;
+    const uint8_t *vis = hgr_visible_mask();
+
+    wpu_gfx_init(&ctx);
+    wpu_gfx_clear(&ctx, 0);
+    for (y = 0; y < WPU_GFX_H; y++) {
+        wpu_gfx_plot(&ctx, 0, (int32_t)y, 12);
+        wpu_gfx_plot(&ctx, 6, (int32_t)y, 12);
+        wpu_gfx_plot(&ctx, 7, (int32_t)y, 8);
+        wpu_gfx_plot(&ctx, 255, (int32_t)y, 8);
+        wpu_gfx_plot(&ctx, 256, (int32_t)y, 12);
+        wpu_gfx_plot(&ctx, 279, (int32_t)y, 12);
+    }
+    wpu_gfx_encode_hgr(&ctx, cur);
+
+    n = wpu_gfx_diff_hgr_scanlines(cur, NULL, 4u, 0, spans, sizeof spans, &need);
+    CHECK(n == need && n == HGR_FULL_WIRE_BYTES, "canonical full n=%zu need=%zu", n, need);
+    CHECK(parse_span_stats(spans, n, &ss) == 0 &&
+          ss.spans == 192 && ss.payload == 7680 && ss.eof == 1,
+          "canonical full stats spans=%llu payload=%llu eof=%d",
+          ss.spans, ss.payload, ss.eof);
+    memset(page, 0xA5, sizeof page);
+    CHECK(wpu_gfx_apply_hgr_scanlines(page, spans, n) == 0 &&
+          hgr_visible_matches(page, cur) && hgr_holes_match(page, 0xA5u),
+          "canonical full apply visible bit-exact + holes untouched");
+    CHECK(page[0] == cur[0] &&
+          (page[hgr_scanline_offset_test(0) + 36u] & 0x08u) != 0 &&
+          (page[hgr_scanline_offset_test(0) + 36u] & 0x10u) != 0 &&
+          (page[hgr_scanline_offset_test(0) + 39u] & 0x40u) != 0,
+          "canonical marker x=0/255/256/279 bytes");
+    (void)vis;
+
+    /* Diff path: one changed pixel yields spans + EOF and applies exact. */
+    wpu_gfx_plot(&ctx, 256, 140, 0);
+    wpu_gfx_encode_hgr(&ctx, cur);
+    n = wpu_gfx_diff_hgr_scanlines(cur, page, 4u, 0, spans, sizeof spans, &need);
+    CHECK(n == need && n > 4 && n < HGR_FULL_WIRE_BYTES &&
+          parse_span_stats(spans, n, &ss) == 0 && ss.eof == 1,
+          "canonical diff n=%zu need=%zu eof=%d", n, need, ss.eof);
+    CHECK(wpu_gfx_apply_hgr_scanlines(page, spans, n) == 0 &&
+          hgr_visible_matches(page, cur) && hgr_holes_match(page, 0xA5u),
+          "canonical diff apply bit-exact");
+
+    /* Malformed canonical records fail closed; legacy EOF-free passes. */
+    {
+        static const uint8_t bad_row192[5] = { 192u, 0u, 0u, 1u, 0x55u };
+        static const uint8_t bad_len0[4] = { 191u, 0u, 39u, 0u };
+        static const uint8_t bad_len255[4] = { 191u, 0u, 39u, 255u };
+        static const uint8_t bad_eof_len[5] = { 0xFFu, 0xFFu, 0u, 1u, 0x55u };
+        static const uint8_t bad_eof_extra[5] = { 0xFFu, 0xFFu, 0u, 0u, 0u };
+        static const uint8_t legacy[5] = { 0u, 0u, 0u, 1u, 0x55u };
+        uint8_t dst[WPU_GFX_HGR_BYTES];
+        memset(dst, 0xA5, sizeof dst);
+        CHECK(wpu_gfx_apply_hgr_scanlines(dst, bad_row192, sizeof bad_row192) == -1,
+              "canonical apply rejects row 192");
+        CHECK(wpu_gfx_apply_hgr_scanlines(dst, bad_len0, sizeof bad_len0) == -1,
+              "canonical apply rejects len=0");
+        CHECK(wpu_gfx_apply_hgr_scanlines(dst, bad_len255, sizeof bad_len255) == -1,
+              "canonical apply rejects off+len>40");
+        CHECK(wpu_gfx_apply_hgr_scanlines(dst, bad_eof_len, sizeof bad_eof_len) == -1,
+              "canonical apply rejects malformed EOF");
+        CHECK(wpu_gfx_apply_hgr_scanlines(dst, bad_eof_extra, sizeof bad_eof_extra) == -1,
+              "canonical apply rejects bytes after EOF");
+        CHECK(wpu_gfx_apply_hgr_scanlines(dst, legacy, sizeof legacy) == 0 &&
+              dst[0] == 0x55u, "canonical apply accepts legacy EOF-free");
+        CHECK(hgr_holes_match(dst, 0xA5u), "canonical apply never touches holes");
+    }
+
+    /* Deferred commit API errors and explicit seq matching. */
+    wpu_gfx_init(&ctx);
+    wpu_gfx_clear(&ctx, 0);
+    wpu_gfx_draw_wireframe(&ctx, 7, 0u, 12, 8, 0, 15); /* invalid handle no-op */
+    wpu_gfx_clear(&ctx, 0);
+    wpu_gfx_plot(&ctx, 10, 10, 15);
+    wpu_gfx_invalidate_all(&ctx);
+    CHECK(wpu_gfx_commit_pending(&ctx, 0, 0) == WPU_GFX_ERR_STALE,
+          "commit without pending is stale");
+    n = wpu_gfx_flush_page(&ctx, NULL, 0u, spans, sizeof spans, &need);
+    CHECK(n == HGR_FULL_WIRE_BYTES && wpu_gfx_has_pending(&ctx) &&
+          ctx.pending_page == 0u && ctx.pending_seq == ctx.seq &&
+          ctx.hgr_shadow_valid[0] == 0u,
+          "flush stages pending only (shadow untouched)");
+    {
+        uint32_t pseq = ctx.pending_seq;
+        CHECK(wpu_gfx_commit_pending(&ctx, 1u, 0) == WPU_GFX_ERR_STALE,
+              "commit wrong page stale");
+        CHECK(wpu_gfx_commit_pending(&ctx, 0u, pseq + 1u) == WPU_GFX_ERR_STALE,
+              "commit wrong seq stale");
+        CHECK(wpu_gfx_has_pending(&ctx), "failed commit keeps pending");
+        CHECK(wpu_gfx_commit_pending(&ctx, 0u, pseq) == WPU_GFX_OK,
+              "commit explicit seq ok");
+        CHECK(!wpu_gfx_has_pending(&ctx) && ctx.hgr_shadow_valid[0] == 1u,
+              "commit clears pending/sets valid");
+    }
+
+    /* wpu_gfx_flush unchanged frame must not flip hgr_dst_page. */
+    wpu_gfx_init(&ctx);
+    wpu_gfx_invalidate_all(&ctx);
+    wpu_gfx_clear(&ctx, 0);
+    wpu_gfx_plot(&ctx, 20, 20, 15);
+    n = wpu_gfx_flush(&ctx, NULL, spans, sizeof spans, &need);
+    CHECK(n == HGR_FULL_WIRE_BYTES && ctx.hgr_dst_page == 1u &&
+          wpu_gfx_commit_pending(&ctx, 0u, 0) == WPU_GFX_OK,
+          "flush page0 stages/flips/commits");
+    n = wpu_gfx_flush(&ctx, NULL, spans, sizeof spans, &need);
+    CHECK(n == HGR_FULL_WIRE_BYTES && ctx.hgr_dst_page == 0u &&
+          wpu_gfx_commit_pending(&ctx, 1u, 0) == WPU_GFX_OK,
+          "flush page1 stages/flips/commits");
+    n = wpu_gfx_flush(&ctx, NULL, spans, sizeof spans, &need);
+    CHECK(n == 0u && need == 0u && ctx.hgr_dst_page == 0u &&
+          !wpu_gfx_has_pending(&ctx),
+          "unchanged flush does not flip hgr_dst_page (got dst=%u n=%zu need=%zu)",
+          ctx.hgr_dst_page, n, need);
+    /* Abort pending helper clears pending and invalidates page. */
+    wpu_gfx_clear(&ctx, 0);
+    wpu_gfx_plot(&ctx, 21, 20, 15);
+    n = wpu_gfx_flush_page(&ctx, NULL, 0u, spans, sizeof spans, &need);
+    CHECK(n > 0 && wpu_gfx_has_pending(&ctx) && ctx.hgr_shadow_valid[0] == 1u,
+          "pre-abort pending staged");
+    wpu_gfx_abort_pending(&ctx);
+    CHECK(!wpu_gfx_has_pending(&ctx) && ctx.hgr_shadow_valid[0] == 0u,
+          "abort pending clears pending + invalidates page");
 }
 
 int main(void) {
@@ -758,6 +992,7 @@ int main(void) {
     run_span_sweep(torus, cube);
     /* HAL flush path + BUSY/ERR shadow/page integrity negative controls */
     test_hal_submit_integrity(torus);
+    test_canonical_scanlines_and_commit();
     /* benchmark table (HOST span bytes; FPS ceilings are MODELED below) */
     printf("BENCH wireframe-torus32 avg_span_bytes=%.1f max=%zu ratio_vs_8192=%.4f\n", (double)b_wire.total_span_bytes/32, b_wire.max_frame, b_wire.avg_ratio_hgr);
     printf("BENCH solid-torus32 avg_span_bytes=%.1f max=%zu ratio_vs_8192=%.4f\n", (double)b_solid.total_span_bytes/32, b_solid.max_frame, b_solid.avg_ratio_hgr);

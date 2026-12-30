@@ -45,6 +45,40 @@ static void reset_plane(void)
     wpu_a2pico2_slot1_fast_reset(&g_fast);
 }
 
+static uint32_t test_hgr_row_off(uint32_t y)
+{
+    return (y & 7u) * 1024u + ((y >> 3) & 1u) * 128u +
+           ((y >> 4) & 3u) * 256u +
+           (y >> 6) * WPU_GFX_HGR_ROW_BYTES;
+}
+
+static int test_page_visible_matches(const uint8_t *page,
+                                     const uint8_t *expect)
+{
+    uint32_t y;
+    for (y = 0u; y < WPU_GFX_HGR_SCANLINES; y++) {
+        uint32_t off = test_hgr_row_off(y);
+        if (memcmp(page + off, expect + off, WPU_GFX_HGR_ROW_BYTES) != 0)
+            return 0;
+    }
+    return 1;
+}
+
+static int test_page_holes_match(const uint8_t *page, uint8_t seed)
+{
+    uint32_t y;
+    size_t x, i = 0;
+    uint8_t mask[WPU_GFX_HGR_BYTES];
+    memset(mask, 0, sizeof mask);
+    for (y = 0u; y < WPU_GFX_HGR_SCANLINES; y++) {
+        uint32_t off = test_hgr_row_off(y);
+        memset(mask + off, 1, WPU_GFX_HGR_ROW_BYTES);
+    }
+    for (x = 0; x < WPU_GFX_HGR_BYTES; x++)
+        if (!mask[x] && page[x] != seed) i++;
+    return i == 0u;
+}
+
 static uint16_t pb_builtin(uint8_t *p, uint32_t owner, uint8_t mesh_id)
 {
     memset(p, 0, 8);
@@ -96,9 +130,10 @@ static uint16_t pb_flush(uint8_t *p, uint8_t page, uint8_t gap, uint8_t whole)
     return 4;
 }
 
-static uint8_t plane_cmd(uint8_t op, const uint8_t *payload, uint16_t len,
-                         uint8_t *out, uint16_t out_cap, uint16_t *out_len,
-                         uint32_t *result)
+static uint8_t plane_cmd_ex(uint8_t op, const uint8_t *payload,
+                            uint16_t len, uint8_t *out, uint16_t out_cap,
+                            uint16_t *out_len, uint32_t *result,
+                            int clear_first)
 {
     uint16_t i;
     uint16_t n = 0;
@@ -106,8 +141,9 @@ static uint8_t plane_cmd(uint8_t op, const uint8_t *payload, uint16_t len,
     uint8_t st;
     unsigned guard = 0;
 
-    wpu_a2pico2_slot1_fast_write(&g_fast, WPU_S1F_REG_CTRL,
-                                 WPU_S1F_CTRL_CLEAR);
+    if (clear_first)
+        wpu_a2pico2_slot1_fast_write(&g_fast, WPU_S1F_REG_CTRL,
+                                     WPU_S1F_CTRL_CLEAR);
     for (i = 0; i < len; i++)
         wpu_a2pico2_slot1_fast_write(&g_fast, WPU_S1F_REG_FIFO, payload[i]);
     wpu_a2pico2_slot1_fast_write(&g_fast, WPU_S1F_REG_OP, op);
@@ -152,6 +188,13 @@ static uint8_t plane_cmd(uint8_t op, const uint8_t *payload, uint16_t len,
     return st;
 }
 
+static uint8_t plane_cmd(uint8_t op, const uint8_t *payload, uint16_t len,
+                         uint8_t *out, uint16_t out_cap, uint16_t *out_len,
+                         uint32_t *result)
+{
+    return plane_cmd_ex(op, payload, len, out, out_cap, out_len, result, 1);
+}
+
 static uint8_t expect_done(uint8_t op, const uint8_t *payload, uint16_t len,
                            uint8_t *out, uint16_t out_cap, uint16_t *out_len,
                            uint32_t *result)
@@ -159,6 +202,27 @@ static uint8_t expect_done(uint8_t op, const uint8_t *payload, uint16_t len,
     uint8_t st = plane_cmd(op, payload, len, out, out_cap, out_len, result);
     CHECK(st == WPU_S1F_STATUS_DONE);
     return st;
+}
+
+/* GFX_COMMIT must be started WITHOUT CTRL.CLEAR: CLEAR while a flush is
+ * pending/undrained is specified to invalidate that pending batch. */
+static void cmd_commit(uint8_t page, uint32_t seq)
+{
+    uint8_t p[5];
+    uint16_t n = 0;
+    uint32_t res = 0;
+
+    p[0] = page;
+    wr32(p + 1, seq);
+    CHECK(plane_cmd_ex(WPU_S1F_OP_GFX_COMMIT, p, 5u, g_out, sizeof g_out,
+                       &n, &res, 0) == WPU_S1F_STATUS_DONE);
+    CHECK(n == 0u && res == 0u);
+}
+
+static void apply_and_commit(uint8_t page, uint16_t flen)
+{
+    CHECK(wpu_gfx_apply_hgr_scanlines(g_pages[page], g_out, flen) == 0);
+    cmd_commit(page, wpu_gfx_arena.seq);
 }
 
 static void expect_sync_err(uint8_t op, const uint8_t *payload, uint16_t len,
@@ -261,11 +325,14 @@ static void cmd_invalidate(uint8_t scope)
     CHECK(n == 0u && res == 0u);
 }
 
-/* Validate the A2-4249 span wire format and return total payload bytes
- * covered, or -1 on any malformed/out-of-range record. */
+/* Validate the canonical A2-4305 scanline span wire (logical rows
+ * y=0..191, 40 visible bytes/row, terminal 4-byte EOF sentinel) and
+ * return total payload bytes covered, or -1 on malformed/out-of-range
+ * record. */
 static int validate_span_wire(const uint8_t *sp, size_t len)
 {
     size_t off = 0, bytes = 0;
+    int eof = 0;
 
     while (off < len) {
         uint16_t row;
@@ -276,14 +343,23 @@ static int validate_span_wire(const uint8_t *sp, size_t len)
         row = (uint16_t)(sp[off] | ((uint16_t)sp[off + 1] << 8));
         boff = sp[off + 2];
         clen = sp[off + 3];
-        if (row >= (WPU_GFX_HGR_BYTES + 39u) / 40u || clen == 0u ||
-            (uint32_t)boff + (uint32_t)clen > 40u ||
+        if (row == WPU_GFX_SPAN_EOF_ROW) {
+            if (boff != 0u || clen != 0u ||
+                off + WPU_GFX_SPAN_HDR != len)
+                return -1;
+            eof = 1;
+            off += WPU_GFX_SPAN_HDR;
+            break;
+        }
+        if (row >= WPU_GFX_HGR_SCANLINES || clen == 0u ||
+            (uint32_t)boff + (uint32_t)clen > WPU_GFX_HGR_ROW_BYTES ||
             off + WPU_GFX_SPAN_HDR + clen > len)
             return -1;
         off += WPU_GFX_SPAN_HDR + clen;
         bytes += clen;
     }
-    if (off != len || bytes == 0u || bytes > WPU_GFX_HGR_BYTES)
+    if (!eof || off != len || bytes == 0u ||
+        bytes > (size_t)WPU_GFX_HGR_SCANLINES * WPU_GFX_HGR_ROW_BYTES)
         return -1;
     return (int)bytes;
 }
@@ -482,13 +558,15 @@ static void test_scene_dual_page_fifo(void)
         {
             int covered = validate_span_wire(g_out, flen);
             CHECK(covered > 0);
-            CHECK(wpu_gfx_apply_spans(g_pages[page], WPU_GFX_HGR_BYTES,
-                                      40u, g_out, flen) == 0);
+            if (frame < 2u)
+                CHECK(covered == 7680);
+            apply_and_commit(page, flen);
         }
         if (frame < 2u)
-            CHECK(flen == 9012u); /* full resync on first flush per page */
+            CHECK(flen == 8452u); /* full resync on first flush per page */
         wpu_gfx_encode_hgr(&g_mirror, g_expect);
-        CHECK(memcmp(g_pages[page], g_expect, WPU_GFX_HGR_BYTES) == 0);
+        CHECK(test_page_visible_matches(g_pages[page], g_expect));
+        CHECK(test_page_holes_match(g_pages[page], 0xA5u));
         /* Drained FIFO reads must not return stale bytes. */
         CHECK(wpu_a2pico2_slot1_fast_read(&g_fast, WPU_S1F_REG_FIFO) == 0u);
     }
@@ -498,11 +576,10 @@ static void test_scene_dual_page_fifo(void)
     CHECK(flen == 0u && res == 0u);
     CHECK(wpu_a2pico2_slot1_fast_read(&g_fast, WPU_S1F_REG_FIFO) == 0u);
     flen = cmd_flush(0u, 4u, 0u, &res);
-    CHECK(flen > 0u && flen < 9012u);
-    CHECK(wpu_gfx_apply_spans(g_pages[0], WPU_GFX_HGR_BYTES, 40u,
-                              g_out, flen) == 0);
+    CHECK(flen > 0u && flen < 8452u);
+    apply_and_commit(0, flen);
     wpu_gfx_encode_hgr(&g_mirror, g_expect);
-    CHECK(memcmp(g_pages[0], g_expect, WPU_GFX_HGR_BYTES) == 0);
+    CHECK(test_page_visible_matches(g_pages[0], g_expect));
 
     /* Invalidation scopes: single-page full resync clears stale trail,
      * other page stays valid (no spans), all-pages resyncs both. */
@@ -511,25 +588,22 @@ static void test_scene_dual_page_fifo(void)
     CHECK(wpu_gfx_arena.hgr_shadow_valid[0] == 0u);
     CHECK(wpu_gfx_arena.hgr_shadow_valid[1] != 0u);
     flen = cmd_flush(0u, 4u, 0u, &res);
-    CHECK(flen == 9012u && validate_span_wire(g_out, flen) == 8192);
-    CHECK(wpu_gfx_apply_spans(g_pages[0], WPU_GFX_HGR_BYTES, 40u,
-                              g_out, flen) == 0);
-    CHECK(memcmp(g_pages[0], g_expect, WPU_GFX_HGR_BYTES) == 0);
+    CHECK(flen == 8452u && validate_span_wire(g_out, flen) == 7680);
+    apply_and_commit(0, flen);
+    CHECK(test_page_visible_matches(g_pages[0], g_expect));
     flen = cmd_flush(1u, 4u, 0u, &res);
     CHECK(flen == 0u);
     cmd_invalidate(2u);
     CHECK(wpu_gfx_arena.hgr_shadow_valid[0] == 0u);
     CHECK(wpu_gfx_arena.hgr_shadow_valid[1] == 0u);
     flen = cmd_flush(1u, 4u, 0u, &res);
-    CHECK(flen == 9012u);
-    CHECK(wpu_gfx_apply_spans(g_pages[1], WPU_GFX_HGR_BYTES, 40u,
-                              g_out, flen) == 0);
-    CHECK(memcmp(g_pages[1], g_expect, WPU_GFX_HGR_BYTES) == 0);
+    CHECK(flen == 8452u);
+    apply_and_commit(1, flen);
+    CHECK(test_page_visible_matches(g_pages[1], g_expect));
     flen = cmd_flush(0u, 4u, 0u, &res);
-    CHECK(flen == 9012u);
-    CHECK(wpu_gfx_apply_spans(g_pages[0], WPU_GFX_HGR_BYTES, 40u,
-                              g_out, flen) == 0);
-    CHECK(memcmp(g_pages[0], g_expect, WPU_GFX_HGR_BYTES) == 0);
+    CHECK(flen == 8452u);
+    apply_and_commit(0, flen);
+    CHECK(test_page_visible_matches(g_pages[0], g_expect));
 
     /* Span mode sweep (gap 0..6 + whole_row) on real dirty diffs:
      * every mode reconstructs both pages bit-exact and stays in buffer. */
@@ -549,10 +623,9 @@ static void test_scene_dual_page_fifo(void)
         flen = cmd_flush(0u, gap, whole, &res);
         CHECK(flen > 0u && (size_t)flen <= WPU_GFX_SLOT1_OUT_MAX);
         CHECK(validate_span_wire(g_out, flen) > 0);
-        CHECK(wpu_gfx_apply_spans(g_pages[0], WPU_GFX_HGR_BYTES, 40u,
-                                  g_out, flen) == 0);
+        apply_and_commit(0, flen);
         wpu_gfx_encode_hgr(&g_mirror, g_expect);
-        CHECK(memcmp(g_pages[0], g_expect, WPU_GFX_HGR_BYTES) == 0);
+        CHECK(test_page_visible_matches(g_pages[0], g_expect));
         printf("GFX_SPAN_MODE gap=%u whole=%u bytes=%u\n",
                (unsigned)gap, (unsigned)whole, (unsigned)flen);
     }
@@ -610,14 +683,11 @@ static void test_maze_multi_handle_mask(void)
         flen = cmd_flush(draws[k].page, 4u, 0u, &res);
         CHECK(flen > 0u && (size_t)flen <= sizeof g_out);
         CHECK(validate_span_wire(g_out, flen) > 0);
-        CHECK(wpu_gfx_apply_spans(g_pages[draws[k].page],
-                                  WPU_GFX_HGR_BYTES, 40u,
-                                  g_out, flen) == 0);
+        apply_and_commit(draws[k].page, flen);
         wpu_gfx_clear(&g_mirror, 0u);
         wpu_gfx_render_maze(&g_mirror, draws[k].frame);
         wpu_gfx_encode_hgr(&g_mirror, g_expect);
-        CHECK(memcmp(g_pages[draws[k].page], g_expect,
-                     WPU_GFX_HGR_BYTES) == 0);
+        CHECK(test_page_visible_matches(g_pages[draws[k].page], g_expect));
     }
 
     /* Destroy one maze: stale for draw, and a cube reusing its slot must
@@ -634,12 +704,11 @@ static void test_maze_multi_handle_mask(void)
     cmd_draw_wire(60u, h1, 9, 10, 11, 9);
     flen = cmd_flush(0u, 4u, 0u, &res);
     CHECK(flen > 0u);
-    CHECK(wpu_gfx_apply_spans(g_pages[0], WPU_GFX_HGR_BYTES, 40u,
-                              g_out, flen) == 0);
+    apply_and_commit(0, flen);
     wpu_gfx_clear(&g_mirror, 0u);
     wpu_gfx_render_maze(&g_mirror, 8u);
     wpu_gfx_encode_hgr(&g_mirror, g_expect);
-    CHECK(memcmp(g_pages[0], g_expect, WPU_GFX_HGR_BYTES) == 0);
+    CHECK(test_page_visible_matches(g_pages[0], g_expect));
 
     h4 = cmd_builtin(61u, 0u);
     CHECK(WPU_GFX_HANDLE_SLOT(h4) == WPU_GFX_HANDLE_SLOT(h2));
@@ -647,12 +716,11 @@ static void test_maze_multi_handle_mask(void)
     cmd_draw_wire(61u, h4, 4, 6, 8, 11);
     flen = cmd_flush(1u, 4u, 0u, &res);
     CHECK(flen > 0u);
-    CHECK(wpu_gfx_apply_spans(g_pages[1], WPU_GFX_HGR_BYTES, 40u,
-                              g_out, flen) == 0);
+    apply_and_commit(1, flen);
     wpu_gfx_clear(&g_mirror, 0u);
     wpu_gfx_draw_wireframe(&g_mirror, 61u, mirror_cube61, 4, 6, 8, 11);
     wpu_gfx_encode_hgr(&g_mirror, g_expect);
-    CHECK(memcmp(g_pages[1], g_expect, WPU_GFX_HGR_BYTES) == 0);
+    CHECK(test_page_visible_matches(g_pages[1], g_expect));
 
     /* owner_cleanup clears owner-60 maze bits without touching owner 61's
      * active cube; a new owner-60 cube in the freed slot renders as cube. */
@@ -666,12 +734,11 @@ static void test_maze_multi_handle_mask(void)
     cmd_draw_wire(60u, h5, 7, 9, 11, 10);
     flen = cmd_flush(0u, 4u, 0u, &res);
     CHECK(flen > 0u);
-    CHECK(wpu_gfx_apply_spans(g_pages[0], WPU_GFX_HGR_BYTES, 40u,
-                              g_out, flen) == 0);
+    apply_and_commit(0, flen);
     wpu_gfx_clear(&g_mirror, 0u);
     wpu_gfx_draw_wireframe(&g_mirror, 60u, mirror_cube60, 7, 9, 11, 10);
     wpu_gfx_encode_hgr(&g_mirror, g_expect);
-    CHECK(memcmp(g_pages[0], g_expect, WPU_GFX_HGR_BYTES) == 0);
+    CHECK(test_page_visible_matches(g_pages[0], g_expect));
     (void)n;
 }
 
@@ -688,7 +755,8 @@ static void test_owner_cleanup(void)
     cmd_begin(0u, 0u);
     cmd_draw_solid(11u, h11, 10, 20, 30, 7, 0);
     flen = cmd_flush(0u, 4u, 0u, &res);
-    CHECK(flen == 9012u);
+    CHECK(flen == 8452u);
+    apply_and_commit(0u, flen);
     CHECK(wpu_gfx_arena.hgr_shadow_valid[0] == 1u);
     CHECK(wpu_gfx_arena.slots[WPU_GFX_HANDLE_SLOT(h11)].active != 0u);
 
@@ -702,7 +770,7 @@ static void test_owner_cleanup(void)
                      WPU_S1F_GFX_ERR_STALE, WPU_GFX_ERR_STALE);
     cmd_draw_wire(12u, h12, 4, 5, 6, 8);
     flen = cmd_flush(0u, 4u, 0u, &res);
-    CHECK(flen == 9012u); /* invalidate_all forces a clean resync */
+    CHECK(flen == 8452u); /* invalidate_all forces a clean resync */
     new11 = cmd_builtin(11u, 0u);
     CHECK(new11 != h11);
     wpu_gfx_slot1_owner_cleanup(0u); /* must be harmless no-op */
@@ -739,7 +807,9 @@ static void test_reset_and_abort_recovery(void)
     cmd_begin(0u, 0u);
     cmd_draw_solid(21u, h, 9, 8, 7, 5, 0);
     flen = cmd_flush(0u, 4u, 0u, &res);
-    CHECK(flen == 9012u && wpu_gfx_arena.hgr_shadow_valid[0] == 1u);
+    CHECK(flen == 8452u);
+    apply_and_commit(0u, flen);
+    CHECK(wpu_gfx_arena.hgr_shadow_valid[0] == 1u);
 
     wpu_a2pico2_slot1_fast_write(&g_fast, WPU_S1F_REG_CTRL,
                                  WPU_S1F_CTRL_CLEAR);
@@ -777,7 +847,7 @@ static void test_reset_and_abort_recovery(void)
     cmd_begin(0u, 1u);
     cmd_draw_wire(21u, h2, 3, 4, 5, 6);
     flen = cmd_flush(0u, 4u, 0u, &res);
-    CHECK(flen == 9012u);
+    CHECK(flen == 8452u);
 
     /* 2. GPIO_RESET while a GFX job is BUSY: IRQ only bumps generation /
      * queues abort; poll applies abort + request_reset; old job result is
@@ -822,7 +892,7 @@ static void test_reset_and_abort_recovery(void)
     cmd_begin(0u, 2u);
     cmd_draw_wire(22u, h2, 5, 6, 7, 8);
     flen = cmd_flush(1u, 4u, 0u, &res);
-    CHECK(flen == 9012u);
+    CHECK(flen == 8452u);
 
     /* 3. Full fast_reset hook: immediate on_reset releases slots/invalidates;
      * old handles stale, FIFO clean, new commands work. */
@@ -831,7 +901,7 @@ static void test_reset_and_abort_recovery(void)
     cmd_begin(0u, 0u);
     cmd_draw_solid(23u, h, 1, 2, 3, 4, 0);
     flen = cmd_flush(0u, 4u, 0u, &res);
-    CHECK(flen == 9012u);
+    CHECK(flen == 8452u);
     wpu_a2pico2_slot1_fast_reset(&g_fast);
     CHECK(wpu_gfx_arena.slots[WPU_GFX_HANDLE_SLOT(h)].active == 0u);
     CHECK(wpu_gfx_arena.hgr_shadow_valid[0] == 0u &&
@@ -864,7 +934,8 @@ static void test_reset_handoff_generation(void)
     cmd_begin(0u, 0u);
     cmd_draw_solid(71u, h_pre, 10, 20, 30, 7, 0);
     flen = cmd_flush(0u, 4u, 0u, &res);
-    CHECK(flen == 9012u);
+    CHECK(flen == 8452u);
+    apply_and_commit(0u, flen);
     CHECK(g_fast.gfx_seen_reset_gen == g_fast.gfx_reset_gen);
     CHECK(wpu_gfx_arena.slots[WPU_GFX_HANDLE_SLOT(h_pre)].active != 0u);
     CHECK(wpu_gfx_arena.hgr_shadow_valid[0] == 1u);
@@ -922,7 +993,7 @@ static void test_reset_handoff_generation(void)
     cmd_begin(0u, 1u);
     cmd_draw_solid(72u, h_post, 5, 6, 7, 8, 0);
     flen = cmd_flush(0u, 4u, 0u, &res);
-    CHECK(flen == 9012u);
+    CHECK(flen == 8452u);
 
     /* 2. Reset arrives after handoff snapshot, before pickup: the old
      * job is discarded, its bank snapshot stays at the older generation,
@@ -977,7 +1048,7 @@ static void test_reset_handoff_generation(void)
     cmd_begin(0u, 2u);
     cmd_draw_wire(73u, h_new, 4, 5, 6, 7);
     flen = cmd_flush(1u, 4u, 0u, &res);
-    CHECK(flen == 9012u);
+    CHECK(flen == 8452u);
 
     /* 3. Standalone generation API and legacy request/reconcile wrapper. */
     reset_plane();
@@ -1049,7 +1120,7 @@ static void test_busy_ignore_and_legacy(void)
           0xCBF43926u);
     /* End-to-end FIFO/HGR path after legacy command remains coherent. */
     flen = cmd_flush(0u, 4u, 0u, &res);
-    CHECK(flen == 9012u);
+    CHECK(flen == 8452u);
     (void)w; (void)h;
 }
 
@@ -1151,10 +1222,22 @@ static void test_negative_controls(void)
     expect_sync_err(WPU_S1F_OP_GFX_INVALIDATE, p, 0u,
                     WPU_S1F_GFX_ERR_LENGTH);
 
+    /* A2-4305 GFX_COMMIT validation and stale-without-pending result. */
+    memset(p, 0, 6);
+    p[0] = 0u;
+    expect_sync_err(WPU_S1F_OP_GFX_COMMIT, p, 4u,
+                    WPU_S1F_GFX_ERR_LENGTH);
+    p[0] = 2u;
+    expect_sync_err(WPU_S1F_OP_GFX_COMMIT, p, 5u,
+                    WPU_S1F_GFX_ERR_PARAM);
+    p[0] = 0u; wr32(p + 1, 0u);
+    expect_async_err(WPU_S1F_OP_GFX_COMMIT, p, 5u,
+                     WPU_S1F_GFX_ERR_STALE, WPU_GFX_ERR_STALE);
+
     /* Opcode map: reserved runtime block and GFX/tail reserved fail closed. */
     expect_sync_err(0x23u, NULL, 0u, WPU_S1F_GFX_ERR_UNSUPPORTED);
     expect_sync_err(0x2Fu, NULL, 0u, WPU_S1F_GFX_ERR_UNSUPPORTED);
-    expect_sync_err(0x39u, NULL, 0u, WPU_S1F_GFX_ERR_UNSUPPORTED);
+    expect_sync_err(0x3Au, NULL, 0u, WPU_S1F_GFX_ERR_UNSUPPORTED);
     expect_sync_err(0x3Fu, NULL, 0u, WPU_S1F_GFX_ERR_UNSUPPORTED);
     expect_sync_err(0x40u, NULL, 0u, WPU_S1F_GFX_ERR_UNSUPPORTED);
     expect_sync_err(0xFFu, NULL, 0u, WPU_S1F_GFX_ERR_UNSUPPORTED);
@@ -1239,12 +1322,29 @@ static void test_hal_binding(void)
     CHECK(wpu_gfx_set_span_mode(&wpu_gfx_arena, 4u, 0) == WPU_GFX_OK);
     fn = wpu_gfx_flush_page(&wpu_gfx_arena, hal, 0u, hout, sizeof hout,
                             &needed);
-    CHECK(fn > 0u && fn == needed && fn <= WPU_GFX_SLOT1_OUT_MAX);
-    CHECK(wpu_gfx_arena.hgr_shadow_valid[0] == 1u);
+    CHECK(fn > 0u && fn == needed && fn == 8452u &&
+          fn <= WPU_GFX_SLOT1_OUT_MAX);
+    /* Deferred commit: flush stages pending only; poll stays PENDING and
+     * a direct submit while pending returns BUSY (HAL contract). */
+    CHECK(wpu_gfx_has_pending(&wpu_gfx_arena) &&
+          wpu_gfx_arena.hgr_shadow_valid[0] == 0u);
     seq = wpu_gfx_arena.seq;
-    CHECK(seq != 0u && hal->poll(hal, seq) == WPU_GFX_POLL_DONE);
-    CHECK(hal->poll(hal, seq + 1u) == WPU_GFX_POLL_PENDING);
+    CHECK(seq != 0u && hal->poll(hal, seq) == WPU_GFX_POLL_PENDING &&
+          hal->poll(hal, 0u) == WPU_GFX_POLL_PENDING);
+    CHECK(hal->submit(hal, tiny, sizeof tiny, seq + 1u) ==
+          WPU_GFX_SUBMIT_BUSY);
     CHECK(memcmp(wpu_gfx_slot1_out, hout, fn) == 0);
+    {
+        uint8_t cp[5];
+        cp[0] = 0u;
+        wr32(cp + 1, seq);
+        CHECK(wpu_gfx_slot1_exec(WPU_S1F_OP_GFX_COMMIT, cp, 5u, &r) == 0u);
+        CHECK(r.result == 0u && r.out_active == 0u && r.out_len == 0u);
+    }
+    CHECK(!wpu_gfx_has_pending(&wpu_gfx_arena) &&
+          wpu_gfx_arena.hgr_shadow_valid[0] == 1u &&
+          hal->poll(hal, seq) == WPU_GFX_POLL_DONE &&
+          hal->poll(hal, seq + 1u) == WPU_GFX_POLL_PENDING);
     hal->cancel(hal, seq);
     CHECK(hal->poll(hal, seq) == WPU_GFX_POLL_PENDING);
     /* Invalid flush still returns 0 needed=0 (capability contract). */

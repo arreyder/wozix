@@ -12,17 +12,41 @@
  *     stream) are published by Core-1 poll() into OUT_LEN and drained from
  *     the Slot-1 RX FIFO ($C096 reads); the scalar RESULT register returns
  *     the handle / wire byte count / raw core status as documented below.
- *   - GFX_FLUSH_HGR emits the exact A2-4249 65C02 FIFO blitter span wire
- *     format: `row u16le, byte_off u8, len u8, payload[len]` (4-byte
- *     header), flat HGR image row_bytes=40, len<=255, page 0 = HGR Page 1
- *     ($2000), page 1 = HGR Page 2 ($4000). Core 0 encodes the current
- *     framebuffer with wpu_gfx_encode_hgr(), diffs against the selected
- *     destination page's N-2 shadow (or emits a full 8,192 B page resync
- *     when the shadow is invalid), and submits through wpu_gfx_hal_t.
+ *   - GFX_FLUSH_HGR emits canonical logical HGR scanline spans
+ *     (A2-4305): `row u16le, byte_off u8, len u8, payload[len]` with
+ *     logical y = 0..191, byte_off 0..39, 1 <= len <= 40 - byte_off, and
+ *     a trailing 4-byte EOF sentinel {0xFF,0xFF,0x00,0x00}
+ *     (WPU_GFX_SPAN_EOF_ROW). Row payload addresses the Apple //e
+ *     interleaved image at hgrrow_lo/hi[y]; ZERO of the 512 screen-hole
+ *     bytes are emitted or written. page 0 = HGR Page 1 ($2000),
+ *     page 1 = HGR Page 2 ($4000). Core 0 encodes the current framebuffer
+ *     with wpu_gfx_encode_hgr(), diffs only logical scanlines against the
+ *     selected destination page's N-2 shadow (or emits a full 192-row
+ *     resync when the shadow is invalid), and submits through
+ *     wpu_gfx_hal_t.
  *   - Every valid HGR flush fits the static 20,480 B wire buffer for all
  *     documented modes gap=0..6 / whole_row (gap=0 worst-case 20,480 B;
- *     full resync/whole-row 9,012 B (8,192 B payload + 205 rows * 4 B
- *     header); default gap=4 smaller).
+ *     full resync/whole-row 8,452 B = 192 rows * (4 B header + 40 B
+ *     payload) + 4 B EOF = 8,448 B + 4 B; default gap=4 smaller).
+ *   - Deferred shadow commit (A2-4305): GFX_FLUSH_HGR stages ctx->hgr_cur
+ *     as a pending batch and returns the wire bytes for the guest to
+ *     drain/apply, but does NOT update ctx->hgr_shadow[page] or
+ *     hgr_shadow_valid[page]. After applying the stream the guest issues
+ *     GFX_COMMIT (0x39, len 5: [0] page, [1..4] seq u32le matching the
+ *     flush or 0 for the current pending batch) which copies hgr_cur into
+ *     the page shadow, sets hgr_shadow_valid=1, clears pending_valid and
+ *     transitions gfx_hal_poll() to DONE. gfx_hal_poll() stays PENDING
+ *     while a batch is pending/uncommitted. Direct gfx_hal_submit() while
+ *     a batch is pending returns WPU_GFX_SUBMIT_BUSY; a new GFX_FLUSH_HGR
+ *     arriving while an earlier flush is uncommitted first invalidates the
+ *     earlier pending page shadow (and clears its pending state) cleanly
+ *     before flushing, so any abandoned page next emits a full 8,452 B
+ *     resync. CTRL.CANCEL invalidates any in-flight/pending GFX flush via
+ *     a dedicated monotonic pending-invalidation generation (Core 0
+ *     reconciles it); CTRL.CLEAR and foreign non-GFX STARTs also bump that
+ *     generation (and GFX command transitions abandon pending output), so
+ *     a dropped/partial FIFO drain or cancelled flush can never leave a
+ *     stale shadow: the next flush to that page is a full 8,452 B resync.
  *   - Errors use the existing 5-bit fast-plane STATUS error code space
  *     (no ABI renumbering): malformed payload length -> ERR_LENGTH;
  *     reserved/unavailable opcode -> UNSUPPORTED; bad field/handle/param
@@ -71,11 +95,20 @@
  *   GFX_FLUSH_HGR     len 4: [0] page (0|1), [1] merge_gap (0..6),
  *                     [2] whole_row (0|1), [3] reserved=0.
  *                     Sets the core span mode, flushes `page` via
- *                     wpu_gfx_flush_page(), publishes wire bytes to the
- *                     RX FIFO, RESULT=wire bytes (0 if no change).
+ *                     wpu_gfx_flush_page() (canonical scanlines + EOF),
+ *                     publishes wire bytes to the RX FIFO, RESULT=wire
+ *                     bytes (0 if no change). Does not commit the shadow.
  *   GFX_INVALIDATE    len 1: [0] scope 0=Page 1, 1=Page 2, 2=all pages.
  *                     Next flush to each invalidated page emits a full
- *                     8,192 B resync. RESULT=0.
+ *                     8,452 B resync. RESULT=0.
+ *   GFX_COMMIT        len 5: [0] page (0|1), [1..4] seq u32le matching
+ *                     GFX_FLUSH_HGR (or 0 for the current pending batch).
+ *                     RESULT=0 on success; ERR_STALE (raw RESULT=
+ *                     WPU_GFX_ERR_STALE) when no pending batch exists or
+ *                     page/seq mismatches; ERR_PARAM for bad page/len.
+ *                     Commits hgr_cur -> hgr_shadow[page], sets
+ *                     hgr_shadow_valid[page]=1, clears pending and lets
+ *                     gfx_hal_poll() report DONE.
  *
  * Capability discovery: callers MUST use GFX_INFO (signature, ABI
  * version, width/height, N-2 dual-page flag, default gap=4 flag, limits)
@@ -157,6 +190,7 @@ void wpu_gfx_slot1_init(void);
 void wpu_gfx_slot1_request_reset(void);
 int wpu_gfx_slot1_reconcile(void);
 int wpu_gfx_slot1_reconcile_gen(uint32_t reset_gen);
+int wpu_gfx_slot1_abort_pending_gen(uint32_t invalidate_gen);
 void wpu_gfx_slot1_on_reset(void);
 void wpu_gfx_slot1_owner_cleanup(uint32_t owner);
 wpu_gfx_hal_t *wpu_gfx_slot1_hal(void);

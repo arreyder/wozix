@@ -35,6 +35,14 @@
 #define WPU_GFX_HGR_PAGES 2u /* destination pages: 0=HGR Page 1 ($2000), 1=Page 2 ($4000) */
 #define WPU_GFX_SPAN_HDR 4u /* row u16le, byte_off u8, len u8 */
 #define WPU_GFX_SPAN_MAX_LEN 255u
+#define WPU_GFX_SPAN_EOF_ROW 0xFFFFu /* 4-byte EOF record: FF FF 00 00 */
+#define WPU_GFX_HGR_ROW_BYTES 40u /* canonical logical scanline width */
+#define WPU_GFX_HGR_SCANLINES WPU_GFX_H /* canonical y = 0..191 rows */
+/* Canonical full-page scanline wire: 192 rows * (4 B header + 40 B payload)
+ * + one 4-byte EOF sentinel = 8,452 B (7680 visible bytes, 0 screen holes). */
+#define WPU_GFX_HGR_FULL_WIRE_BYTES \
+    (WPU_GFX_HGR_SCANLINES * (WPU_GFX_SPAN_HDR + WPU_GFX_HGR_ROW_BYTES) + \
+     WPU_GFX_SPAN_HDR)
 #define WPU_GFX_SPAN_GAP_MAX 6u /* producer gap coalescing sweep upper bound */
 /* Measured FIFO-optimal default (A2-4279 0..6 B gap vs whole-row sweep:
  * gap=4 minimizes total FIFO blit cycles on the A2Pico2 Slot-1 path;
@@ -79,7 +87,14 @@ typedef struct {
     uint8_t span_whole_row;     /* 1 = whole-row 40-byte spans, 0 = gap merge */
     uint8_t dlo_cur[WPU_GFX_DLORES_BYTES], dlo_prev[WPU_GFX_DLORES_BYTES];
     uint32_t seq;                /* transport sequence counter */
-    uint32_t frames;             /* completed encodes */
+    uint32_t frames;             /* applied/committed frames */
+    /* A2-4305 deferred shadow commit: a submitted flush stages hgr_cur and
+     * leaves hgr_shadow untouched until the guest commits the applied batch
+     * (wpu_gfx_commit_pending / GFX_COMMIT). pending_seq is the transport
+     * sequence token (0 = current pending accepted by commit API). */
+    uint8_t pending_valid;
+    uint8_t pending_page;
+    uint32_t pending_seq;
 } wpu_gfx_ctx_t;
 
 typedef struct { int32_t x, y, z; } wpu_gfx_v3_t; /* rotated (pre-project) */
@@ -125,9 +140,11 @@ void wpu_gfx_encode_hgr(const wpu_gfx_ctx_t *ctx, uint8_t out[WPU_GFX_HGR_BYTES]
 void wpu_gfx_encode_dlo(const wpu_gfx_ctx_t *ctx, uint8_t out[WPU_GFX_DLORES_BYTES]);
 /* Destination-page shadow management. page 0 = HGR Page 1 ($2000),
  * page 1 = HGR Page 2 ($4000). Invalidating forces the next flush to
- * that page to emit a complete full-page resync (all 8,192 B including
- * zero bytes), clearing stale trails after dropped frames or a provider
- * switch. */
+ * that page to emit a complete canonical scanline resync (logical
+ * y=0..191, 7,680 visible payload bytes + 192*4 B headers + 4 B EOF =
+ * 8,452 B; ZERO screen-hole bytes), clearing stale trails after dropped
+ * frames or a provider switch. Invalidating a page with a pending
+ * uncommitted flush also clears that pending state. */
 void wpu_gfx_invalidate_page(wpu_gfx_ctx_t *ctx, uint8_t page);
 void wpu_gfx_invalidate_all(wpu_gfx_ctx_t *ctx);
 /* Configurable HGR dirty-span encoder mode: merge_gap 0..6 bytes, or
@@ -156,19 +173,53 @@ size_t wpu_gfx_diff_spans(const uint8_t *cur, const uint8_t *prev, size_t len,
 /* Apply spans into dst (len bytes). Returns 0 ok, -1 on malformed/overflow. */
 int wpu_gfx_apply_spans(uint8_t *dst, size_t len, uint32_t row_bytes,
                         const uint8_t *spans, size_t spans_len);
+/* Canonical HGR scanline wire (A2-4305): row is logical y=0..191, payload
+ * addresses the interleaved HGR image via row_off[y] (40 bytes/row), and
+ * ZERO screen-hole bytes are ever emitted or written. A non-empty stream
+ * ends with the 4-byte EOF sentinel {0xFF,0xFF,0,0} (WPU_GFX_SPAN_EOF_ROW).
+ * prev==NULL emits a full-page scanline resync (192 whole-row spans + EOF =
+ * 8,452 B). Generic wpu_gfx_diff_spans_gap/apply_spans above remain the
+ * flat-image control helpers. */
+size_t wpu_gfx_diff_hgr_scanlines(const uint8_t *cur, const uint8_t *prev,
+                                  uint8_t merge_gap, int whole_row,
+                                  uint8_t *out, size_t cap, size_t *needed);
+/* Apply canonical scanline spans into the interleaved 8,192 B HGR image.
+ * EOF is accepted only as a terminal record; row>=192 (other than EOF),
+ * len==0, off+len>40, and truncated records fail with -1. Legacy EOF-free
+ * streams ending exactly at spans_len are accepted. */
+int wpu_gfx_apply_hgr_scanlines(uint8_t *dst, const uint8_t *spans,
+                                size_t spans_len);
+/* Deferred shadow commit contract (A2-4305): flush_page encodes hgr_cur and
+ * submits/stages the span batch (recording pending_valid/page/seq) but does
+ * NOT copy hgr_shadow or set hgr_shadow_valid until the guest applies the
+ * batch and calls wpu_gfx_commit_pending() (wire GFX_COMMIT). page must
+ * match pending_page; seq==0 selects the current pending batch, otherwise
+ * seq must match pending_seq. Returns STALE when no pending batch exists or
+ * page/seq mismatches, PARAM on bad arguments. On success the shadow copy,
+ * valid bit, dlo_prev and frames are committed, pending_valid clears and a
+ * HAL poll transitions to DONE. wpu_gfx_abort_pending() clears pending and
+ * invalidates its page shadow (next flush full-resyncs). A new flush while
+ * a prior batch is uncommitted abandons that batch by invalidating its page
+ * shadow before computing the new batch (fail-closed). */
+int wpu_gfx_has_pending(const wpu_gfx_ctx_t *ctx);
+wpu_gfx_status_t wpu_gfx_commit_pending(wpu_gfx_ctx_t *ctx, uint8_t page,
+                                        uint32_t seq);
+void wpu_gfx_abort_pending(wpu_gfx_ctx_t *ctx);
 /* Encode backbuffer and flush to an explicit destination page (0=Page 1,
- * 1=Page 2). Diffs against that page's materialized shadow (frame N-2),
- * or emits a full-page resync when the shadow is invalid. Submits via HAL
- * (if any) and advances shadow/valid/dlo_prev/seq/frames only when the
- * span buffer fits and submit returns WPU_GFX_SUBMIT_OK. On buffer
- * overflow or HAL BUSY/ERR returns 0 with *needed set to the pending batch
- * size and leaves destination state unchanged so a retry re-emits cleanly. */
+ * 1=Page 2). Emits canonical scanline spans (y=0..191 + EOF) diffed against
+ * that page's materialized shadow (frame N-2), or a full 8,452 B resync
+ * when the shadow is invalid. Submits via HAL (if any) and stages a pending
+ * commit (seq increments) only when the span buffer fits and submit returns
+ * WPU_GFX_SUBMIT_OK; shadow/valid/frames advance only on commit. On buffer
+ * overflow or HAL BUSY/ERR returns 0 with *needed set and leaves pending/
+ * destination state unchanged (except a prior pending batch is abandoned
+ * fail-closed before computing the new one). */
 size_t wpu_gfx_flush_page(wpu_gfx_ctx_t *ctx, wpu_gfx_hal_t *hal, uint8_t page,
                           uint8_t *span_out, size_t cap, size_t *needed);
 /* Back-compatible default flush: targets ctx->hgr_dst_page and advances to
- * the other HGR page only after a successful flush (Page 1 -> Page 2 -> ...).
- * Even when needed is NULL, internal overflow/HAL-failure detection prevents
- * a failed flush from flipping hgr_dst_page. */
+ * the other HGR page ONLY when a batch is actually staged (n > 0). An
+ * unchanged frame (n == 0 && req == 0) or failed flush does not flip
+ * hgr_dst_page, so page alternation stays synchronized (A2-4305). */
 size_t wpu_gfx_flush(wpu_gfx_ctx_t *ctx, wpu_gfx_hal_t *hal,
                      uint8_t *span_out, size_t cap, size_t *needed);
 size_t wpu_gfx_ctx_bytes(void); /* sizeof(wpu_gfx_ctx_t): SRAM budget proof */

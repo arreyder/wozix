@@ -269,6 +269,44 @@ static void test_dirty_spans(void)
     CHECK(pg[woz_hgr_row_off[8] + 7] == 0x00u);
     CHECK(pg[woz_hgr_row_off[8] + 8] == 0x41u);
 
+    /* Explicit 4-byte EOF sentinel {FF FF 00 00} ends cleanly; legacy
+     * EOF-free stream reaching exact len remains accepted (above). */
+    woz_hgr_hole_init(pg, 0u);
+    memcpy(pg_copy, pg, sizeof(pg));
+    pos = 0;
+    {
+        uint8_t v[3] = { 0x11u, 0x22u, 0x33u };
+        pos = span_append(stream, pos, 191, 37, v, 3);
+    }
+    stream[pos++] = 0xFFu; stream[pos++] = 0xFFu;
+    stream[pos++] = 0x00u; stream[pos++] = 0x00u;
+    CHECK(woz_hgr_blit_spans_ram(pg, stream, pos, WOZ_HGR_BIT7_KEEP, &used) == 1);
+    CHECK(used == pos);
+    CHECK(pg[woz_hgr_row_off[191] + 37] == 0x11u);
+    CHECK(pg[woz_hgr_row_off[191] + 38] == 0x22u);
+    CHECK(pg[woz_hgr_row_off[191] + 39] == 0x33u);
+    CHECK(woz_hgr_holes_intact(pg));
+    /* EOF only terminates at a record boundary with len=0; malformed
+     * high-row/zero-len forms stay fail-closed -EINVAL with no writes. */
+    woz_hgr_hole_init(pg, 0u);
+    memcpy(pg_copy, pg, sizeof(pg));
+    pos = 0;
+    stream[pos++] = 0xFFu; stream[pos++] = 0xFFu; stream[pos++] = 0x00u; stream[pos++] = 0x01u;
+    stream[pos++] = 0x55u;
+    CHECK(woz_hgr_blit_spans_ram(pg, stream, pos, WOZ_HGR_BIT7_KEEP, &used) == -WOZ_HGR_EINVAL);
+    pos = 0;
+    stream[pos++] = 0xBFu; stream[pos++] = 0x00u; stream[pos++] = 39u; stream[pos++] = 0u;
+    CHECK(woz_hgr_blit_spans_ram(pg, stream, pos, WOZ_HGR_BIT7_KEEP, &used) == -WOZ_HGR_EINVAL);
+    pos = 0;
+    stream[pos++] = 0xBFu; stream[pos++] = 0x00u; stream[pos++] = 39u; stream[pos++] = 255u;
+    CHECK(woz_hgr_blit_spans_ram(pg, stream, pos, WOZ_HGR_BIT7_KEEP, &used) == -WOZ_HGR_EINVAL);
+    pos = 0;
+    stream[pos++] = 0x00u; stream[pos++] = 0x01u; stream[pos++] = 0u; stream[pos++] = 1u;
+    stream[pos++] = 0x55u;
+    CHECK(woz_hgr_blit_spans_ram(pg, stream, pos, WOZ_HGR_BIT7_KEEP, &used) == -WOZ_HGR_EINVAL);
+    CHECK(memcmp(pg, pg_copy, sizeof(pg)) == 0);
+    CHECK(woz_hgr_holes_intact(pg));
+
     /* malformed headers: -EINVAL */
     woz_hgr_hole_init(pg, 0u);
     memcpy(pg_copy, pg, sizeof(pg));

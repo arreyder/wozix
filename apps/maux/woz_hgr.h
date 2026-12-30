@@ -55,12 +55,19 @@
  * Dirty-span stream (exact A2-4243/A2-4249 wire format), nspans back-to-back:
  *   header 4 bytes: row_lo, row_hi (0), byte_off (0..39), len (1..40-byte_off)
  *   payload: len bytes copied to page + row_off[row] + byte_off.
+ *   A non-empty stream ends with the 4-byte EOF sentinel
+ *   {0xFF, 0xFF, 0x00, 0x00} (row=0xFFFF, byte_off=0, len=0); it terminates
+ *   woz_hgr_blit_spans()/woz_hgr_blit_spans_ram() cleanly with 0.  Legacy
+ *   EOF-free streams ending exactly at the callback EOF or buffer len are
+ *   still accepted.  Any other row >= 192 or len == 0 remains fail-closed
+ *   -WOZ_HGR_EINVAL.
  *   woz_hgr_blit_spans(page, getc, ctx, bit7) consumes a callback stream
  *   (e.g. Slot-1 RP2350 FIFO $C090-$C09F later); woz_hgr_blit_spans_ram()
  *   consumes a memory buffer.  Invalid headers return -WOZ_HGR_EINVAL,
- *   premature EOF returns -WOZ_HGR_EIO; each span is buffered before write
- *   so a truncated span never leaves a partial row mutation.  Screen holes
- *   and bytes outside each span are untouched.  bit7 is KEEP/SET/CLEAR.
+ *   premature bytes (truncated header/payload) return -WOZ_HGR_EIO; each
+ *   span is buffered before write so a truncated span never leaves a partial
+ *   row mutation.  Screen holes and bytes outside each span are untouched.
+ *   bit7 is KEEP/SET/CLEAR.
  *
  * Userland page buffers / presentation decoupling (A2-4288):
  *   On Wozix, userland executes in its own RamWorks aux bank with
@@ -577,6 +584,8 @@ WOZ_HGR_NOINLINE int woz_hgr_blit_spans(uint8_t *page, woz_hgr_getc_t getc,
         if (b2 < 0) return -WOZ_HGR_EIO;
         b3 = getc(ctx);
         if (b3 < 0) return -WOZ_HGR_EIO;
+        if (b0 == 0xFF && b1 == 0xFF && b2 == 0 && b3 == 0)
+            return nspans; /* explicit end-of-frame sentinel */
         if (b0 >= (int)WOZ_HGR_ROWS || b1 != 0 || b2 >= (int)WOZ_HGR_ROW_BYTES ||
             b3 < 1 || b3 > (int)WOZ_HGR_ROW_BYTES - b2)
             return -WOZ_HGR_EINVAL;

@@ -37,6 +37,7 @@ typedef struct {
     uint32_t submit_len;
     volatile uint32_t request_reset_gen;
     uint32_t applied_reset_gen;
+    uint32_t applied_invalidate_gen;
     wpu_gfx_hal_t hal;
 } wpu_gfx_slot1_state_t;
 
@@ -150,6 +151,7 @@ void wpu_gfx_slot1_on_reset(void)
     gfx_ensure_init();
     __atomic_store_n(&s_gfx.request_reset_gen, 0u, __ATOMIC_RELEASE);
     s_gfx.applied_reset_gen = 0u;
+    s_gfx.applied_invalidate_gen = 0u;
     gfx_reset_state();
 }
 
@@ -185,6 +187,27 @@ int wpu_gfx_slot1_reconcile(void)
     gfx_ensure_init();
     req = __atomic_load_n(&s_gfx.request_reset_gen, __ATOMIC_ACQUIRE);
     return wpu_gfx_slot1_reconcile_gen(req);
+}
+
+/* A2-4305: Core-0 pending-flush invalidation reconciliation driven by the
+ * fast plane's monotonic gfx_invalidate_gen. Strictly generation-ordered:
+ * an older/already-covered snapshot is a no-op. Clears pending batch and
+ * invalidates only its pending page shadow; never releases mesh slots. */
+int wpu_gfx_slot1_abort_pending_gen(uint32_t invalidate_gen)
+{
+    int did;
+
+    gfx_ensure_init();
+    if (invalidate_gen == 0u ||
+        !gfx_gen_newer(invalidate_gen, s_gfx.applied_invalidate_gen))
+        return 0;
+    did = wpu_gfx_has_pending(&wpu_gfx_arena);
+    wpu_gfx_abort_pending(&wpu_gfx_arena);
+    s_gfx.applied_invalidate_gen = invalidate_gen;
+    s_gfx.submit_failed = 0u;
+    s_gfx.last_seq = 0u;
+    s_gfx.submit_len = 0u;
+    return did;
 }
 
 void wpu_gfx_slot1_owner_cleanup(uint32_t owner)
@@ -285,6 +308,12 @@ uint8_t wpu_gfx_slot1_valid_args(uint8_t op, const uint8_t *payload,
         if (len != 1u)
             return WPU_S1F_GFX_ERR_LENGTH;
         if (payload[0] > 2u)
+            return WPU_S1F_GFX_ERR_PARAM;
+        return WPU_S1F_ERR_OK;
+    case WPU_S1F_OP_GFX_COMMIT:
+        if (len != 5u)
+            return WPU_S1F_GFX_ERR_LENGTH;
+        if (payload[0] > 1u)
             return WPU_S1F_GFX_ERR_PARAM;
         return WPU_S1F_ERR_OK;
     default:
@@ -456,6 +485,20 @@ static uint8_t gfx_exec_flush(const uint8_t *payload,
     return WPU_S1F_ERR_OK;
 }
 
+static uint8_t gfx_exec_commit(const uint8_t *payload,
+                               wpu_gfx_slot1_reply_t *reply)
+{
+    uint8_t page = payload[0];
+    uint32_t seq = gfx_rd32(payload + 1u);
+    wpu_gfx_status_t st = wpu_gfx_commit_pending(&wpu_gfx_arena, page, seq);
+
+    if (st != WPU_GFX_OK)
+        return gfx_status_reply(reply, st);
+    s_gfx.submit_failed = 0u;
+    reply->result = 0u;
+    return WPU_S1F_ERR_OK;
+}
+
 uint8_t wpu_gfx_slot1_exec(uint8_t op, const uint8_t *payload, uint32_t len,
                           wpu_gfx_slot1_reply_t *reply)
 {
@@ -502,6 +545,8 @@ uint8_t wpu_gfx_slot1_exec(uint8_t op, const uint8_t *payload, uint32_t len,
         return gfx_exec_draw(op, payload, reply);
     case WPU_S1F_OP_GFX_FLUSH_HGR:
         return gfx_exec_flush(payload, reply);
+    case WPU_S1F_OP_GFX_COMMIT:
+        return gfx_exec_commit(payload, reply);
     case WPU_S1F_OP_GFX_INVALIDATE:
         if (payload[0] == 0u)
             wpu_gfx_invalidate_page(&wpu_gfx_arena, 0u);
@@ -525,6 +570,14 @@ static wpu_gfx_submit_status_t gfx_hal_submit(wpu_gfx_hal_t *hal,
     if (hal == NULL || hal->ctx == NULL)
         return WPU_GFX_SUBMIT_ERR;
     st = (wpu_gfx_slot1_state_t *)hal->ctx;
+    /* A2-4305 HAL contract: an older submitted batch that has not been
+     * committed via GFX_COMMIT still owns the transport; reject direct
+     * submit with BUSY. Normal GFX_FLUSH_HGR path abandons/invalidates a
+     * prior pending batch in the core before invoking submit. */
+    if (wpu_gfx_has_pending(&wpu_gfx_arena)) {
+        st->submit_failed = 1u;
+        return WPU_GFX_SUBMIT_BUSY;
+    }
     if (spans == NULL || len == 0u || len > WPU_GFX_SLOT1_OUT_MAX ||
         seq == 0u) {
         st->submit_failed = 1u;
@@ -545,6 +598,10 @@ static wpu_gfx_poll_status_t gfx_hal_poll(wpu_gfx_hal_t *hal, uint32_t seq)
     if (hal == NULL || hal->ctx == NULL)
         return WPU_GFX_POLL_ERR;
     st = (wpu_gfx_slot1_state_t *)hal->ctx;
+    /* A2-4305: pending/uncommitted batch never polls DONE; GFX_COMMIT
+     * clears pending_valid so the matching sequence transitions to DONE. */
+    if (wpu_gfx_has_pending(&wpu_gfx_arena))
+        return WPU_GFX_POLL_PENDING;
     if (seq == 0u || seq == st->last_seq)
         return WPU_GFX_POLL_DONE;
     return WPU_GFX_POLL_PENDING;
@@ -558,6 +615,7 @@ static void gfx_hal_cancel(wpu_gfx_hal_t *hal, uint32_t seq)
         return;
     st = (wpu_gfx_slot1_state_t *)hal->ctx;
     if (seq == 0u || seq == st->last_seq) {
+        wpu_gfx_abort_pending(&wpu_gfx_arena);
         st->last_seq = 0u;
         st->submit_len = 0u;
     }

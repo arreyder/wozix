@@ -39,6 +39,9 @@ int main(void) {
     FIELD(dlo_prev, dlo_prev[0]);
     FIELD(seq, seq);
     FIELD(frames, frames);
+    FIELD(pending_valid, pending_valid);
+    FIELD(pending_page, pending_page);
+    FIELD(pending_seq, pending_seq);
 #undef FIELD
     printf("CTX_FIELDS_SUM %zu\n", sum);
     printf("CTX_PADDING %zu\n", sizeof(wpu_gfx_ctx_t) - sum);

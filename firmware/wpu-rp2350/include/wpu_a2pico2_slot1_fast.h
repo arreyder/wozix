@@ -237,8 +237,9 @@
 #define WPU_S1F_OP_GFX_DRAW_SOLID   0x36u /* [owner,mesh,ax,ay,az,color,mode,0] */
 #define WPU_S1F_OP_GFX_FLUSH_HGR    0x37u /* [page,gap,whole,0] -> spans FIFO */
 #define WPU_S1F_OP_GFX_INVALIDATE   0x38u /* [page 0|1|2(all)] */
+#define WPU_S1F_OP_GFX_COMMIT       0x39u /* [page, seq u32le] -> RESULT=0 */
 #define WPU_S1F_OP_GFX_FIRST        WPU_S1F_OP_GFX_INFO
-#define WPU_S1F_OP_GFX_LAST         WPU_S1F_OP_GFX_INVALIDATE
+#define WPU_S1F_OP_GFX_LAST         WPU_S1F_OP_GFX_COMMIT
 #define WPU_S1F_OP_GFX_RESERVED_MAX 0x3Fu
 
 /* A2-4294: reply from the Core-0 GFX bridge. `result` is published in the
@@ -358,6 +359,15 @@ typedef struct {
      * snapshot (never the live counter) before executing the job. */
     volatile uint32_t gfx_reset_gen;
     volatile uint32_t bank_gfx_reset_gen[2];
+    /* A2-4305: monotonic pending-GFX-flush invalidation generations.
+     * Core 1 bumps gfx_invalidate_gen on CTRL.CANCEL/CTRL.CLEAR, foreign
+     * non-GFX START, and GFX command transitions that abandon uncommitted
+     * flush output; s1f_try_handoff snapshots it per bank before job_gen
+     * release. Core 0 reconciles strictly up to the snapshot via
+     * wpu_gfx_slot1_abort_pending_gen(), clearing pending output and
+     * invalidating only its pending page shadow. */
+    volatile uint32_t gfx_invalidate_gen;
+    volatile uint32_t bank_gfx_invalidate_gen[2];
 
     /* Core-0 completion and ISR abort mailbox. */
     volatile uint32_t bank_done_gen[2];
@@ -378,6 +388,9 @@ typedef struct {
     uint16_t gfx_out_len;
     uint16_t gfx_out_pos;
     uint8_t gfx_out_active;
+    /* Core-1 tracking of an uncommitted GFX_FLUSH_HGR batch whose output
+     * is pending/undrained (cleared on successful GFX_COMMIT or abort). */
+    uint8_t gfx_flush_open;
     /* A2-3688 (FW-STREAM-01): Core-0 worker error channel. Written
      * before the result_gen release-store, read by Core-1 poll
      * after the matching acquire-load. Nonzero (a WPU_S1F_ERR_*
@@ -441,6 +454,8 @@ typedef struct {
      * and highest generation reconciled so far (FW-08 parity). */
     volatile uint32_t w_gfx_reset_gen;
     uint32_t gfx_seen_reset_gen;
+    volatile uint32_t w_gfx_invalidate_gen;
+    uint32_t gfx_seen_invalidate_gen;
     uint32_t rt_gen;
     wpu_rt_slot_t rt_slots[WPU_RT_MAX_MODULES];
     uint32_t rt_evict_cursor;
@@ -537,6 +552,7 @@ uint8_t wpu_gfx_slot1_exec(uint8_t op, const uint8_t *payload, uint32_t len,
 void wpu_gfx_slot1_request_reset(void);
 int wpu_gfx_slot1_reconcile(void);
 int wpu_gfx_slot1_reconcile_gen(uint32_t reset_gen);
+int wpu_gfx_slot1_abort_pending_gen(uint32_t invalidate_gen);
 void wpu_gfx_slot1_on_reset(void);
 /* Core 0 worker: advance the generation-tagged job by at most budget
  * input bytes (0 defaults to 64), or finalize/release it when done or

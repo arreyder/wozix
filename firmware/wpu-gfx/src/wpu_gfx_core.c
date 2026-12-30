@@ -384,25 +384,6 @@ static size_t span_emit(uint8_t *out, size_t cap, size_t total,
     return total;
 }
 
-static size_t emit_full_spans(const uint8_t *cur, size_t len, uint32_t row_bytes,
-                              uint8_t *out, size_t cap, size_t *needed) {
-    size_t total = 0, pos;
-    for (pos = 0; pos < len; pos += row_bytes) {
-        size_t clen = len - pos, seg = 0;
-        if (clen > row_bytes) clen = row_bytes;
-        while (seg < clen) {
-            size_t chunk = clen - seg;
-            if (chunk > WPU_GFX_SPAN_MAX_LEN) chunk = WPU_GFX_SPAN_MAX_LEN;
-            total = span_emit(out, cap, total, (uint32_t)(pos / row_bytes),
-                              (uint32_t)seg, chunk, cur + pos + seg);
-            seg += chunk;
-        }
-    }
-    if (needed) *needed = total;
-    if (!out || total > cap) return 0;
-    return total;
-}
-
 size_t wpu_gfx_diff_spans_gap(const uint8_t *cur, const uint8_t *prev, size_t len,
                               uint32_t row_bytes, uint8_t merge_gap, int whole_row,
                               uint8_t *out, size_t cap, size_t *needed) {
@@ -467,16 +448,139 @@ size_t wpu_gfx_diff_spans(const uint8_t *cur, const uint8_t *prev, size_t len,
                                   out, cap, needed);
 }
 
+static uint32_t hgr_scanline_offset(uint32_t y)
+{
+    /* Canonical Apple //e interleave (hgrrow_lo/hi, matches
+     * wpu_gfx_hgr_byte_offset(x,y)): low3 -> *1024, bit3 -> *128,
+     * bits4-5 -> *256, bits6-7 -> *40. */
+    return (y & 7u) * 1024u +
+           ((y >> 3) & 1u) * 128u +
+           ((y >> 4) & 3u) * 256u +
+           (y >> 6) * WPU_GFX_HGR_ROW_BYTES;
+}
+
+static size_t hgr_emit_eof(uint8_t *out, size_t cap, size_t total)
+{
+    size_t base = total;
+    total += WPU_GFX_SPAN_HDR;
+    if (out && total <= cap) {
+        out[base] = 0xFFu;
+        out[base + 1] = 0xFFu;
+        out[base + 2] = 0u;
+        out[base + 3] = 0u;
+    }
+    return total;
+}
+
+/* Canonical logical-scanline HGR diff (A2-4305): only y=0..191 rows at
+ * their Apple //e interleaved offsets, 40 visible bytes each, never the
+ * 512 screen-hole bytes. Non-empty streams terminate with the 4-byte EOF
+ * record {0xFFFF,0,0}. prev==NULL emits a full-page resync. */
+size_t wpu_gfx_diff_hgr_scanlines(const uint8_t *cur, const uint8_t *prev,
+                                  uint8_t merge_gap, int whole_row,
+                                  uint8_t *out, size_t cap, size_t *needed) {
+    size_t total = 0;
+    uint32_t y;
+
+    if (!cur) {
+        if (needed) *needed = 0;
+        return 0;
+    }
+    if (merge_gap > WPU_GFX_SPAN_GAP_MAX) merge_gap = WPU_GFX_SPAN_GAP_MAX;
+    for (y = 0; y < WPU_GFX_HGR_SCANLINES; y++) {
+        uint32_t base = hgr_scanline_offset(y);
+        const uint8_t *cr = cur + base;
+        if (whole_row || !prev) {
+            if (prev && memcmp(cr, prev + base, WPU_GFX_HGR_ROW_BYTES) == 0)
+                continue;
+            total = span_emit(out, cap, total, y, 0u,
+                              WPU_GFX_HGR_ROW_BYTES, cr);
+        } else {
+            const uint8_t *pr = prev + base;
+            size_t i = 0;
+            while (i < WPU_GFX_HGR_ROW_BYTES) {
+                size_t rs, re, pos, gap = 0, last;
+                while (i < WPU_GFX_HGR_ROW_BYTES && cr[i] == pr[i]) i++;
+                if (i >= WPU_GFX_HGR_ROW_BYTES) break;
+                rs = i;
+                last = i;
+                for (i = rs + 1; i < WPU_GFX_HGR_ROW_BYTES; i++) {
+                    if (cr[i] != pr[i]) {
+                        last = i;
+                        gap = 0;
+                    } else if (++gap > merge_gap) {
+                        break;
+                    }
+                }
+                re = last + 1;
+                i = last + 1;
+                pos = rs;
+                while (pos < re) {
+                    size_t clen = re - pos;
+                    size_t room = WPU_GFX_HGR_ROW_BYTES - pos;
+                    if (clen > room) clen = room;
+                    if (clen > WPU_GFX_SPAN_MAX_LEN)
+                        clen = WPU_GFX_SPAN_MAX_LEN;
+                    total = span_emit(out, cap, total, y, (uint32_t)pos,
+                                      clen, cr + pos);
+                    pos += clen;
+                }
+            }
+        }
+    }
+    if (total > 0)
+        total = hgr_emit_eof(out, cap, total);
+    if (needed) *needed = total;
+    if (!out || total > cap) return 0;
+    return total;
+}
+
+int wpu_gfx_apply_hgr_scanlines(uint8_t *dst, const uint8_t *spans,
+                                size_t spans_len) {
+    size_t i = 0;
+
+    if (!dst || (!spans && spans_len != 0u)) return -1;
+    while (i < spans_len) {
+        uint32_t row, boff, slen;
+        if (i + WPU_GFX_SPAN_HDR > spans_len) return -1;
+        row = spans[i] | ((uint32_t)spans[i + 1] << 8);
+        boff = spans[i + 2];
+        slen = spans[i + 3];
+        if (row == WPU_GFX_SPAN_EOF_ROW) {
+            if (boff != 0u || slen != 0u) return -1;
+            if (i + WPU_GFX_SPAN_HDR != spans_len) return -1;
+            return 0;
+        }
+        if (row >= WPU_GFX_HGR_SCANLINES || slen == 0u ||
+            boff > WPU_GFX_HGR_ROW_BYTES ||
+            slen > WPU_GFX_HGR_ROW_BYTES - boff)
+            return -1;
+        if (i + WPU_GFX_SPAN_HDR + slen > spans_len) return -1;
+        memcpy(dst + hgr_scanline_offset(row) + boff,
+               spans + i + WPU_GFX_SPAN_HDR, slen);
+        i += WPU_GFX_SPAN_HDR + slen;
+    }
+    return 0;
+}
+
 void wpu_gfx_invalidate_page(wpu_gfx_ctx_t *ctx, uint8_t page) {
     if (!ctx || page >= WPU_GFX_HGR_PAGES) return;
     memset(ctx->hgr_shadow[page], 0, WPU_GFX_HGR_BYTES);
     ctx->hgr_shadow_valid[page] = 0;
+    if (ctx->pending_valid && ctx->pending_page == page) {
+        ctx->pending_valid = 0;
+        ctx->pending_page = 0;
+        ctx->pending_seq = 0;
+    }
 }
 
 void wpu_gfx_invalidate_all(wpu_gfx_ctx_t *ctx) {
     if (!ctx) return;
     wpu_gfx_invalidate_page(ctx, 0);
     wpu_gfx_invalidate_page(ctx, 1);
+    ctx->pending_valid = 0;
+    ctx->pending_page = 0;
+    ctx->pending_seq = 0;
     ctx->hgr_dst_page = 0;
 }
 
@@ -511,40 +615,79 @@ int wpu_gfx_apply_spans(uint8_t *dst, size_t len, uint32_t row_bytes,
     }
     return 0;
 }
+
+int wpu_gfx_has_pending(const wpu_gfx_ctx_t *ctx) {
+    return ctx != NULL && ctx->pending_valid != 0u;
+}
+
+void wpu_gfx_abort_pending(wpu_gfx_ctx_t *ctx) {
+    uint8_t page;
+    if (!ctx || !ctx->pending_valid) return;
+    page = ctx->pending_page;
+    wpu_gfx_invalidate_page(ctx, page);
+    ctx->pending_valid = 0;
+    ctx->pending_page = 0;
+    ctx->pending_seq = 0;
+}
+
+wpu_gfx_status_t wpu_gfx_commit_pending(wpu_gfx_ctx_t *ctx, uint8_t page,
+                                        uint32_t seq) {
+    if (!ctx || page >= WPU_GFX_HGR_PAGES) return WPU_GFX_ERR_PARAM;
+    if (!ctx->pending_valid) return WPU_GFX_ERR_STALE;
+    if (ctx->pending_page != page) return WPU_GFX_ERR_STALE;
+    if (seq != 0u && seq != ctx->pending_seq) return WPU_GFX_ERR_STALE;
+    memcpy(ctx->hgr_shadow[page], ctx->hgr_cur, WPU_GFX_HGR_BYTES);
+    ctx->hgr_shadow_valid[page] = 1;
+    memcpy(ctx->dlo_prev, ctx->dlo_cur, WPU_GFX_DLORES_BYTES);
+    ctx->frames++;
+    ctx->pending_valid = 0;
+    ctx->pending_page = 0;
+    ctx->pending_seq = 0;
+    return WPU_GFX_OK;
+}
+
 size_t wpu_gfx_flush_page(wpu_gfx_ctx_t *ctx, wpu_gfx_hal_t *hal, uint8_t page,
                           uint8_t *span_out, size_t cap, size_t *needed) {
     size_t n, req = 0;
+    uint32_t next_seq;
     if (!ctx || page >= WPU_GFX_HGR_PAGES) {
         if (needed) *needed = 0;
         return 0;
     }
     wpu_gfx_encode_hgr(ctx, ctx->hgr_cur);
+    /* A new flush supersedes any prior uncommitted batch fail-closed:
+     * invalidate that pending page's shadow before diffing the new one. */
+    if (ctx->pending_valid) {
+        uint8_t old_page = ctx->pending_page;
+        wpu_gfx_invalidate_page(ctx, old_page);
+    }
     if (!ctx->hgr_shadow_valid[page]) {
-        n = emit_full_spans(ctx->hgr_cur, WPU_GFX_HGR_BYTES, 40,
-                            span_out, cap, &req);
+        n = wpu_gfx_diff_hgr_scanlines(ctx->hgr_cur, NULL,
+                                       ctx->span_merge_gap,
+                                       ctx->span_whole_row,
+                                       span_out, cap, &req);
     } else {
-        n = wpu_gfx_diff_spans_gap(ctx->hgr_cur, ctx->hgr_shadow[page],
-                                   WPU_GFX_HGR_BYTES, 40,
-                                   ctx->span_merge_gap,
-                                   ctx->span_whole_row,
-                                   span_out, cap, &req);
+        n = wpu_gfx_diff_hgr_scanlines(ctx->hgr_cur, ctx->hgr_shadow[page],
+                                       ctx->span_merge_gap,
+                                       ctx->span_whole_row,
+                                       span_out, cap, &req);
     }
     wpu_gfx_encode_dlo(ctx, ctx->dlo_cur);
     if (needed) *needed = req;
     if (!n) return 0;
+    next_seq = ctx->seq + 1u;
+    if (next_seq == 0u) next_seq = 1u;
     if (hal && hal->submit) {
-        uint32_t next_seq = ctx->seq + 1u;
         if (hal->submit(hal, span_out, n, next_seq) != WPU_GFX_SUBMIT_OK) {
-            /* BUSY/ERR: batch was not accepted; keep shadow, valid flag,
-             * dlo_prev, seq and frames unchanged so retry re-emits it. */
+            /* BUSY/ERR: batch was not accepted; leave shadow/valid/dlo_prev/
+             * seq/frames/pending unchanged so retry re-emits cleanly. */
             return 0;
         }
-        ctx->seq = next_seq;
     }
-    memcpy(ctx->hgr_shadow[page], ctx->hgr_cur, WPU_GFX_HGR_BYTES);
-    ctx->hgr_shadow_valid[page] = 1;
-    memcpy(ctx->dlo_prev, ctx->dlo_cur, WPU_GFX_DLORES_BYTES);
-    ctx->frames++;
+    ctx->seq = next_seq;
+    ctx->pending_valid = 1;
+    ctx->pending_page = page;
+    ctx->pending_seq = next_seq;
     return n;
 }
 
@@ -556,6 +699,8 @@ size_t wpu_gfx_flush(wpu_gfx_ctx_t *ctx, wpu_gfx_hal_t *hal,
     page = (uint8_t)(ctx->hgr_dst_page & 1u);
     n = wpu_gfx_flush_page(ctx, hal, page, span_out, cap, &req);
     if (needed) *needed = req;
-    if (n > 0 || req == 0) ctx->hgr_dst_page = (uint8_t)(page ^ 1u);
+    /* A2-4305: only advance alternation when a batch was actually staged.
+     * Unchanged frames (n==0 && req==0) and failed flushes never flip. */
+    if (n > 0) ctx->hgr_dst_page = (uint8_t)(page ^ 1u);
     return n;
 }
