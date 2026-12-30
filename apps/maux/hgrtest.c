@@ -11,6 +11,14 @@
  * apps/maux/wozcube.c, wozcube_fpga.h, firmware/wpu-gfx, or any kernel
  * source; WozGL geometry stays on the CPU (WZ_GEOM_CPU, no WPU transport).
  *
+ * A2-4312 CPU-only fast path (torus/cube WozGL frames): each page keeps its
+ * own 4-byte woz_hgr_bbox_t; frame N clears only the N-2 dirty box on that
+ * page (cold pages use woz_hgr_clear_visible_fast) and edges draw through
+ * the incremental woz_hgr_line_fast() with bit-identical pixels.  The
+ * per-frame visible checksum is computed only when --verify is requested
+ * (without --verify the frame/DONE sum is 0 and --verify output/checksums
+ * are unchanged).
+ *
  * Safety: without --buffer the HGR capability probe must succeed (kernel
  * marker hgr_profile=1 on 65C02, or explicit offline WOZ_HGR_PROFILE1=1
  * on HOST).  Otherwise exit 3 with EOPNOTSUPP before any page/softswitch
@@ -35,6 +43,7 @@
 
 #include "cli_help.h"
 #include "woz_hgr.h"
+#include "woz_hgr_fast.h"
 #include "wozgl.h"
 
 enum {
@@ -77,6 +86,8 @@ static uint8_t g_hgr_active;
 static uint8_t g_hgr_current_page;
 static uint8_t *g_hgr_target_page;
 static uint8_t g_hgr_target_num;
+static woz_hgr_bbox_t g_hgr_bbox[2];
+static uint8_t g_hgr_bbox_valid[2];
 static wz_mesh_t g_hgr_mesh_handle;
 static uint8_t g_hgr_wz_open;
 
@@ -220,6 +231,10 @@ static int hgrtest_enter_display(const woz_hgr_caps_t *caps,
         g_hgr_active = 0u;
         return -WOZ_HGR_EINVAL;
     }
+    woz_hgr_bbox_reset(&g_hgr_bbox[0]);
+    woz_hgr_bbox_reset(&g_hgr_bbox[1]);
+    g_hgr_bbox_valid[0] = 0u;
+    g_hgr_bbox_valid[1] = 0u;
 #if !defined(__mos__)
     woz_hgr_hole_init(p1, 0u);
     woz_hgr_hole_init(p2, 0u);
@@ -322,10 +337,25 @@ static int hgrtest_hgr_init(void)
     return 0;
 }
 
+static uint8_t hgrtest_target_idx(void)
+{
+    return (uint8_t)(g_hgr_target_num - 1u);
+}
+
 static void hgrtest_hgr_begin(void)
 {
-    if (g_hgr_target_page)
-        woz_hgr_clear_page(g_hgr_target_page);
+    uint8_t idx;
+
+    if (!g_hgr_target_page)
+        return;
+    idx = hgrtest_target_idx();
+    if (g_hgr_bbox_valid[idx]) {
+        woz_hgr_clear_bbox(g_hgr_target_page, &g_hgr_bbox[idx]);
+    } else {
+        woz_hgr_clear_visible_fast(g_hgr_target_page);
+        g_hgr_bbox_valid[idx] = 1u;
+    }
+    woz_hgr_bbox_reset(&g_hgr_bbox[idx]);
 }
 
 static void hgrtest_hgr_draw_edge(int16_t x0, int16_t y0, int16_t x1,
@@ -333,14 +363,18 @@ static void hgrtest_hgr_draw_edge(int16_t x0, int16_t y0, int16_t x1,
 {
     (void)depth;
     if (g_hgr_target_page)
-        woz_hgr_line(g_hgr_target_page, (int)x0, (int)y0, (int)x1, (int)y1);
+        woz_hgr_line_fast(g_hgr_target_page, (int)x0, (int)y0, (int)x1,
+                          (int)y1, &g_hgr_bbox[hgrtest_target_idx()]);
 }
 
 static void hgrtest_hgr_draw_vertex(int16_t x, int16_t y, uint8_t depth)
 {
     (void)depth;
-    if (g_hgr_target_page)
+    if (g_hgr_target_page) {
         woz_hgr_plot(g_hgr_target_page, (int)x, (int)y);
+        woz_hgr_bbox_add_point(&g_hgr_bbox[hgrtest_target_idx()], (int)x,
+                               (int)y);
+    }
 }
 
 static void hgrtest_hgr_set_hud(const char *text)
@@ -463,6 +497,8 @@ static int hgrtest_render_frame(const hgrtest_opts_t *o, uint16_t frame,
     if (o->mode == HGRTEST_MODE_PATTERN) {
         woz_hgr_clear_page(page);
         hgrtest_pattern_draw(page, target);
+        g_hgr_bbox_valid[target - 1u] = 0u;
+        woz_hgr_bbox_reset(&g_hgr_bbox[target - 1u]);
     } else {
         hgrtest_wzgl_pose(st->ax, st->ay, st->az);
         rc = hgrtest_wzgl_draw();
@@ -474,7 +510,7 @@ static int hgrtest_render_frame(const hgrtest_opts_t *o, uint16_t frame,
         return rc;
     g_hgr_current_page = target;
     if (sum_out)
-        *sum_out = hgrtest_checksum_visible(page);
+        *sum_out = o->verify ? hgrtest_checksum_visible(page) : 0u;
     return 0;
 }
 
