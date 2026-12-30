@@ -11,7 +11,8 @@
 #          are set-user-ID root,
 #          login, chpasswd, adduser, deluser, bye, shutdown, mount, umount
 #          and fsck are root's alone (A2-893, A2-1070)
-#   /usr   the release manual pages
+#   /usr   the release manual pages and license/attribution docs
+#          (/usr/share/doc/wozix, with LICENSES/ and upstream/)
 # It boots to /bin/msh. Needs os/maux/build.sh patched to have run.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -75,6 +76,139 @@ check_required_callers() {  # $1 = populated tools dir, $2 = build bin dir
     return 0
 }
 # --- end required-caller check ---
+# --- os-image license staging (A2-4392) ---
+# Minix v2 NameLen is 30 bytes (cmd/a2minix/minix.go NameLen; mkfs -n 30).
+OS_DOC_NAMELEN=30
+
+# Deterministic crisp image basename <= Minix v2 NameLen. Names that fit are
+# preserved; longer LICENSES basenames keep a readable stem plus an 8-hex
+# hash suffix derived from the original basename (so staging is stable).
+minix_doc_name() {
+    local name=$1 ext= stem hash keep
+    if [ "${#name}" -le "$OS_DOC_NAMELEN" ]; then
+        printf '%s' "$name"
+        return 0
+    fi
+    case "$name" in
+        *.txt) ext=.txt; stem=${name%.txt} ;;
+        *) stem=$name ;;
+    esac
+    hash=$(printf '%s' "$name" | sha256sum | cut -c1-8)
+    keep=$((OS_DOC_NAMELEN - ${#ext} - 9))
+    printf '%s_%s%s' "${stem:0:$keep}" "$hash" "$ext"
+}
+
+# stage_os_image_licenses ROOT DEST [EPOCH]
+# Stage deterministic license/attribution files under DEST (host staging tree
+# for /usr/share/doc/wozix). Missing optional files are skipped; EPOCH (or
+# SOURCE_DATE_EPOCH, default 0 matching a2minix's deterministic default) sets
+# the mtime. All files are 0644 and dirs 0755; source order is LC_ALL=C sorted.
+stage_os_image_licenses() {
+    local root=$1 dest=$2 epoch=${3:-${SOURCE_DATE_EPOCH:-0}}
+    local src base name dst count rel src_rel
+    case "$epoch" in
+        ''|*[!0-9]*)
+            echo "workstation: license staging epoch must be a non-negative integer (got '$epoch')" >&2
+            return 2 ;;
+    esac
+    if [ "${#epoch}" -gt 10 ] || [ "$((10#$epoch))" -gt 4294967295 ]; then
+        echo "workstation: license staging epoch out of 32-bit range (got '$epoch')" >&2
+        return 2
+    fi
+    epoch=$((10#$epoch))
+    mkdir -p "$dest"
+    chmod 0755 "$dest"
+
+    # Root project license/notices (future public layout); optional here.
+    for src in "$root/LICENSE" "$root/THIRD_PARTY_NOTICES.md"; do
+        [ -f "$src" ] || continue
+        base=${src##*/}
+        name=$(minix_doc_name "$base")
+        [ "${#name}" -le "$OS_DOC_NAMELEN" ] || {
+            echo "workstation: license image name too long: '$name'" >&2; return 2; }
+        dst="$dest/$name"
+        cp -f "$src" "$dst"
+        chmod 0644 "$dst"
+        touch -d "@$epoch" "$dst"
+    done
+
+    # Root LICENSES/*.txt and LICENSES/upstream/*.txt, flattened into
+    # LICENSES/ in LC_ALL=C sorted order (names >30 bytes get a crisp hash).
+    if [ -d "$root/LICENSES" ]; then
+        while IFS= read -r src; do
+            [ -n "$src" ] || continue
+            base=${src##*/}
+            name=$(minix_doc_name "$base")
+            dst="$dest/LICENSES/$name"
+            mkdir -p "$dest/LICENSES"
+            [ ! -e "$dst" ] || {
+                echo "workstation: duplicate license image name: '$name'" >&2; return 1; }
+            cp -f "$src" "$dst"
+            chmod 0644 "$dst"
+            touch -d "@$epoch" "$dst"
+        done < <(find "$root/LICENSES" -maxdepth 1 -type f -name '*.txt' -print | LC_ALL=C sort)
+        if [ -d "$root/LICENSES/upstream" ]; then
+            while IFS= read -r src; do
+                [ -n "$src" ] || continue
+                base=${src##*/}
+                name=$(minix_doc_name "$base")
+                dst="$dest/LICENSES/$name"
+                if [ -e "$dst" ]; then
+                    name=$(minix_doc_name "up-$base")
+                    dst="$dest/LICENSES/$name"
+                    [ ! -e "$dst" ] || {
+                        echo "workstation: duplicate upstream license image name: '$name'" >&2; return 1; }
+                fi
+                mkdir -p "$dest/LICENSES"
+                cp -f "$src" "$dst"
+                chmod 0644 "$dst"
+                touch -d "@$epoch" "$dst"
+            done < <(find "$root/LICENSES/upstream" -maxdepth 1 -type f -name '*.txt' -print | LC_ALL=C sort)
+        fi
+    fi
+
+    # Always stage pinned upstream license/attribution copies available in a
+    # private checkout too, even before top-level LICENSE/NOTICES land.
+    for src_rel in \
+        third_party/src/sbase/LICENSE:sbase-LICENSE \
+        third_party/src/maux/LICENSE:maux-LICENSE \
+        third_party/src/maux/docs/man/CALDERA-LICENSE:maux-CALDERA-LICENSE \
+        third_party/src/maux/docs/man/BSD-LICENSE:maux-BSD-LICENSE \
+        ports/sbase/README.md:sbase-README.md \
+        third_party/decoders/lzsa/LICENSE:lzsa-LICENSE \
+        third_party/decoders/zx02/LICENSE:zx02-LICENSE
+    do
+        rel=${src_rel%%:*}
+        base=${src_rel#*:}
+        src="$root/$rel"
+        [ -f "$src" ] || continue
+        name=$(minix_doc_name "$base")
+        dst="$dest/upstream/$name"
+        mkdir -p "$dest/upstream"
+        [ ! -e "$dst" ] || {
+            echo "workstation: duplicate upstream attribution image name: '$name'" >&2; return 1; }
+        cp -f "$src" "$dst"
+        chmod 0644 "$dst"
+        touch -d "@$epoch" "$dst"
+    done
+
+    # A2-4393: required verbatim Caldera and Berkeley manual-page
+    # acknowledgements, always present in both private and public images.
+    dst="$dest/ACKNOWLEDGEMENTS.txt"
+    printf '%s\n%s\n' \
+        'This product includes software developed or owned by Caldera International, Inc.' \
+        'This product includes software developed by the University of California, Berkeley and its contributors.' \
+        >"$dst"
+    chmod 0644 "$dst"
+    touch -d "@$epoch" "$dst"
+
+    # Normalize staged dirs and count everything for a deterministic build log.
+    find "$dest" -type d -exec chmod 0755 {} +
+    find "$dest" -type d -exec touch -d "@$epoch" {} +
+    count=$(find "$dest" -type f | wc -l)
+    echo "  os-image license docs staged: $count file(s) in /usr/share/doc/wozix"
+}
+# --- end os-image license staging (A2-4392) ---
 export PYTHONDONTWRITEBYTECODE=1
 export GOFLAGS="${GOFLAGS:--buildvcs=false}"
 
@@ -105,6 +239,16 @@ NATIVE_TEXT_TOOLS="nl expand unexpand grep tsort"
 W="$ROOT/build/workstation"
 rm -rf "$W"
 mkdir -p "$W/tools" "$W/etc" "$ROOT/build/disks"
+# A2-4392: deterministic image license docs mtime (SOURCE_DATE_EPOCH; 0 when
+# unset, matching a2minix's deterministic default).
+OS_DOC_MTIME="${SOURCE_DATE_EPOCH:-0}"
+case "$OS_DOC_MTIME" in
+    ''|*[!0-9]*) echo "build-direct-workstation: bad SOURCE_DATE_EPOCH" >&2; exit 1 ;;
+esac
+if [ "${#OS_DOC_MTIME}" -gt 10 ] || [ "$((10#$OS_DOC_MTIME))" -gt 4294967295 ]; then
+    echo "build-direct-workstation: bad SOURCE_DATE_EPOCH" >&2; exit 1
+fi
+OS_DOC_MTIME=$((10#$OS_DOC_MTIME))
 
 echo "== $(echo $TOOLS $CLASSIC | wc -w) tools, -j$(stage_jobs) =="
 stage_make_tools $TOOLS $CLASSIC >"$W/tools.log" 2>&1 || {
@@ -154,7 +298,7 @@ stage_make tools/a2netgw "$ROOT/build/tools/a2slipd" >>"$W/tools.log" 2>&1 ||
 
 # plain text: the lab tools and msh read it as it is
 cp etc/hosts etc/hostname etc/inetd.conf etc/route.conf etc/resolv.conf etc/profile "$W/etc/"
-# A2-1814: /etc/profile sets the interactive PS1 ("a2e0$ ") read by the
+# A2-1814: /etc/profile sets the interactive PS1 read by the
 # /bin/msh wrapper; staged here like the other plain-text /etc files.
 # A2-1637: /etc/timezone is written below from the rc.conf TZ= value, so
 # the key and the runtime file cannot drift at build time.
@@ -417,6 +561,9 @@ data = open(sys.argv[1], 'rb').read()
 open(sys.argv[1], 'wb').write(bytes(0x8D if c == 10 else c | 0x80 for c in data))
 PY
 
+# A2-4392: deterministic license/attribution staging tree for /usr/share/doc/wozix.
+stage_os_image_licenses "$ROOT" "$W/usr/share/doc/wozix" "$OS_DOC_MTIME"
+
 # A2-929: the boot-time micro-drivers, in /lib/drv
 scripts/build-direct-drivers.sh "$W/drv" >"$W/drv.log"
 args=(--out "$OUT" --tools "$W/tools" --etc "$W/etc" --drv "$W/drv" --usr
@@ -429,6 +576,9 @@ scripts/build-direct-minix-image.sh "${args[@]}"
 # nothing drifts and no extra zone is spent): halt -> shutdown, reboot -> bye.
 # Made before the modes below: the inode is root's 0700 under both names.
 A2M="$ROOT/build/tools/a2minix"
+# A2-4392: populate the staged license/attribution docs into the volume;
+# populate writes deterministic uid 0, 0644 files and SOURCE_DATE_EPOCH mtime.
+"$A2M" populate "$OUT" "$W/usr" --dest /usr --mode 0644 --uid 0 --mtime "$OS_DOC_MTIME" >/dev/null
 "$A2M" ln "$OUT" /bin/shutdown /bin/halt
 "$A2M" ln "$OUT" /bin/bye /bin/reboot
 "$A2M" ls -l "$OUT" /bin | grep -E ' (halt|reboot)$'
