@@ -301,7 +301,7 @@ uint8_t wpu_gfx_slot1_valid_args(uint8_t op, const uint8_t *payload,
         if (len != 4u)
             return WPU_S1F_GFX_ERR_LENGTH;
         if (payload[0] > 1u || payload[1] > WPU_GFX_SPAN_GAP_MAX ||
-            payload[2] > 1u || payload[3] != 0u)
+            payload[2] > 1u || payload[3] > WPU_GFX_WIRE_PG)
             return WPU_S1F_GFX_ERR_PARAM;
         return WPU_S1F_ERR_OK;
     case WPU_S1F_OP_GFX_INVALIDATE:
@@ -348,7 +348,8 @@ static void gfx_fill_info(uint8_t out[WPU_GFX_INFO_BYTES])
         (uint8_t)(WPU_GFX_INFO_FLAG_HGR | WPU_GFX_INFO_FLAG_DUAL_N2 |
                   WPU_GFX_INFO_FLAG_ZBUF16 |
                   WPU_GFX_INFO_FLAG_GAP4_DEFAULT | WPU_GFX_INFO_FLAG_MAZE |
-                  WPU_GFX_INFO_FLAG_CUSTOM_MESH);
+                  WPU_GFX_INFO_FLAG_CUSTOM_MESH |
+                  WPU_GFX_INFO_FLAG_PG_STREAM);
     gfx_wr16(out + WPU_GFX_INFO_OFF_MAX_SLOTS, (uint16_t)WPU_GFX_MAX_SLOTS);
     gfx_wr16(out + WPU_GFX_INFO_OFF_MAX_VERTS,
              (uint16_t)WPU_GFX_MAX_MESH_VERTS);
@@ -446,6 +447,7 @@ static uint8_t gfx_exec_flush(const uint8_t *payload,
     uint8_t page = payload[0];
     uint8_t gap = payload[1];
     int whole_row = payload[2] != 0u;
+    uint8_t wire_mode = payload[3];
     wpu_gfx_status_t st;
     size_t needed = 0u;
     size_t n;
@@ -456,9 +458,9 @@ static uint8_t gfx_exec_flush(const uint8_t *payload,
     s_gfx.submit_failed = 0u;
     s_gfx.last_seq = 0u;
     s_gfx.submit_len = 0u;
-    n = wpu_gfx_flush_page(&wpu_gfx_arena, &s_gfx.hal, page,
-                           wpu_gfx_slot1_out, WPU_GFX_SLOT1_OUT_MAX,
-                           &needed);
+    n = wpu_gfx_flush_page_mode(&wpu_gfx_arena, &s_gfx.hal, page,
+                                wire_mode, wpu_gfx_slot1_out,
+                                WPU_GFX_SLOT1_OUT_MAX, &needed);
     if (n == 0u) {
         if (needed > WPU_GFX_SLOT1_OUT_MAX) {
             reply->result = (uint32_t)needed;

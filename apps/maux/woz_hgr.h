@@ -69,6 +69,19 @@
  *   row mutation.  Screen holes and bytes outside each span are untouched.
  *   bit7 is KEEP/SET/CLEAR.
  *
+ * Page-grouped PG stream (A2-4318 frozen contract, wire_mode=1 control is
+ * the V1 span format above): 1-byte group header with bit7=EOF (0x80
+ * canonical sentinel, stops decoding cleanly), bit6 bank (HGR rejects 1),
+ * bit5 reserved (rejects 1), bits0-4 page_idx (0..31 -> 256 B page); ops
+ * until 0x00 end-group: cmd 0x01..0x18 = RUN k (y_start + k visible
+ * payload bytes, k <= 24), cmd 0x81..0x90 = PAIRS n (n <= 16 (y,value)
+ * pairs). RUN/PAIRS reject screen-hole offsets ((y & 0x7F) >= 0x78) and
+ * page wrap/overflow with -WOZ_HGR_EINVAL and write no partial op;
+ * truncated ops/missing EOF return -WOZ_HGR_EIO; invalid cmd/bit6/bit5
+ * return -WOZ_HGR_EINVAL. woz_hgr_blit_pg() consumes a callback stream and
+ * woz_hgr_blit_pg_ram() a complete RAM stream; both return the number of
+ * RUN/PAIRS ops applied (>= 0) or a negative error.
+ *
  * Userland page buffers / presentation decoupling (A2-4288):
  *   On Wozix, userland executes in its own RamWorks aux bank with
  *   RAMRDON/RAMWRTON=1; $2000-$5FFF in that bank is userland code/data/heap,
@@ -120,6 +133,8 @@
 #define WOZ_HGR_PIXELS_X   280u
 #define WOZ_HGR_SPAN_HDR   4u
 #define WOZ_HGR_SPAN_MAX   255u
+#define WOZ_HGR_PG_MAX_RUN   24u
+#define WOZ_HGR_PG_MAX_PAIRS 16u
 
 #define WOZ_HGR_PAGE1_ADDR 0x2000u
 #define WOZ_HGR_PAGE2_ADDR 0x4000u
@@ -642,6 +657,128 @@ WOZ_HGR_INLINE int woz_hgr_blit_spans_ram(uint8_t *page, const uint8_t *stream,
     src.len = len;
     src.pos = 0u;
     n = woz_hgr_blit_spans(page, woz_hgr_ram_getc, &src, bit7);
+    if (used)
+        *used = src.pos;
+    return n;
+}
+
+/* ---- A2-4318 frozen PG page-grouped RUN+PAIRS decoder ---- */
+
+WOZ_HGR_INLINE uint8_t woz_hgr_pg_bit7(uint8_t v, uint8_t bit7)
+{
+    if (bit7 == WOZ_HGR_BIT7_SET)
+        v = (uint8_t)(v | 0x80u);
+    else if (bit7 == WOZ_HGR_BIT7_CLEAR)
+        v = (uint8_t)(v & 0x7Fu);
+    return v;
+}
+
+/* Consume a PG stream from getc() until the bit7 EOF sentinel (0x80).
+ * Returns RUN/PAIRS op count (>= 0) or -WOZ_HGR_EINVAL/-WOZ_HGR_EIO.
+ * Every op is fully read/validated before any write (screen holes and
+ * truncation never partially mutate a page). */
+WOZ_HGR_NOINLINE int woz_hgr_blit_pg(uint8_t *page, woz_hgr_getc_t getc,
+                                     void *ctx, uint8_t bit7)
+{
+    int nops = 0;
+
+    if (!page || !getc)
+        return -WOZ_HGR_EINVAL;
+    if (bit7 != WOZ_HGR_BIT7_KEEP && bit7 != WOZ_HGR_BIT7_SET &&
+        bit7 != WOZ_HGR_BIT7_CLEAR)
+        return -WOZ_HGR_EINVAL;
+    for (;;) {
+        int h = getc(ctx);
+        uint8_t hdr, cmd;
+        size_t base;
+
+        if (h < 0)
+            return -WOZ_HGR_EIO;
+        hdr = (uint8_t)h;
+        if (hdr & 0x80u)
+            return nops; /* end-of-frame sentinel, stops cleanly */
+        if (hdr & 0x60u)
+            return -WOZ_HGR_EINVAL; /* bank bit6 / reserved bit5 */
+        base = (size_t)(hdr & 0x1Fu) * 256u;
+        for (;;) {
+            int c = getc(ctx);
+            uint8_t buf[WOZ_HGR_PG_MAX_PAIRS * 2u];
+            uint8_t cbyte;
+            uint32_t n, t;
+
+            if (c < 0)
+                return -WOZ_HGR_EIO; /* truncated EOF / group */
+            cmd = (uint8_t)c;
+            if (cmd == 0x00u)
+                break; /* end group; next byte is next header/0x80 */
+            if (cmd >= 0x01u && cmd <= WOZ_HGR_PG_MAX_RUN) {
+                uint32_t k = cmd, y, yy;
+                int yb = getc(ctx);
+
+                if (yb < 0)
+                    return -WOZ_HGR_EIO;
+                y = (uint8_t)yb;
+                if (y + k > 256u || base + y + k > WOZ_HGR_BYTES)
+                    return -WOZ_HGR_EINVAL;
+                for (t = 0u; t < k; ++t)
+                    if (((y + t) & 0x7Fu) >= WOZ_HGR_HOLE_BASE)
+                        return -WOZ_HGR_EINVAL; /* screen-hole write */
+                for (t = 0u; t < k; ++t) {
+                    int pb = getc(ctx);
+                    if (pb < 0)
+                        return -WOZ_HGR_EIO;
+                    buf[t] = (uint8_t)pb;
+                }
+                for (t = 0u; t < k; ++t) {
+                    yy = y + t;
+                    page[base + yy] = woz_hgr_pg_bit7(buf[t], bit7);
+                }
+                ++nops;
+            } else if (cmd >= 0x81u &&
+                       cmd <= (uint8_t)(0x80u | WOZ_HGR_PG_MAX_PAIRS)) {
+                n = cmd & 0x7Fu;
+                for (t = 0u; t < n * 2u; ++t) {
+                    int pb = getc(ctx);
+                    if (pb < 0)
+                        return -WOZ_HGR_EIO;
+                    buf[t] = (uint8_t)pb;
+                }
+                for (t = 0u; t < n; ++t) {
+                    uint32_t y = buf[t * 2u];
+                    if ((y & 0x7Fu) >= WOZ_HGR_HOLE_BASE ||
+                        base + y >= WOZ_HGR_BYTES)
+                        return -WOZ_HGR_EINVAL; /* screen-hole write */
+                }
+                for (t = 0u; t < n; ++t) {
+                    uint32_t y = buf[t * 2u];
+                    cbyte = woz_hgr_pg_bit7(buf[t * 2u + 1u], bit7);
+                    page[base + y] = cbyte;
+                }
+                ++nops;
+            } else {
+                return -WOZ_HGR_EINVAL; /* invalid PG opcode */
+            }
+        }
+    }
+}
+
+/* Apply a complete RAM PG stream; *used (optional) receives bytes consumed
+ * (on success == len for canonical streams). Returns ops or negative error. */
+WOZ_HGR_INLINE int woz_hgr_blit_pg_ram(uint8_t *page, const uint8_t *stream,
+                                       size_t len, uint8_t bit7,
+                                       size_t *used)
+{
+    woz_hgr_ram_src_t src;
+    int n;
+
+    if (used)
+        *used = 0;
+    if (!page || (len != 0u && !stream))
+        return -WOZ_HGR_EINVAL;
+    src.p = stream;
+    src.len = len;
+    src.pos = 0u;
+    n = woz_hgr_blit_pg(page, woz_hgr_ram_getc, &src, bit7);
     if (used)
         *used = src.pos;
     return n;

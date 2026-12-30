@@ -63,7 +63,7 @@
  *                       12 u16 hgr_bytes (8192)
  *                       14 u8 hgr_pages (2), 15 u8 span_gap_default (4)
  *                       16 u8 span_whole_row_default (0)
- *                       17 u8 flags (HGR|DUAL_N2|ZBUF16|GAP4|MAZE|CUSTOM)
+ *                       17 u8 flags (HGR|DUAL_N2|ZBUF16|GAP4|MAZE|CUSTOM|PG_STREAM)
  *                       18 u16 max_slots (16)
  *                       20 u16 max_mesh_verts (64)
  *                       22 u16 max_mesh_tris (128)
@@ -92,12 +92,15 @@
  *                     [8] ax, [9] ay, [10] az, [11] base_color (0..15),
  *                     [12] mode (bit0=Bayer dither, bits1..7=0),
  *                     [13] reserved=0. RESULT=0.
- *   GFX_FLUSH_HGR     len 4: [0] page (0|1), [1] merge_gap (0..6),
- *                     [2] whole_row (0|1), [3] reserved=0.
- *                     Sets the core span mode, flushes `page` via
- *                     wpu_gfx_flush_page() (canonical scanlines + EOF),
- *                     publishes wire bytes to the RX FIFO, RESULT=wire
- *                     bytes (0 if no change). Does not commit the shadow.
+ *   GFX_FLUSH_HGR     len 4: [0] page (0|1), [1] merge_gap (0..6,
+ *                     V1 mode only), [2] whole_row (0|1, V1 mode only),
+ *                     [3] wire_mode: 0=V1 scanline literal (control),
+ *                     1=PG page-grouped RUN+PAIRS (PG_STREAM flag);
+ *                     >=2 -> ERR_PARAM. Sets the core span mode, flushes
+ *                     `page` via wpu_gfx_flush_page_mode() (V1 or PG +
+ *                     EOF), publishes wire bytes to the RX FIFO,
+ *                     RESULT=wire bytes (0 if no change). Does not
+ *                     commit the shadow.
  *   GFX_INVALIDATE    len 1: [0] scope 0=Page 1, 1=Page 2, 2=all pages.
  *                     Next flush to each invalidated page emits a full
  *                     8,452 B resync. RESULT=0.
@@ -161,6 +164,7 @@
 #define WPU_GFX_INFO_FLAG_GAP4_DEFAULT 0x08u
 #define WPU_GFX_INFO_FLAG_MAZE         0x10u
 #define WPU_GFX_INFO_FLAG_CUSTOM_MESH  0x20u
+#define WPU_GFX_INFO_FLAG_PG_STREAM    0x40u /* A2-4318 wire_mode=1 PG */
 
 #define WPU_GFX_MESH_CUBE    0u
 #define WPU_GFX_MESH_ICOSA   1u

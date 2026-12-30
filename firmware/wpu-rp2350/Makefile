@@ -91,6 +91,10 @@ SLOT1_GFX_TEST_CFLAGS = -I$(INCDIR) -I. -I$(GFX_DIR)/include -I$(RT_DIR)/include
 SLOT1_GFX_B0_TEST_SRC = tests/test_wpu_a2pico2_slot1_gfx_b0.c
 SLOT1_GFX_B0_TEST_CFLAGS = $(SLOT1_GFX_TEST_CFLAGS) -I../../apps/maux -I../../sdk/maux/include
 SLOT1_GFX_B0_TEST_DEPS = $(SLOT1_GFX_B0_TEST_SRC) $(SRCDIR)/wpu_a2pico2_slot1_fast.c $(SLOT1_GFX_BRIDGE_SRC) $(GFX_SRC) $(INCDIR)/wpu_a2pico2_slot1_fast.h $(INCDIR)/wpu_a2pico2_slot1_gfx.h ../../apps/maux/woz_hgr.h
+# A2-4318: frozen PG stream (wire_mode=1) closed-loop/fault host suite.
+SLOT1_GFX_PG_TEST_SRC = tests/test_wpu_a2pico2_slot1_gfx_pg.c
+SLOT1_GFX_PG_TEST_CFLAGS = $(SLOT1_GFX_TEST_CFLAGS) -I../../apps/maux -I../../sdk/maux/include
+SLOT1_GFX_PG_TEST_DEPS = $(SLOT1_GFX_PG_TEST_SRC) $(SRCDIR)/wpu_a2pico2_slot1_fast.c $(SLOT1_GFX_BRIDGE_SRC) $(GFX_SRC) $(INCDIR)/wpu_a2pico2_slot1_fast.h $(INCDIR)/wpu_a2pico2_slot1_gfx.h ../../apps/maux/woz_hgr.h
 # The shared wpu-gfx core is C99 (its Makefile uses -std=c99 without
 # -pedantic); build it as a separate object so RP2350 host files keep the
 # strict C11 -pedantic warning set without touching the merged core.
@@ -193,7 +197,7 @@ CROSS_FIRMWARE_SRCS = $(SRCS) $(NET_SRCS) $(SRCDIR)/wpu_trace_svc.c wpu_mmio.c \
 PROF_SRC = wpu_mmio.c wpu_predict.c test/test_wpu_profile.c
 PROF_HDRS = ../../sdk/maux/include/wpu_profile.h wpu_mmio.h
 
-.PHONY: all test test-plain test-sanitize test-asan pico pico-slot1 pico-slot1-armed pico-slot1-exec pico-slot1-selftest pico-check crosscheck cdc-sim slot1-bench slot1-gfx-test slot1-gfx-b0-test clean
+.PHONY: all test test-plain test-sanitize test-asan pico pico-slot1 pico-slot1-armed pico-slot1-exec pico-slot1-selftest pico-check crosscheck cdc-sim slot1-bench slot1-gfx-test slot1-gfx-b0-test slot1-gfx-pg-test clean
 
 all: $(LIB) $(NET_LIB) $(TRACE_OBJ)
 
@@ -279,7 +283,7 @@ $(BUILD)/host_trace_device: $(HARNESS_SRC) $(SRCS) $(TRACE_LIB_SRC) \
 
 test-plain: $(SRCS) $(TEST_SRC) $(HDRS) $(PROF_SRC) $(PROF_HDRS) \
     $(WORKLOAD_IMGS) $(VENDOR_TRACE_OBJ) $(BUILD)/host_trace_device $(SLOT1_VENDOR_PLAIN_OBJ) \
-    $(CDC_HDRS) $(NET_SRCS) $(GPIO_SAFE_SRC) $(SPARE_SRC) $(SLOT1_SRC) $(SLOT1_FW_SRC) $(SLOT1_FW_ARMED_SRC) $(SLOT1_FW_DEPS) $(NET_TEST_SRC) $(IND_TEST_SRC) $(RES_TEST_SRC) $(SLOT1_FAST_SRC) $(SLOT1_GFX_TEST_DEPS) $(SLOT1_GFX_B0_TEST_DEPS) $(GFX_HOST_PLAIN_OBJ) $(SLOT1_ROM_SRC) \
+    $(CDC_HDRS) $(NET_SRCS) $(GPIO_SAFE_SRC) $(SPARE_SRC) $(SLOT1_SRC) $(SLOT1_FW_SRC) $(SLOT1_FW_ARMED_SRC) $(SLOT1_FW_DEPS) $(NET_TEST_SRC) $(IND_TEST_SRC) $(RES_TEST_SRC) $(SLOT1_FAST_SRC) $(SLOT1_GFX_TEST_DEPS) $(SLOT1_GFX_B0_TEST_DEPS) $(SLOT1_GFX_PG_TEST_DEPS) $(GFX_HOST_PLAIN_OBJ) $(SLOT1_ROM_SRC) \
     $(SLOT1_BENCH_BIN) $(SLOT1_SIM_BIN) $(SLOT1_BENCH_TEST) \
     $(SLOT1_STREAM_BIN) $(SLOT1_STREAM_TEST) | $(BUILD)
 	@echo "== wpu host tests (plain) =="
@@ -349,6 +353,10 @@ test-plain: $(SRCS) $(TEST_SRC) $(HDRS) $(PROF_SRC) $(PROF_HDRS) \
 	$(CC) $(CFLAGS) $(SLOT1_GFX_B0_TEST_CFLAGS) $(SRCDIR)/wpu_a2pico2_slot1_fast.c $(SLOT1_GFX_BRIDGE_SRC) $(GFX_HOST_PLAIN_OBJ) $(SLOT1_GFX_B0_TEST_SRC) \
 	    -o $(BUILD)/test_wpu_a2pico2_slot1_gfx_b0_plain
 	$(BUILD)/test_wpu_a2pico2_slot1_gfx_b0_plain
+	@echo "== Slot-1 A2Pico2 GFX PG closed-loop/fault tests (plain) =="
+	$(CC) $(CFLAGS) $(SLOT1_GFX_PG_TEST_CFLAGS) $(SRCDIR)/wpu_a2pico2_slot1_fast.c $(SLOT1_GFX_BRIDGE_SRC) $(GFX_HOST_PLAIN_OBJ) $(SLOT1_GFX_PG_TEST_SRC) \
+	    -o $(BUILD)/test_wpu_a2pico2_slot1_gfx_pg_plain
+	$(BUILD)/test_wpu_a2pico2_slot1_gfx_pg_plain
 	@echo "== Slot-1 WPU offload bench + fallback differential tests (plain) =="
 	python3 $(SLOT1_BENCH_TEST) --bin $(SLOT1_BENCH_BIN) --lbl $(SLOT1_BENCH_LBL) \
 	    --sim $(SLOT1_SIM_BIN) --work $(BUILD)/slot1-bench-test \
@@ -368,7 +376,7 @@ test-asan: test-sanitize
 test-sanitize: $(SRCS) $(TEST_SRC) $(HDRS) $(PROF_SRC) $(PROF_HDRS) \
     $(WORKLOAD_IMGS) $(VENDOR_TRACE_ASAN_OBJ) $(SLOT1_VENDOR_SAN_OBJ) $(CDC_HDRS) $(NET_SRCS) \
     $(GPIO_SAFE_SRC) $(SPARE_SRC) $(SLOT1_SRC) $(SLOT1_FW_SRC) $(SLOT1_FW_ARMED_SRC) $(SLOT1_FW_DEPS) \
-    $(NET_TEST_SRC) $(IND_TEST_SRC) $(RES_TEST_SRC) $(SLOT1_FAST_SRC) $(SLOT1_GFX_TEST_DEPS) $(SLOT1_GFX_B0_TEST_DEPS) $(GFX_HOST_SAN_OBJ) $(SLOT1_ROM_SRC) $(SLOT1_BENCH_BIN) $(SLOT1_BENCH_TEST) $(SLOT1_STREAM_BIN) $(SLOT1_STREAM_TEST) | $(BUILD)
+    $(NET_TEST_SRC) $(IND_TEST_SRC) $(RES_TEST_SRC) $(SLOT1_FAST_SRC) $(SLOT1_GFX_TEST_DEPS) $(SLOT1_GFX_B0_TEST_DEPS) $(SLOT1_GFX_PG_TEST_DEPS) $(GFX_HOST_SAN_OBJ) $(SLOT1_ROM_SRC) $(SLOT1_BENCH_BIN) $(SLOT1_BENCH_TEST) $(SLOT1_STREAM_BIN) $(SLOT1_STREAM_TEST) | $(BUILD)
 	@echo "== wpu host tests (asan+ubsan; skipped if unsupported) =="
 	@if printf 'int main(void){return 0;}\n' > $(BUILD)/san_probe.c && \
 	    $(CC) -fsanitize=address,undefined $(BUILD)/san_probe.c \
@@ -450,6 +458,11 @@ test-sanitize: $(SRCS) $(TEST_SRC) $(HDRS) $(PROF_SRC) $(PROF_HDRS) \
 	        -o $(BUILD)/test_wpu_a2pico2_slot1_gfx_b0_san && \
 	    ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 \
 	        $(BUILD)/test_wpu_a2pico2_slot1_gfx_b0_san && \
+	    $(CC) $(CFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all \
+	        $(SLOT1_GFX_PG_TEST_CFLAGS) $(SRCDIR)/wpu_a2pico2_slot1_fast.c $(SLOT1_GFX_BRIDGE_SRC) $(GFX_HOST_SAN_OBJ) $(SLOT1_GFX_PG_TEST_SRC) \
+	        -o $(BUILD)/test_wpu_a2pico2_slot1_gfx_pg_san && \
+	    ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 \
+	        $(BUILD)/test_wpu_a2pico2_slot1_gfx_pg_san && \
 	    $(CC) $(CFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all \
 	        $(IND_CFLAGS) $(SRCS) $(RT_BRIDGE_SRC) $(NET_SRCS) $(IND_TEST_SRC) \
 	        -o $(BUILD)/test_w5500_independence_san && \
@@ -595,7 +608,7 @@ slot1-gfx-test: $(SLOT1_GFX_TEST_DEPS) $(GFX_HOST_PLAIN_OBJ) $(GFX_HOST_SAN_OBJ)
 	    echo "sanitizers unavailable - skipped"; \
 	fi
 
-slot1-gfx-b0-test: $(SLOT1_GFX_B0_TEST_DEPS) $(GFX_HOST_PLAIN_OBJ) $(GFX_HOST_SAN_OBJ) | $(BUILD)
+slot1-gfx-b0-test: $(SLOT1_GFX_B0_TEST_DEPS) $(SLOT1_GFX_PG_TEST_DEPS) $(GFX_HOST_PLAIN_OBJ) $(GFX_HOST_SAN_OBJ) | $(BUILD)
 	@echo "== Slot-1 A2Pico2 GFX B0 closed-loop/fault tests (plain) =="
 	$(CC) $(CFLAGS) $(SLOT1_GFX_B0_TEST_CFLAGS) $(SRCDIR)/wpu_a2pico2_slot1_fast.c $(SLOT1_GFX_BRIDGE_SRC) $(GFX_HOST_PLAIN_OBJ) $(SLOT1_GFX_B0_TEST_SRC) \
 	    -o $(BUILD)/test_wpu_a2pico2_slot1_gfx_b0_plain
@@ -609,6 +622,24 @@ slot1-gfx-b0-test: $(SLOT1_GFX_B0_TEST_DEPS) $(GFX_HOST_PLAIN_OBJ) $(GFX_HOST_SA
 	        -o $(BUILD)/test_wpu_a2pico2_slot1_gfx_b0_san && \
 	    ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 \
 	        $(BUILD)/test_wpu_a2pico2_slot1_gfx_b0_san; \
+	else \
+	    echo "sanitizers unavailable - skipped"; \
+	fi
+
+slot1-gfx-pg-test: $(SLOT1_GFX_PG_TEST_DEPS) $(GFX_HOST_PLAIN_OBJ) $(GFX_HOST_SAN_OBJ) | $(BUILD)
+	@echo "== Slot-1 A2Pico2 GFX PG closed-loop/fault tests (plain) =="
+	$(CC) $(CFLAGS) $(SLOT1_GFX_PG_TEST_CFLAGS) $(SRCDIR)/wpu_a2pico2_slot1_fast.c $(SLOT1_GFX_BRIDGE_SRC) $(GFX_HOST_PLAIN_OBJ) $(SLOT1_GFX_PG_TEST_SRC) \
+	    -o $(BUILD)/test_wpu_a2pico2_slot1_gfx_pg_plain
+	$(BUILD)/test_wpu_a2pico2_slot1_gfx_pg_plain
+	@echo "== Slot-1 A2Pico2 GFX PG closed-loop/fault tests (asan+ubsan) =="
+	@if printf 'int main(void){return 0;}\n' > $(BUILD)/san_probe.c && \
+	    $(CC) -fsanitize=address,undefined $(BUILD)/san_probe.c \
+	        -o $(BUILD)/san_probe >/dev/null 2>&1; then \
+	    $(CC) $(CFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all \
+	        $(SLOT1_GFX_PG_TEST_CFLAGS) $(SRCDIR)/wpu_a2pico2_slot1_fast.c $(SLOT1_GFX_BRIDGE_SRC) $(GFX_HOST_SAN_OBJ) $(SLOT1_GFX_PG_TEST_SRC) \
+	        -o $(BUILD)/test_wpu_a2pico2_slot1_gfx_pg_san && \
+	    ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 \
+	        $(BUILD)/test_wpu_a2pico2_slot1_gfx_pg_san; \
 	else \
 	    echo "sanitizers unavailable - skipped"; \
 	fi

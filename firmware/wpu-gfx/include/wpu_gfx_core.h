@@ -43,6 +43,15 @@
 #define WPU_GFX_HGR_FULL_WIRE_BYTES \
     (WPU_GFX_HGR_SCANLINES * (WPU_GFX_SPAN_HDR + WPU_GFX_HGR_ROW_BYTES) + \
      WPU_GFX_SPAN_HDR)
+/* A2-4318 frozen PG stream (wire_mode=1): 256 B page-grouped RUN+PAIRS.
+ * Group header: bit7 EOF, bit6 bank (0=Main), bit5 reserved, bits0-4 page.
+ * Ops: 0x00 end group; 0x01..0x18 RUN k (y_start + k payload bytes);
+ * 0x81..0x90 PAIRS n (n*(y,value)). Full 8,192 B page / 7,680 B visible. */
+#define WPU_GFX_PG_MAX_RUN 24u
+#define WPU_GFX_PG_MAX_PAIRS 16u
+#define WPU_GFX_PG_RUN_MIN 9u
+#define WPU_GFX_WIRE_V1 0u /* permanent V1 scanline literal control */
+#define WPU_GFX_WIRE_PG 1u /* A2-4318 PG page-grouped RUN+PAIRS */
 #define WPU_GFX_SPAN_GAP_MAX 6u /* producer gap coalescing sweep upper bound */
 /* Measured FIFO-optimal default (A2-4279 0..6 B gap vs whole-row sweep:
  * gap=4 minimizes total FIFO blit cycles on the A2Pico2 Slot-1 path;
@@ -189,6 +198,22 @@ size_t wpu_gfx_diff_hgr_scanlines(const uint8_t *cur, const uint8_t *prev,
  * streams ending exactly at spans_len are accepted. */
 int wpu_gfx_apply_hgr_scanlines(uint8_t *dst, const uint8_t *spans,
                                 size_t spans_len);
+/* A2-4318 frozen PG stream (wire_mode=1). Greedy encoder over 32 x 256 B
+ * page groups: dirty visible offsets only ((y&0x7F)<0x78), contiguous runs
+ * >= 9 emitted as RUN chunks <= 24 B, remaining dirty bytes accumulated as
+ * PAIRS ops <= 16 pairs; groups emitted only for pages with >=1 dirty byte;
+ * non-empty frames end with the 0x80 EOF sentinel. prev==NULL emits all
+ * 7,680 visible bytes (full resync, 8,385 B incl. headers/EOF). Returns
+ * bytes written, or 0 with *needed set (unchanged frame -> *needed=0). */
+size_t wpu_gfx_diff_hgr_pg(const uint8_t *cur, const uint8_t *prev,
+                           uint8_t *out, size_t cap, size_t *needed);
+size_t wpu_gfx_emit_full_hgr_pg(const uint8_t *cur, uint8_t *out, size_t cap,
+                                size_t *needed);
+/* Apply PG stream into interleaved 8,192 B HGR image. Rejects bank bit6,
+ * reserved bit5, invalid opcodes, screen-hole writes, page/wrap overflow,
+ * truncated ops, and missing/truncated EOF with -1 and zero partial writes
+ * per op. Returns 0 on success. */
+int wpu_gfx_apply_hgr_pg(uint8_t *dst, const uint8_t *stream, size_t len);
 /* Deferred shadow commit contract (A2-4305): flush_page encodes hgr_cur and
  * submits/stages the span batch (recording pending_valid/page/seq) but does
  * NOT copy hgr_shadow or set hgr_shadow_valid until the guest applies the
@@ -216,6 +241,13 @@ void wpu_gfx_abort_pending(wpu_gfx_ctx_t *ctx);
  * fail-closed before computing the new one). */
 size_t wpu_gfx_flush_page(wpu_gfx_ctx_t *ctx, wpu_gfx_hal_t *hal, uint8_t page,
                           uint8_t *span_out, size_t cap, size_t *needed);
+/* A2-4318 wire-mode-aware flush: wire_mode 0 = V1 canonical scanlines
+ * (same as wpu_gfx_flush_page), 1 = PG page-grouped RUN+PAIRS. Any other
+ * wire_mode returns 0 with *needed=0 and leaves state untouched. Deferred
+ * commit / HAL / invalidation semantics are identical to V1. */
+size_t wpu_gfx_flush_page_mode(wpu_gfx_ctx_t *ctx, wpu_gfx_hal_t *hal,
+                               uint8_t page, uint8_t wire_mode,
+                               uint8_t *span_out, size_t cap, size_t *needed);
 /* Back-compatible default flush: targets ctx->hgr_dst_page and advances to
  * the other HGR page ONLY when a batch is actually staged (n > 0). An
  * unchanged frame (n == 0 && req == 0) or failed flush does not flip

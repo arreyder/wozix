@@ -389,10 +389,12 @@ static void test_info_and_caps(void)
     CHECK((g_out[WPU_GFX_INFO_OFF_FLAGS] &
            (WPU_GFX_INFO_FLAG_HGR | WPU_GFX_INFO_FLAG_DUAL_N2 |
             WPU_GFX_INFO_FLAG_ZBUF16 | WPU_GFX_INFO_FLAG_GAP4_DEFAULT |
-            WPU_GFX_INFO_FLAG_MAZE | WPU_GFX_INFO_FLAG_CUSTOM_MESH)) ==
+            WPU_GFX_INFO_FLAG_MAZE | WPU_GFX_INFO_FLAG_CUSTOM_MESH |
+            WPU_GFX_INFO_FLAG_PG_STREAM)) ==
           (WPU_GFX_INFO_FLAG_HGR | WPU_GFX_INFO_FLAG_DUAL_N2 |
            WPU_GFX_INFO_FLAG_ZBUF16 | WPU_GFX_INFO_FLAG_GAP4_DEFAULT |
-           WPU_GFX_INFO_FLAG_MAZE | WPU_GFX_INFO_FLAG_CUSTOM_MESH));
+           WPU_GFX_INFO_FLAG_MAZE | WPU_GFX_INFO_FLAG_CUSTOM_MESH |
+           WPU_GFX_INFO_FLAG_PG_STREAM));
     CHECK((uint16_t)(g_out[18] | ((uint16_t)g_out[19] << 8)) ==
           WPU_GFX_MAX_SLOTS);
     CHECK((uint16_t)(g_out[20] | ((uint16_t)g_out[21] << 8)) ==
@@ -1212,7 +1214,7 @@ static void test_negative_controls(void)
         p[1] = 4u; p[2] = 2u;
         expect_sync_err(WPU_S1F_OP_GFX_FLUSH_HGR, p, len,
                         WPU_S1F_GFX_ERR_PARAM);
-        p[2] = 0u; p[3] = 1u;
+        p[2] = 0u; p[3] = 2u;
         expect_sync_err(WPU_S1F_OP_GFX_FLUSH_HGR, p, len,
                         WPU_S1F_GFX_ERR_PARAM);
     }

@@ -1713,7 +1713,8 @@ static void test_gfx_wrapper_fifo_drain(void)
                   WPU_GFX_INFO_FLAG_ZBUF16 |
                   WPU_GFX_INFO_FLAG_GAP4_DEFAULT |
                   WPU_GFX_INFO_FLAG_MAZE |
-                  WPU_GFX_INFO_FLAG_CUSTOM_MESH);
+                  WPU_GFX_INFO_FLAG_CUSTOM_MESH |
+                  WPU_GFX_INFO_FLAG_PG_STREAM);
     wr16le_t(info + 18, WPU_GFX_MAX_SLOTS);
     wr16le_t(info + 20, WPU_GFX_MAX_MESH_VERTS);
     wr16le_t(info + 22, WPU_GFX_MAX_MESH_TRIS);
