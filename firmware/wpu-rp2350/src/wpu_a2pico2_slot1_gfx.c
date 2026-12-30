@@ -9,10 +9,12 @@
  * implements the board-agnostic wpu_gfx_hal_t contract with an async
  * submit/poll/cancel sink over the Slot-1 transport-owned span buffer.
  *
- * The reset path is split-core safe: Core 1 records a pending reset with
- * wpu_gfx_slot1_request_reset() (O(1), atomic); Core 0 reconciles it via
- * wpu_gfx_slot1_reconcile() before the next job, releasing active slots
- * with wpu_gfx_owner_exit() (generation-tagged stale handles) and calling
+ * The reset path is split-core safe and generation-tagged (A2-4299,
+ * CONC-01/FW-08 parity): Core 1 bumps a monotonic GFX reset generation
+ * (O(1), atomic), snapshots it per handoff bank, and Core 0 reconciles
+ * strictly up to that snapshotted generation before executing a job (and
+ * up to the loaded generation when idle). Reconcile releases active slots
+ * with wpu_gfx_owner_exit() (generation-tagged stale handles) and calls
  * wpu_gfx_invalidate_all() without touching the arena from Core 1.
  */
 #include "wpu_a2pico2_slot1_gfx.h"
@@ -25,13 +27,16 @@ uint8_t wpu_gfx_slot1_out[WPU_GFX_SLOT1_OUT_MAX];
 typedef struct {
     uint8_t initialized;
     uint8_t submit_failed;
-    uint8_t maze_valid;
     uint8_t frame;
-    uint32_t maze_owner;
-    uint32_t maze_handle;
+    /* A2-4299 GFX-01: one bit per generation-tagged mesh slot; set when
+     * that slot was created via GFX_MESH_BUILTIN(maze), cleared on
+     * destroy/owner_cleanup/reset. Draw routes by slot bit after
+     * wpu_gfx_validate() succeeds, so multiple live maze handles work. */
+    uint16_t maze_slot_mask;
     uint32_t last_seq;
     uint32_t submit_len;
-    volatile uint32_t pending_reset;
+    volatile uint32_t request_reset_gen;
+    uint32_t applied_reset_gen;
     wpu_gfx_hal_t hal;
 } wpu_gfx_slot1_state_t;
 
@@ -106,6 +111,22 @@ static void gfx_release_all_slots(void)
     }
 }
 
+static int gfx_gen_newer(uint32_t target, uint32_t seen)
+{
+    return target != seen && (int32_t)(target - seen) > 0;
+}
+
+static void gfx_reset_state(void)
+{
+    gfx_release_all_slots();
+    wpu_gfx_invalidate_all(&wpu_gfx_arena);
+    s_gfx.submit_failed = 0u;
+    s_gfx.maze_slot_mask = 0u;
+    s_gfx.frame = 0u;
+    s_gfx.last_seq = 0u;
+    s_gfx.submit_len = 0u;
+}
+
 static uint8_t gfx_map_status(wpu_gfx_status_t st)
 {
     switch (st) {
@@ -127,56 +148,58 @@ void wpu_gfx_slot1_init(void)
 void wpu_gfx_slot1_on_reset(void)
 {
     gfx_ensure_init();
-    (void)__atomic_exchange_n(&s_gfx.pending_reset, 0u, __ATOMIC_ACQ_REL);
-    gfx_release_all_slots();
-    wpu_gfx_invalidate_all(&wpu_gfx_arena);
-    s_gfx.submit_failed = 0u;
-    s_gfx.maze_valid = 0u;
-    s_gfx.maze_owner = 0u;
-    s_gfx.maze_handle = 0u;
-    s_gfx.frame = 0u;
-    s_gfx.last_seq = 0u;
-    s_gfx.submit_len = 0u;
+    __atomic_store_n(&s_gfx.request_reset_gen, 0u, __ATOMIC_RELEASE);
+    s_gfx.applied_reset_gen = 0u;
+    gfx_reset_state();
 }
 
 void wpu_gfx_slot1_request_reset(void)
 {
-    __atomic_store_n(&s_gfx.pending_reset, 1u, __ATOMIC_RELEASE);
+    uint32_t g;
+
+    gfx_ensure_init();
+    g = __atomic_add_fetch(&s_gfx.request_reset_gen, 1u, __ATOMIC_ACQ_REL);
+    if (g == 0u)
+        (void)__atomic_add_fetch(&s_gfx.request_reset_gen, 1u,
+                                 __ATOMIC_ACQ_REL);
+}
+
+int wpu_gfx_slot1_reconcile_gen(uint32_t reset_gen)
+{
+    gfx_ensure_init();
+    if (reset_gen == 0u ||
+        !gfx_gen_newer(reset_gen, s_gfx.applied_reset_gen))
+        return 0;
+    /* Generation-matched reset: an older snapshot or a reset already
+     * covered by a newer applied generation is a strict no-op, so a
+     * post-reset job can never be wiped by a stale in-flight snapshot. */
+    gfx_reset_state();
+    s_gfx.applied_reset_gen = reset_gen;
+    return 1;
 }
 
 int wpu_gfx_slot1_reconcile(void)
 {
-    uint32_t pending;
+    uint32_t req;
 
-    pending = __atomic_exchange_n(&s_gfx.pending_reset, 0u,
-                                  __ATOMIC_ACQ_REL);
-    if (pending == 0u)
-        return 0;
-    /* The pending flag was consumed; run the reset without clobbering a
-     * fresh request that could arrive concurrently after the exchange. */
     gfx_ensure_init();
-    gfx_release_all_slots();
-    wpu_gfx_invalidate_all(&wpu_gfx_arena);
-    s_gfx.submit_failed = 0u;
-    s_gfx.maze_valid = 0u;
-    s_gfx.maze_owner = 0u;
-    s_gfx.maze_handle = 0u;
-    s_gfx.frame = 0u;
-    s_gfx.last_seq = 0u;
-    s_gfx.submit_len = 0u;
-    return 1;
+    req = __atomic_load_n(&s_gfx.request_reset_gen, __ATOMIC_ACQUIRE);
+    return wpu_gfx_slot1_reconcile_gen(req);
 }
 
 void wpu_gfx_slot1_owner_cleanup(uint32_t owner)
 {
+    unsigned i;
+
     if (owner == 0u)
         return;
     gfx_ensure_init();
     wpu_gfx_owner_exit(&wpu_gfx_arena, owner);
-    if (s_gfx.maze_valid && s_gfx.maze_owner == owner) {
-        s_gfx.maze_valid = 0u;
-        s_gfx.maze_owner = 0u;
-        s_gfx.maze_handle = 0u;
+    /* A2-4299 GFX-01: drop maze bits for slots released by owner exit
+     * (and any already-inactive slot) without disturbing other owners. */
+    for (i = 0u; i < WPU_GFX_MAX_SLOTS; i++) {
+        if (!wpu_gfx_arena.slots[i].active)
+            s_gfx.maze_slot_mask &= (uint16_t)~(1u << i);
     }
     wpu_gfx_invalidate_all(&wpu_gfx_arena);
     s_gfx.submit_failed = 0u;
@@ -347,9 +370,8 @@ static uint8_t gfx_exec_builtin(const uint8_t *payload,
                                  NULL, 0u, NULL, 0u, &handle);
         if (st != WPU_GFX_OK)
             return gfx_status_reply(reply, st);
-        s_gfx.maze_valid = 1u;
-        s_gfx.maze_owner = owner;
-        s_gfx.maze_handle = handle;
+        s_gfx.maze_slot_mask |=
+            (uint16_t)(1u << WPU_GFX_HANDLE_SLOT(handle));
     } else {
         st = wpu_gfx_builtin_mesh(&wpu_gfx_arena, owner, mesh_id, &handle);
         if (st != WPU_GFX_OK)
@@ -374,8 +396,8 @@ static uint8_t gfx_exec_draw(uint8_t op, const uint8_t *payload,
                           WPU_GFX_KIND_MESH);
     if (st != WPU_GFX_OK)
         return gfx_status_reply(reply, st);
-    if (s_gfx.maze_valid && handle == s_gfx.maze_handle &&
-        owner == s_gfx.maze_owner) {
+    if ((s_gfx.maze_slot_mask &
+         (uint16_t)(1u << WPU_GFX_HANDLE_SLOT(handle))) != 0u) {
         wpu_gfx_render_maze(&wpu_gfx_arena, s_gfx.frame);
     } else if (op == WPU_S1F_OP_GFX_DRAW_WIRE) {
         wpu_gfx_draw_wireframe(&wpu_gfx_arena, owner, handle,
@@ -465,8 +487,8 @@ uint8_t wpu_gfx_slot1_exec(uint8_t op, const uint8_t *payload, uint32_t len,
                                                    owner, handle);
         if (st != WPU_GFX_OK)
             return gfx_status_reply(reply, st);
-        if (s_gfx.maze_valid && s_gfx.maze_handle == handle)
-            s_gfx.maze_valid = 0u;
+        s_gfx.maze_slot_mask &=
+            (uint16_t)~(1u << WPU_GFX_HANDLE_SLOT(handle));
         reply->result = 0u;
         return WPU_S1F_ERR_OK;
     }

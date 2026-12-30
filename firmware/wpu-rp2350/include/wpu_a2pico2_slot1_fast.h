@@ -349,6 +349,15 @@ typedef struct {
      * job's snapshot. */
     volatile uint32_t bank_rt_reset_gen[2];
     volatile uint32_t bank_rt_cancel_gen[2];
+    /* A2-4299 (CONC-01, FW-08 GFX parity): monotonic GFX reset
+     * generations. Core 1 bumps gfx_reset_gen in the O(1) reset/abort
+     * paths and snapshots it into bank_gfx_reset_gen[bank] at handoff
+     * before the job_gen release-store. Core 0 copies the snapshot
+     * into its private w_gfx_reset_gen at pickup before any
+     * worker_ack_gen and reconciles the GFX arena strictly up to that
+     * snapshot (never the live counter) before executing the job. */
+    volatile uint32_t gfx_reset_gen;
+    volatile uint32_t bank_gfx_reset_gen[2];
 
     /* Core-0 completion and ISR abort mailbox. */
     volatile uint32_t bank_done_gen[2];
@@ -428,6 +437,10 @@ typedef struct {
      * own rt_reconcile_gens() pass. */
     volatile uint32_t w_rt_reset_gen;
     volatile uint32_t w_rt_cancel_gen;
+    /* A2-4299: Core-0-private GFX reset snapshot for the in-flight job
+     * and highest generation reconciled so far (FW-08 parity). */
+    volatile uint32_t w_gfx_reset_gen;
+    uint32_t gfx_seen_reset_gen;
     uint32_t rt_gen;
     wpu_rt_slot_t rt_slots[WPU_RT_MAX_MODULES];
     uint32_t rt_evict_cursor;
@@ -523,6 +536,7 @@ uint8_t wpu_gfx_slot1_exec(uint8_t op, const uint8_t *payload, uint32_t len,
                           wpu_gfx_slot1_reply_t *reply);
 void wpu_gfx_slot1_request_reset(void);
 int wpu_gfx_slot1_reconcile(void);
+int wpu_gfx_slot1_reconcile_gen(uint32_t reset_gen);
 void wpu_gfx_slot1_on_reset(void);
 /* Core 0 worker: advance the generation-tagged job by at most budget
  * input bytes (0 defaults to 64), or finalize/release it when done or

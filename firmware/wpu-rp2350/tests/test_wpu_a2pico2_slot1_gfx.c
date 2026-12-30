@@ -566,6 +566,115 @@ static void test_scene_dual_page_fifo(void)
     (void)p;
 }
 
+/* A2-4299 GFX-01: multiple simultaneous maze handles each render maze
+ * geometry; destroy/owner_cleanup clear only their own slot bits so a
+ * same-slot non-maze replacement renders as its new mesh kind. */
+static void test_maze_multi_handle_mask(void)
+{
+    static const struct {
+        uint8_t frame, ax, ay, az, color, page;
+    } draws[3] = {
+        { 2u, 5u, 7u, 9u, 10u, 0u },
+        { 4u, 11u, 13u, 15u, 12u, 1u },
+        { 6u, 17u, 19u, 21u, 14u, 0u }
+    };
+    uint8_t p[16], q[8];
+    uint16_t n = 0, flen;
+    uint32_t res;
+    uint32_t h1, h2, h3, h4, h5, mirror_cube61 = 0u, mirror_cube60 = 0u;
+    uint32_t handles[3];
+    uint32_t owners[3] = { 60u, 61u, 60u };
+    unsigned k;
+
+    reset_plane();
+    wpu_gfx_init(&g_mirror);
+    memset(g_pages, 0xA5, sizeof g_pages);
+    h1 = cmd_builtin(60u, 4u);
+    h2 = cmd_builtin(61u, 4u);
+    h3 = cmd_builtin(60u, 4u);
+    CHECK(WPU_GFX_HANDLE_SLOT(h1) != WPU_GFX_HANDLE_SLOT(h2));
+    CHECK(WPU_GFX_HANDLE_SLOT(h1) != WPU_GFX_HANDLE_SLOT(h3));
+    CHECK(WPU_GFX_HANDLE_SLOT(h2) != WPU_GFX_HANDLE_SLOT(h3));
+    CHECK(wpu_gfx_builtin_mesh(&g_mirror, 61u, 0u, &mirror_cube61) ==
+          WPU_GFX_OK);
+    CHECK(wpu_gfx_builtin_mesh(&g_mirror, 60u, 0u, &mirror_cube60) ==
+          WPU_GFX_OK);
+    handles[0] = h1;
+    handles[1] = h2;
+    handles[2] = h3;
+
+    for (k = 0u; k < 3u; k++) {
+        cmd_begin(0u, draws[k].frame);
+        cmd_draw_wire(owners[k], handles[k], draws[k].ax, draws[k].ay,
+                      draws[k].az, draws[k].color);
+        flen = cmd_flush(draws[k].page, 4u, 0u, &res);
+        CHECK(flen > 0u && (size_t)flen <= sizeof g_out);
+        CHECK(validate_span_wire(g_out, flen) > 0);
+        CHECK(wpu_gfx_apply_spans(g_pages[draws[k].page],
+                                  WPU_GFX_HGR_BYTES, 40u,
+                                  g_out, flen) == 0);
+        wpu_gfx_clear(&g_mirror, 0u);
+        wpu_gfx_render_maze(&g_mirror, draws[k].frame);
+        wpu_gfx_encode_hgr(&g_mirror, g_expect);
+        CHECK(memcmp(g_pages[draws[k].page], g_expect,
+                     WPU_GFX_HGR_BYTES) == 0);
+    }
+
+    /* Destroy one maze: stale for draw, and a cube reusing its slot must
+     * render cube geometry (slot bit cleared), while h1/h3 stay mazes. */
+    wr32(q, 61u);
+    wr32(q + 4, h2);
+    expect_done(WPU_S1F_OP_GFX_DESTROY, q, 8u, g_out, sizeof g_out,
+                &n, &res);
+    CHECK(n == 0u && res == 0u);
+    expect_async_err(WPU_S1F_OP_GFX_DRAW_WIRE,
+                     p, pb_wire(p, 61u, h2, 1, 2, 3, 8),
+                     WPU_S1F_GFX_ERR_STALE, WPU_GFX_ERR_STALE);
+    cmd_begin(0u, 8u);
+    cmd_draw_wire(60u, h1, 9, 10, 11, 9);
+    flen = cmd_flush(0u, 4u, 0u, &res);
+    CHECK(flen > 0u);
+    CHECK(wpu_gfx_apply_spans(g_pages[0], WPU_GFX_HGR_BYTES, 40u,
+                              g_out, flen) == 0);
+    wpu_gfx_clear(&g_mirror, 0u);
+    wpu_gfx_render_maze(&g_mirror, 8u);
+    wpu_gfx_encode_hgr(&g_mirror, g_expect);
+    CHECK(memcmp(g_pages[0], g_expect, WPU_GFX_HGR_BYTES) == 0);
+
+    h4 = cmd_builtin(61u, 0u);
+    CHECK(WPU_GFX_HANDLE_SLOT(h4) == WPU_GFX_HANDLE_SLOT(h2));
+    cmd_begin(0u, 10u);
+    cmd_draw_wire(61u, h4, 4, 6, 8, 11);
+    flen = cmd_flush(1u, 4u, 0u, &res);
+    CHECK(flen > 0u);
+    CHECK(wpu_gfx_apply_spans(g_pages[1], WPU_GFX_HGR_BYTES, 40u,
+                              g_out, flen) == 0);
+    wpu_gfx_clear(&g_mirror, 0u);
+    wpu_gfx_draw_wireframe(&g_mirror, 61u, mirror_cube61, 4, 6, 8, 11);
+    wpu_gfx_encode_hgr(&g_mirror, g_expect);
+    CHECK(memcmp(g_pages[1], g_expect, WPU_GFX_HGR_BYTES) == 0);
+
+    /* owner_cleanup clears owner-60 maze bits without touching owner 61's
+     * active cube; a new owner-60 cube in the freed slot renders as cube. */
+    wpu_gfx_slot1_owner_cleanup(60u);
+    CHECK(wpu_gfx_arena.slots[WPU_GFX_HANDLE_SLOT(h1)].active == 0u);
+    CHECK(wpu_gfx_arena.slots[WPU_GFX_HANDLE_SLOT(h3)].active == 0u);
+    CHECK(wpu_gfx_arena.slots[WPU_GFX_HANDLE_SLOT(h4)].active != 0u);
+    h5 = cmd_builtin(60u, 0u);
+    CHECK(WPU_GFX_HANDLE_SLOT(h5) == WPU_GFX_HANDLE_SLOT(h1));
+    cmd_begin(0u, 12u);
+    cmd_draw_wire(60u, h5, 7, 9, 11, 10);
+    flen = cmd_flush(0u, 4u, 0u, &res);
+    CHECK(flen > 0u);
+    CHECK(wpu_gfx_apply_spans(g_pages[0], WPU_GFX_HGR_BYTES, 40u,
+                              g_out, flen) == 0);
+    wpu_gfx_clear(&g_mirror, 0u);
+    wpu_gfx_draw_wireframe(&g_mirror, 60u, mirror_cube60, 7, 9, 11, 10);
+    wpu_gfx_encode_hgr(&g_mirror, g_expect);
+    CHECK(memcmp(g_pages[0], g_expect, WPU_GFX_HGR_BYTES) == 0);
+    (void)n;
+}
+
 static void test_owner_cleanup(void)
 {
     uint32_t h11, h12, new11;
@@ -734,6 +843,159 @@ static void test_reset_and_abort_recovery(void)
     expect_done(WPU_S1F_OP_GFX_INFO, NULL, 0u, g_out, sizeof g_out,
                 &n, &res);
     CHECK(res == WPU_GFX_ABI_V1 && n == WPU_GFX_INFO_BYTES);
+}
+
+/* A2-4299 CONC-01: per-bank GFX reset generation snapshots reconcile
+ * strictly before executing post-reset jobs; a reset+handoff race can
+ * never wipe new handles on the following worker step, and resets after
+ * a handoff snapshot discard the old job without being swallowed. */
+static void test_reset_handoff_generation(void)
+{
+    uint8_t p[16];
+    uint16_t n = 0, flen;
+    uint32_t res, h_pre, h_post, h_new;
+    uint32_t g0, g_reset, w_before, snap, job_gen;
+    uint8_t bank;
+
+    reset_plane();
+    CHECK(g_fast.gfx_reset_gen == 0u);
+    CHECK(g_fast.gfx_seen_reset_gen == 0u);
+    h_pre = cmd_builtin(71u, 0u);
+    cmd_begin(0u, 0u);
+    cmd_draw_solid(71u, h_pre, 10, 20, 30, 7, 0);
+    flen = cmd_flush(0u, 4u, 0u, &res);
+    CHECK(flen == 9012u);
+    CHECK(g_fast.gfx_seen_reset_gen == g_fast.gfx_reset_gen);
+    CHECK(wpu_gfx_arena.slots[WPU_GFX_HANDLE_SLOT(h_pre)].active != 0u);
+    CHECK(wpu_gfx_arena.hgr_shadow_valid[0] == 1u);
+
+    /* 1. Reset + post-reset handoff before Core 0 picks up the job:
+     * handoff snapshots the bumped generation; pickup reconciles it
+     * before executing, and the new handle survives later idle steps. */
+    g0 = g_fast.gfx_reset_gen;
+    w_before = g_fast.w_gfx_reset_gen;
+    wpu_a2pico2_slot1_fast_write(&g_fast, WPU_S1F_REG_CTRL,
+                                 WPU_S1F_CTRL_RESET);
+    g_reset = g_fast.gfx_reset_gen;
+    CHECK(g_reset != g0);
+    CHECK(g_fast.gfx_seen_reset_gen == g0);
+    /* Core-1 reset alone has not mutated the Core-0-owned arena. */
+    CHECK(wpu_gfx_arena.slots[WPU_GFX_HANDLE_SLOT(h_pre)].active != 0u);
+    CHECK(wpu_gfx_arena.hgr_shadow_valid[0] == 1u);
+
+    wpu_a2pico2_slot1_fast_write(&g_fast, WPU_S1F_REG_OP,
+                                 WPU_S1F_OP_GFX_INFO);
+    wpu_a2pico2_slot1_fast_write(&g_fast, WPU_S1F_REG_LENLO, 0u);
+    wpu_a2pico2_slot1_fast_write(&g_fast, WPU_S1F_REG_LENHI, 0u);
+    wpu_a2pico2_slot1_fast_write(&g_fast, WPU_S1F_REG_CTRL,
+                                 WPU_S1F_CTRL_START);
+    job_gen = g_fast.job_gen;
+    CHECK(job_gen != 0u && job_gen == g_fast.generation);
+    bank = g_fast.pending_bank;
+    if (__atomic_load_n(&g_fast.bank_assigned_gen[0], __ATOMIC_ACQUIRE) !=
+        job_gen)
+        bank = 1u;
+    CHECK(__atomic_load_n(&g_fast.bank_assigned_gen[bank],
+                          __ATOMIC_ACQUIRE) == job_gen);
+    snap = g_fast.bank_gfx_reset_gen[bank];
+    CHECK(snap == g_reset);
+    CHECK(g_fast.w_gfx_reset_gen == w_before);
+
+    (void)wpu_a2pico2_slot1_fast_worker_step(&g_fast, 64u);
+    wpu_a2pico2_slot1_fast_poll(&g_fast);
+    CHECK(wpu_a2pico2_slot1_fast_read(&g_fast, WPU_S1F_REG_STATUS) ==
+          WPU_S1F_STATUS_DONE);
+    CHECK(wpu_a2pico2_slot1_fast_read(&g_fast, 0xEu) == WPU_GFX_INFO_BYTES);
+    CHECK(g_fast.w_gfx_reset_gen == g_reset);
+    CHECK(g_fast.gfx_seen_reset_gen == g_reset);
+    CHECK(wpu_gfx_arena.slots[WPU_GFX_HANDLE_SLOT(h_pre)].active == 0u);
+    CHECK(wpu_gfx_arena.hgr_shadow_valid[0] == 0u &&
+          wpu_gfx_arena.hgr_shadow_valid[1] == 0u);
+
+    h_post = cmd_builtin(72u, 0u);
+    CHECK(h_post != h_pre);
+    CHECK(wpu_gfx_arena.slots[WPU_GFX_HANDLE_SLOT(h_post)].active != 0u);
+    (void)wpu_a2pico2_slot1_fast_worker_step(&g_fast, 64u);
+    wpu_a2pico2_slot1_fast_poll(&g_fast);
+    CHECK(wpu_gfx_arena.slots[WPU_GFX_HANDLE_SLOT(h_post)].active != 0u);
+    CHECK(g_fast.gfx_seen_reset_gen == g_reset);
+    cmd_begin(0u, 1u);
+    cmd_draw_solid(72u, h_post, 5, 6, 7, 8, 0);
+    flen = cmd_flush(0u, 4u, 0u, &res);
+    CHECK(flen == 9012u);
+
+    /* 2. Reset arrives after handoff snapshot, before pickup: the old
+     * job is discarded, its bank snapshot stays at the older generation,
+     * and the new live reset is applied once while idle. */
+    w_before = g_fast.w_gfx_reset_gen;
+    wpu_a2pico2_slot1_fast_write(&g_fast, WPU_S1F_REG_CTRL,
+                                 WPU_S1F_CTRL_CLEAR);
+    {
+        uint16_t len = pb_solid(p, 72u, h_post, 1, 2, 3, 9, 0);
+        uint16_t i;
+
+        for (i = 0u; i < len; i++)
+            wpu_a2pico2_slot1_fast_write(&g_fast, WPU_S1F_REG_FIFO, p[i]);
+        wpu_a2pico2_slot1_fast_write(&g_fast, WPU_S1F_REG_OP,
+                                     WPU_S1F_OP_GFX_DRAW_SOLID);
+        wpu_a2pico2_slot1_fast_write(&g_fast, WPU_S1F_REG_LENLO,
+                                     (uint8_t)len);
+        wpu_a2pico2_slot1_fast_write(&g_fast, WPU_S1F_REG_LENHI, 0u);
+        wpu_a2pico2_slot1_fast_write(&g_fast, WPU_S1F_REG_CTRL,
+                                     WPU_S1F_CTRL_START);
+    }
+    job_gen = g_fast.job_gen;
+    CHECK(job_gen != 0u && job_gen == g_fast.generation);
+    bank = g_fast.pending_bank;
+    if (__atomic_load_n(&g_fast.bank_assigned_gen[0], __ATOMIC_ACQUIRE) !=
+        job_gen)
+        bank = 1u;
+    CHECK(__atomic_load_n(&g_fast.bank_assigned_gen[bank],
+                          __ATOMIC_ACQUIRE) == job_gen);
+    CHECK(g_fast.bank_gfx_reset_gen[bank] == g_reset);
+    wpu_a2pico2_slot1_fast_irq_abort(&g_fast);
+    g0 = g_fast.gfx_reset_gen;
+    CHECK(g0 != g_reset);
+    CHECK(g_fast.bank_gfx_reset_gen[bank] == g_reset);
+    CHECK(g_fast.w_gfx_reset_gen == w_before);
+
+    (void)wpu_a2pico2_slot1_fast_worker_step(&g_fast, 64u);
+    CHECK(g_fast.gfx_seen_reset_gen == g0);
+    CHECK(g_fast.w_gfx_reset_gen == w_before);
+    CHECK(wpu_gfx_arena.slots[WPU_GFX_HANDLE_SLOT(h_post)].active == 0u);
+    CHECK(wpu_gfx_arena.hgr_shadow_valid[0] == 0u);
+    wpu_a2pico2_slot1_fast_poll(&g_fast); /* apply queued GPIO abort */
+    CHECK(g_fast.status == 0u);
+    CHECK(wpu_a2pico2_slot1_fast_read(&g_fast, WPU_S1F_REG_STATUS) == 0u);
+
+    h_new = cmd_builtin(73u, 0u);
+    CHECK(h_new != h_post);
+    (void)wpu_a2pico2_slot1_fast_worker_step(&g_fast, 64u);
+    CHECK(wpu_gfx_arena.slots[WPU_GFX_HANDLE_SLOT(h_new)].active != 0u);
+    CHECK(g_fast.w_gfx_reset_gen >= g0);
+    CHECK(g_fast.gfx_seen_reset_gen >= g0);
+    cmd_begin(0u, 2u);
+    cmd_draw_wire(73u, h_new, 4, 5, 6, 7);
+    flen = cmd_flush(1u, 4u, 0u, &res);
+    CHECK(flen == 9012u);
+
+    /* 3. Standalone generation API and legacy request/reconcile wrapper. */
+    reset_plane();
+    h_pre = cmd_builtin(74u, 0u);
+    CHECK(wpu_gfx_slot1_reconcile_gen(0u) == 0);
+    CHECK(wpu_gfx_slot1_reconcile_gen(2u) == 1);
+    CHECK(wpu_gfx_arena.slots[WPU_GFX_HANDLE_SLOT(h_pre)].active == 0u);
+    CHECK(wpu_gfx_slot1_reconcile_gen(2u) == 0);
+    CHECK(wpu_gfx_slot1_reconcile_gen(1u) == 0);
+    reset_plane();
+    h_pre = cmd_builtin(74u, 0u);
+    wpu_gfx_slot1_request_reset();
+    CHECK(wpu_gfx_slot1_reconcile() == 1);
+    CHECK(wpu_gfx_slot1_reconcile() == 0);
+    CHECK(wpu_gfx_arena.slots[WPU_GFX_HANDLE_SLOT(h_pre)].active == 0u);
+    CHECK(wpu_gfx_arena.hgr_shadow_valid[0] == 0u &&
+          wpu_gfx_arena.hgr_shadow_valid[1] == 0u);
+    (void)n;
 }
 
 static void test_busy_ignore_and_legacy(void)
@@ -995,8 +1257,10 @@ int main(void)
     test_info_and_caps();
     test_mesh_lifecycle_and_errors();
     test_scene_dual_page_fifo();
+    test_maze_multi_handle_mask();
     test_owner_cleanup();
     test_reset_and_abort_recovery();
+    test_reset_handoff_generation();
     test_busy_ignore_and_legacy();
     test_negative_controls();
     test_hal_binding();

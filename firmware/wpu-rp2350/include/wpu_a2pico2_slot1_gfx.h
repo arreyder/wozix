@@ -21,7 +21,8 @@
  *     when the shadow is invalid), and submits through wpu_gfx_hal_t.
  *   - Every valid HGR flush fits the static 20,480 B wire buffer for all
  *     documented modes gap=0..6 / whole_row (gap=0 worst-case 20,480 B;
- *     full resync/whole-row 8,448 B; default gap=4 smaller).
+ *     full resync/whole-row 9,012 B (8,192 B payload + 205 rows * 4 B
+ *     header); default gap=4 smaller).
  *   - Errors use the existing 5-bit fast-plane STATUS error code space
  *     (no ABI renumbering): malformed payload length -> ERR_LENGTH;
  *     reserved/unavailable opcode -> UNSUPPORTED; bad field/handle/param
@@ -80,9 +81,13 @@
  * version, width/height, N-2 dual-page flag, default gap=4 flag, limits)
  * rather than probing by card name/slot.
  *
- * Reset / owner cleanup: `/RESET` (CTRL.RESET or GPIO_RESET) calls
- * wpu_gfx_slot1_request_reset() from the O(1) Core-1 reset context; Core 0
- * reconciles it before the next job (wpu_gfx_slot1_reconcile()): releases
+ * Reset / owner cleanup: `/RESET` (CTRL.RESET or GPIO_RESET) bumps the
+ * fast plane's monotonic GFX reset generation from the O(1) Core-1 reset
+ * context (A2-4299 CONC-01, FW-08 parity). The generation is snapshotted
+ * per bank before job_gen release, copied to Core-0-private w_gfx_reset_gen
+ * at pickup, and Core 0 reconciles strictly up to that snapshot via
+ * wpu_gfx_slot1_reconcile_gen(reset_gen) before executing the job (and
+ * when idle up to the loaded generation before checking job_gen): releases
  * every active GFX slot through wpu_gfx_owner_exit() (generation-tagged so
  * pre-reset handles stay stale), calls wpu_gfx_invalidate_all() and clears
  * maze/output publication state without a 220 KiB memset on Core 1.
@@ -151,6 +156,7 @@ extern uint8_t wpu_gfx_slot1_out[WPU_GFX_SLOT1_OUT_MAX];
 void wpu_gfx_slot1_init(void);
 void wpu_gfx_slot1_request_reset(void);
 int wpu_gfx_slot1_reconcile(void);
+int wpu_gfx_slot1_reconcile_gen(uint32_t reset_gen);
 void wpu_gfx_slot1_on_reset(void);
 void wpu_gfx_slot1_owner_cleanup(uint32_t owner);
 wpu_gfx_hal_t *wpu_gfx_slot1_hal(void);

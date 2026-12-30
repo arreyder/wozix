@@ -23,6 +23,7 @@
 #include "hardware/structs/busctrl.h"
 #include "wpu_a2pico2_slot1.h"
 #include "wpu_a2pico2_slot1_fast.h"
+#include "wpu_a2pico2_slot1_gfx.h"
 #include "wpu_a2pico2_slot1_rom.h"
 #include "wpu_gpio_safe.h"
 
@@ -1480,6 +1481,11 @@ static void wr32le_t(uint8_t *p, uint32_t v)
     p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
 }
 
+static void wr16le_t(uint8_t *p, uint16_t v)
+{
+    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8);
+}
+
 /* --- A2-4112: dynamic-runtime rt_out (> 32 B) FIFO drain -------------- */
 #include "../../wpu-runtime/include/wpu_mod.h"
 #define T_RT_ID 0xB112u
@@ -1658,6 +1664,118 @@ static void test_rt_out_large_fifo_drain(void)
     CHECK(g_out_pos == 0u && g_fifo_next == 0u);
 }
 
+/* TEST-01 (A2-4299): exercise the real main_a2pico2_slot1.c wrapper FIFO
+ * drain path for GFX_INFO and a multi-kilobyte GFX_FLUSH_HGR output. */
+static void t_gfx_drain(uint16_t n, const uint8_t *exp)
+{
+    unsigned i = 0u, k;
+    int first = 1;
+    unsigned total = (unsigned)n + 2u;
+
+    while (i < total) {
+        unsigned end = i + 400u;
+        if (end > total)
+            end = total;
+        reset_script();
+        if (first) {
+            emit_read(REG(0xEu), (uint8_t)n);
+            emit_read(REG(0xFu), (uint8_t)(n >> 8));
+            first = 0;
+        }
+        for (k = i; k < end; k++)
+            emit_read(REG(WPU_S1F_REG_FIFO),
+                      k < (unsigned)n ? exp[k] : 0u);
+        run_script();
+        i = end;
+    }
+}
+
+static void test_gfx_wrapper_fifo_drain(void)
+{
+    uint8_t info[WPU_GFX_INFO_BYTES];
+    uint8_t p[16];
+    const uint8_t *exp;
+    const uint16_t flush_len = 9012u;
+    uint32_t handle, res;
+    uint16_t n = 0;
+
+    memset(info, 0, sizeof info);
+    wr32le_t(info + WPU_GFX_INFO_OFF_SIGNATURE, WPU_GFX_INFO_SIGNATURE);
+    wr32le_t(info + WPU_GFX_INFO_OFF_ABI, WPU_GFX_ABI_V1);
+    wr16le_t(info + 8, WPU_GFX_W);
+    wr16le_t(info + 10, WPU_GFX_H);
+    wr16le_t(info + 12, WPU_GFX_HGR_BYTES);
+    info[WPU_GFX_INFO_OFF_HGR_PAGES] = WPU_GFX_HGR_PAGES;
+    info[WPU_GFX_INFO_OFF_SPAN_GAP] = WPU_GFX_SPAN_MERGE_GAP;
+    info[WPU_GFX_INFO_OFF_WHOLE_ROW] = 0u;
+    info[WPU_GFX_INFO_OFF_FLAGS] =
+        (uint8_t)(WPU_GFX_INFO_FLAG_HGR | WPU_GFX_INFO_FLAG_DUAL_N2 |
+                  WPU_GFX_INFO_FLAG_ZBUF16 |
+                  WPU_GFX_INFO_FLAG_GAP4_DEFAULT |
+                  WPU_GFX_INFO_FLAG_MAZE |
+                  WPU_GFX_INFO_FLAG_CUSTOM_MESH);
+    wr16le_t(info + 18, WPU_GFX_MAX_SLOTS);
+    wr16le_t(info + 20, WPU_GFX_MAX_MESH_VERTS);
+    wr16le_t(info + 22, WPU_GFX_MAX_MESH_TRIS);
+    wr16le_t(info + 24, WPU_GFX_MAX_TEXELS);
+    wr16le_t(info + 26, 16u);
+    wr32le_t(info + WPU_GFX_INFO_OFF_MAX_SPAN, WPU_GFX_SLOT1_OUT_MAX);
+
+    harness_arm_core1();
+
+    /* 32 B GFX_INFO through the wrapper output cursor. */
+    t_cmd(WPU_S1F_OP_GFX_INFO, NULL, 0u);
+    CHECK(g_fast.gfx_out_active == 1u);
+    CHECK(g_fast.out_len == WPU_GFX_INFO_BYTES);
+    CHECK(g_out_pos == 0u);
+    CHECK(g_active_shadow[0xEu] == WPU_GFX_INFO_BYTES);
+    CHECK(g_active_shadow[0xFu] == 0u);
+    CHECK(g_fifo_next == info[0]);
+    t_gfx_drain(WPU_GFX_INFO_BYTES, info);
+    CHECK(g_out_pos == WPU_GFX_INFO_BYTES);
+    CHECK(g_fifo_next == 0u);
+
+    /* Multi-kilobyte full-resync FLUSH_HGR (8192 B payload + 205 * 4 B
+     * headers = 9012 B) drained byte-exact through the wrapper. */
+    wr32le_t(p, 77u);
+    p[4] = WPU_GFX_MESH_TORUS32;
+    p[5] = 0u; p[6] = 0u; p[7] = 0u;
+    t_cmd(WPU_S1F_OP_GFX_MESH_BUILTIN, p, 8u);
+    handle = g_fast.result;
+    CHECK(handle != 0u);
+    p[0] = 0u; p[1] = 0u;
+    t_cmd(WPU_S1F_OP_GFX_BEGIN_FRAME, p, 2u);
+    wr32le_t(p, 77u);
+    wr32le_t(p + 4, handle);
+    p[8] = 11u; p[9] = 22u; p[10] = 33u; p[11] = 9u;
+    t_cmd(WPU_S1F_OP_GFX_DRAW_WIRE, p, 12u);
+    p[0] = 0u; p[1] = 4u; p[2] = 0u; p[3] = 0u;
+    t_cmd(WPU_S1F_OP_GFX_FLUSH_HGR, p, 4u);
+    res = g_fast.result;
+    CHECK(res == flush_len);
+    CHECK(g_fast.gfx_out_active == 1u);
+    CHECK(g_fast.out_len == flush_len);
+    CHECK(g_out_pos == 0u);
+    CHECK(g_active_shadow[0xEu] == (uint8_t)flush_len);
+    CHECK(g_active_shadow[0xFu] == (uint8_t)(flush_len >> 8));
+    exp = g_fast.gfx_out;
+    CHECK(exp != NULL);
+    if (exp != NULL) {
+        /* Full-resync wire shape: first row header (row 0, off 0, len 40)
+         * and last row header (row 204 = 0xCC 0x00, off 0, len 32). */
+        CHECK(exp[0] == 0u && exp[1] == 0u && exp[2] == 0u && exp[3] == 40u);
+        CHECK(exp[flush_len - 36u] == 0xCCu &&
+              exp[flush_len - 35u] == 0u &&
+              exp[flush_len - 34u] == 0u && exp[flush_len - 33u] == 32u);
+        t_gfx_drain(flush_len, exp);
+    }
+    CHECK(g_out_pos == flush_len);
+    CHECK(g_fifo_next == 0u);
+    CHECK(g_fast.out_len == flush_len);
+    CHECK(g_fast.gfx_out_active == 1u);
+    (void)n;
+}
+
 #if WPU_SLOT1_ACTIVITY_LED
 static void test_activity_led_option_a(void)
 {
@@ -1702,6 +1820,7 @@ int main(void)
     test_reset_handler_led_and_shadow();
     test_heartbeat_cadence_while_worker_busy();
     test_rt_out_large_fifo_drain();
+    test_gfx_wrapper_fifo_drain();
 #if WPU_SLOT1_ACTIVITY_LED
     test_activity_led_option_a();
 #endif

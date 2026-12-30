@@ -94,6 +94,12 @@ void wpu_gfx_slot1_request_reset(void) __attribute__((weak));
 void wpu_gfx_slot1_request_reset(void) { }
 int wpu_gfx_slot1_reconcile(void) __attribute__((weak));
 int wpu_gfx_slot1_reconcile(void) { return 0; }
+int wpu_gfx_slot1_reconcile_gen(uint32_t reset_gen) __attribute__((weak));
+int wpu_gfx_slot1_reconcile_gen(uint32_t reset_gen)
+{
+    (void)reset_gen;
+    return 0;
+}
 void wpu_gfx_slot1_on_reset(void) __attribute__((weak));
 void wpu_gfx_slot1_on_reset(void) { }
 
@@ -202,6 +208,39 @@ static void s1f_rt_request_cancel(wpu_a2pico2_slot1_fast_t *f)
     s1f_rt_gen_bump(&f->rt_cancel_gen);
 }
 
+/* A2-4299 (CONC-01, FW-08 GFX parity): monotonic GFX reset generation
+ * and per-snapshot reconciliation helper. Core 1 bumps gfx_reset_gen in
+ * s1f_apply_abort() and the reset ISR; s1f_try_handoff() snapshots it
+ * per bank before job_gen release. Core 0 reconciles strictly up to a
+ * snapshot (never the live counter for an in-flight job). */
+static uint32_t s1f_gfx_reset_gen_load(const wpu_a2pico2_slot1_fast_t *f)
+{
+    return __atomic_load_n(&f->gfx_reset_gen, __ATOMIC_ACQUIRE);
+}
+
+static void s1f_gfx_request_reset(wpu_a2pico2_slot1_fast_t *f)
+{
+    s1f_rt_gen_bump(&f->gfx_reset_gen);
+}
+
+static int s1f_gfx_gen_newer(uint32_t target, uint32_t seen)
+{
+    return target != seen && (int32_t)(target - seen) > 0;
+}
+
+static int s1f_gfx_reconcile_to(wpu_a2pico2_slot1_fast_t *f,
+                                uint32_t target)
+{
+    int did;
+
+    if (target == 0u ||
+        !s1f_gfx_gen_newer(target, f->gfx_seen_reset_gen))
+        return 0;
+    did = wpu_gfx_slot1_reconcile_gen(target);
+    f->gfx_seen_reset_gen = target;
+    return did;
+}
+
 /* Apply an abort in the context that owns publication. */
 static void s1f_apply_abort(wpu_a2pico2_slot1_fast_t *f)
 {
@@ -235,9 +274,12 @@ static void s1f_apply_abort(wpu_a2pico2_slot1_fast_t *f)
          * synchronous CTRL.RESET apply, which stores ABORT_RESET
          * before calling here): plain reset, idle STATUS=0x00. */
         s1f_rt_request_reset(f);
-        /* A2-4294: defer GFX arena reset/owner release to Core 0 so a
-         * Core-1 reset can never race a Core-0 render. O(1) atomic. */
-        wpu_gfx_slot1_request_reset();
+        /* A2-4299 (CONC-01): bump the monotonic GFX reset generation
+         * (O(1) atomic) instead of setting a single global pending
+         * flag. Handoff snapshots it per bank so a post-reset job
+         * reconciles exactly its reset generation before executing
+         * and can never be wiped by a following worker step. */
+        s1f_gfx_request_reset(f);
     }
     f->resets++;
     /* No trailing abort_pending clear (FW-09): pending was consumed
@@ -302,6 +344,10 @@ static void s1f_try_handoff(wpu_a2pico2_slot1_fast_t *f)
     __atomic_store_n(&f->bank_rt_cancel_gen[bank],
                      __atomic_load_n(&f->rt_cancel_gen, __ATOMIC_ACQUIRE),
                      __ATOMIC_RELAXED);
+    /* A2-4299 (CONC-01): snapshot the GFX reset generation per bank
+     * alongside the RT snapshots before job_gen release. */
+    __atomic_store_n(&f->bank_gfx_reset_gen[bank],
+                     s1f_gfx_reset_gen_load(f), __ATOMIC_RELAXED);
     __sync_synchronize();
     __atomic_store_n(&f->job_gen, gen, __ATOMIC_RELEASE);
     f->pending_start = 0;
@@ -704,21 +750,29 @@ int wpu_a2pico2_slot1_fast_worker_step(wpu_a2pico2_slot1_fast_t *f,
     uint8_t bank;
     int reconciled;
 
+    uint32_t gfx_gen;
+
     if (f == NULL)
         return 0;
     if (budget == 0)
         budget = 64u;
-    /* A2-4294: Core 0 owns all GFX arena mutation. Reconcile a reset
-     * requested by Core 1 before touching another job (and even when
-     * no job is queued so the host/main loop can drain it promptly). */
-    reconciled = wpu_gfx_slot1_reconcile();
     if (f->w_active) {
+        /* In-flight job: never reconcile the live GFX reset generation
+         * here. Any reset that arrived after this job's handoff snapshot
+         * must remain pending for the next idle/job reconcile so it
+         * cannot be swallowed before s1f_worker_stale() discards the job. */
         if (s1f_worker_stale(f, f->w_gen)) {
             s1f_worker_release(f);
             return 1;
         }
         return s1f_worker_advance(f, budget);
     }
+    /* A2-4299 (CONC-01): when idle, reconcile GFX up to the generation
+     * loaded here, BEFORE checking job_gen. If a reset+post-reset
+     * handoff lands after this load, pickup below reconciles the job's
+     * snapshotted generation before executing it. */
+    gfx_gen = s1f_gfx_reset_gen_load(f);
+    reconciled = s1f_gfx_reconcile_to(f, gfx_gen);
     job_gen = __atomic_load_n(&f->job_gen, __ATOMIC_ACQUIRE);
     if (job_gen == 0u || job_gen == f->worker_seen_gen)
         return reconciled;
@@ -755,6 +809,17 @@ int wpu_a2pico2_slot1_fast_worker_step(wpu_a2pico2_slot1_fast_t *f,
                      __atomic_load_n(&f->bank_rt_cancel_gen[bank],
                                      __ATOMIC_ACQUIRE),
                      __ATOMIC_RELAXED);
+    /* A2-4299 (CONC-01): copy this job's per-bank GFX reset snapshot
+     * before any worker_ack_gen, then reconcile the GFX arena up to that
+     * snapshot before executing it. A newer reset on the other bank or
+     * live counter is never consumed here. */
+    __atomic_store_n(&f->w_gfx_reset_gen,
+                     __atomic_load_n(&f->bank_gfx_reset_gen[bank],
+                                     __ATOMIC_ACQUIRE),
+                     __ATOMIC_RELAXED);
+    if (s1f_gfx_reconcile_to(f, f->w_gfx_reset_gen))
+        reconciled = 1;
+    (void)reconciled;
     f->w_consumed = 0;
     f->w_crc = 0xFFFFFFFFu;
     memcpy(f->w_sha_h, s1f_h0, sizeof f->w_sha_h);
@@ -911,6 +976,10 @@ void wpu_a2pico2_slot1_fast_irq_abort(wpu_a2pico2_slot1_fast_t *f)
      * handoff snapshot will include this bump and reset will
      * dominate any cancel consumed by that pass. */
     s1f_rt_request_reset(f);
+    /* A2-4299 (CONC-01): record the GFX reset generation directly in
+     * the ISR too (FW-09 parity) so a reset preempting s1f_apply_abort
+     * cannot be lost before the next handoff snapshot. */
+    s1f_gfx_request_reset(f);
     /* A2-4003 FW-09: unconditionally store ABORT_RESET into the
      * single mailbox (release). Reset dominates a queued cancel:
      * s1f_apply_abort exchanges this one field and dispatches
