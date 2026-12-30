@@ -4,14 +4,18 @@
 Assembles apps/maux/woz_hgr_span.s (ca65/ld65, 65C02) and measures exact
 emulator cycles for:
   * per-span apply, k = 1,2,4,8,16,40 payload bytes, RAM-stream and
-    FIFO-stream ($C090,x in the emulator; hardware Slot-1 WPU data reg
-    read is the same 4-cycle lda abs) -- vs the A2-4209 section 6.2 model;
+    FIFO-stream (page-aligned $B000 emulator stand-in with inx; hardware
+    Slot-1 DATA-register cycles are reported separately as measured -
+    2*(4*spans+payload)) -- vs the A2-4209 section 6.2 model;
   * end-to-end replay of A2-4243 demo frame span streams
     (wireframe-torus32, solid-torus32, solid-cube, maze, frame 4 of 8,
     diffed vs frame 3) with bit-exact HGR output checks, cycles/frame
-    and effective FPS @ 1.023 MHz for RAM and FIFO paths, plus measured
-    full-frame copy, the 4-cycle dual-page flip, and A2-4209-modelled
-    dirty rows (792 cyc/row, labelled MODEL).
+    and effective FPS @ 1.023 MHz for RAM and FIFO paths (both measured
+    stand-in and hardware-adjusted FIFO), plus measured full-frame copy,
+    the 4-cycle dual-page flip, and A2-4209-modelled dirty rows
+    (792 cyc/row, labelled MODEL);
+  * page-select clamp checks (page $40 writes $4000 page, invalid $00/$60
+    clamp safely to $2000 page).
 Demo spans come from the real in-tree RP2350 gfx core
 (firmware/wpu-gfx/src/wpu_gfx_core.c, landed with PR #211): its encoder
 output is regrouped from flat diff order into (y, byte_off) HGR-row
@@ -147,7 +151,7 @@ class Emu:
         self.binary = binary
         self._n = 0
 
-    def run(self, mode, stream=b"", nspans=0, pagehi=0x20, preload=None):
+    def run(self, mode, stream=b"", nspans=0, pagehi=0x20, preload=None, dump_page=None):
         self._n += 1
         tag = self.work / f"r{self._n}"
         par = tag.with_name(tag.name + ".par"); par.write_bytes(bytes([mode, nspans & 255, (nspans >> 8) & 255, pagehi]))
@@ -158,13 +162,14 @@ class Emu:
         if mode == 0:
             cmd += ["--load", f"main:0x9000:{sf}"]
         elif mode == 1:
-            cmd += ["--load", f"main:0xC090:{sf}"]
+            cmd += ["--load", f"main:0xB000:{sf}"]
         elif mode == 3:
             cmd += ["--load", f"main:0x9000:{sf}"]
         if preload is not None:
             pf = tag.with_name(tag.name + ".pre"); pf.write_bytes(preload)
             cmd += ["--load", f"main:{pagehi << 8:#x}:{pf}"]
-        addr = pagehi << 8
+        dump_hi = pagehi if dump_page is None else dump_page
+        addr = dump_hi << 8
         cmd += ["--dump", f"main:0x{addr:04X}:8192"]
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
         m = re.search(r"HALT=HALT_PC cycles=(\d+)", r.stdout)
@@ -173,6 +178,25 @@ class Emu:
         dm = re.search(rf"main:\${addr:04X}: ([0-9a-fA-F ]+)", r.stdout)
         dump = bytes.fromhex(dm.group(1).replace(" ", ""))[:8192] if dm else b""
         return int(m.group(1)), dump
+
+def page_checks(emu):
+    """Verify $40 page-2 writes and $20 clamp for invalid $00/$60 pagehi."""
+    payload = bytes([0x81, 0x42, 0xA5])
+    stream = bytes([100, 0, 10, len(payload)]) + payload
+    exp = bytearray(8192)
+    for i, v in enumerate(payload):
+        exp[hgr_off(10 + i, 100)] = v
+    out = {}
+    cases = (("page_20", 0x20, 0x20), ("page_40", 0x40, 0x40),
+             ("invalid_00_clamps_20", 0x00, 0x20),
+             ("invalid_60_clamps_20", 0x60, 0x20))
+    for key, pagehi, dump_page in cases:
+        _cyc, dump = emu.run(0, stream, 1, pagehi=pagehi, dump_page=dump_page)
+        ok = dump == bytes(exp)
+        out[key] = ok
+        if not ok:
+            sys.exit(f"FAIL page select {key} pagehi={pagehi:#x} dump_page={dump_page:#x}")
+    return out
 
 def demo_frames(work):
     """Returns (frames[scene] = list of 8 HGR images or None, provenance)."""
@@ -218,15 +242,22 @@ def main():
     work = args.work or Path(tempfile.mkdtemp(prefix="a24249-bench-"))
     work.mkdir(parents=True, exist_ok=True)
     emu = Emu(work)
-    out = {"a2_hz": A2_HZ, "per_span": {}, "demos": {}}
+    out = {"a2_hz": A2_HZ, "fifo_standin_base": "0xB000",
+           "fifo_hw_adjust": "measured - 2*(4*spans + payload_bytes)",
+           "per_span": {}, "demos": {}}
 
     base_ram, _ = emu.run(0, b"", 0)
     base_fifo, _ = emu.run(1, b"", 0)
     print(f"baseline (nspans=0) RAM={base_ram} FIFO={base_fifo} cycles")
     for mode, label, base in ((0, "ram", base_ram), (1, "fifo", base_fifo)):
         out["per_span"][label] = {}
+        if label == "fifo":
+            out["per_span"]["fifo_hw"] = {}
         print(f"\nper-span ({label}), cycles = total - baseline:")
-        print(" k   measured  A2-4209-model  delta")
+        if label == "fifo":
+            print(" k   measured  hw_adjusted  A2-4209-model  delta")
+        else:
+            print(" k   measured  A2-4209-model  delta")
         for k in KS:
             payload = bytes((0x80 + i) & 0xFF for i in range(k))
             stream = bytes([100, 0, 10, k]) + payload
@@ -238,13 +269,30 @@ def main():
                 sys.exit(f"FAIL per-span bit-exact {label} k={k}")
             meas = cyc - base
             out["per_span"][label][str(k)] = meas
-            print(f" {k:<3} {meas:>8}  {MODEL_4209[k]:>13}  {meas - MODEL_4209[k]:>+6d}")
+            if label == "fifo":
+                hw = meas - 2 * (4 + k)
+                out["per_span"]["fifo_hw"][str(k)] = hw
+                print(f" {k:<3} {meas:>8} {hw:>12}  {MODEL_4209[k]:>13}  {meas - MODEL_4209[k]:>+6d}")
+            else:
+                print(f" {k:<3} {meas:>8}  {MODEL_4209[k]:>13}  {meas - MODEL_4209[k]:>+6d}")
+
+    for label in ("ram", "fifo", "fifo_hw"):
+        vals = out["per_span"][label]
+        pb = (vals["40"] - vals["1"]) / 39
+        ov = vals["1"] - pb
+        for kk in KS:
+            if abs(vals[str(kk)] - (ov + pb * kk)) > 0.5:
+                sys.exit(f"FAIL per-span linearity {label} k={kk} (fit ov={ov} pb={pb})")
+        out.setdefault("fit", {})[label] = {"overhead": ov, "per_byte": pb}
+
+    out["page_checks"] = page_checks(emu)
+    print("\npage select checks:", " ".join(f"{k}={'PASS' if v else 'FAIL'}" for k, v in out["page_checks"].items()))
 
     frames, prov = demo_frames(work)
     out["provenance"] = prov
     print(f"\ndemo provenance: {prov}")
     print("\nframe 4 vs 3 replay (bit-exact required):")
-    print("scene               payload spans rows  RAMcyc   RAMfps   FIFOcyc  FIFOfps  fullcyc flipfps rowcyc(MODEL) rowfps(MODEL)")
+    print("scene               payload spans rows  RAMcyc   RAMfps   FIFOcyc  FIFOfps  FIFOhwCyc FIFOhwFps fullcyc flipfps rowcyc(MODEL) rowfps(MODEL)")
     base_full, _ = emu.run(3, bytes(8192), 0)
     empty_full, _ = emu.run(3, bytes(8192), 0)
     full_cyc = base_full  # mode 3 has no span loop; startup included, note in json
@@ -289,29 +337,30 @@ def main():
                 _s, st = diff_to_spans(frames[si][f], frames[si][f - 1])
                 acc.append(st)
             avg_stats = {k: sum(a[k] for a in acc) / len(acc) for k in acc[0]}
+        fifo_hw_cyc = fifo_cyc - 2 * (4 * stats["spans"] + stats["payload_bytes"])
+        if fifo_hw_cyc <= 0:
+            sys.exit(f"FAIL demo FIFO hardware-adjusted cycles <= 0 {name}")
         row = {"stats": stats, "ram_cycles": ram_cyc, "ram_fps": A2_HZ / ram_cyc,
                "fifo_cycles": fifo_cyc, "fifo_fps": A2_HZ / fifo_cyc if fifo_cyc else 0,
+               "fifo_hw_cycles": fifo_hw_cyc,
+               "fifo_hw_fps": A2_HZ / fifo_hw_cyc,
                "full_frame_cycles_measured_mode3_incl_startup": full_cyc,
                "flip_cycles": 4, "flip_fps": A2_HZ / 4,
                "dirty_row_cycles_model_a2_4209": row_cyc_model,
                "dirty_row_fps_model": A2_HZ / row_cyc_model if row_cyc_model else 0,
                "bit_exact_ram": True, "bit_exact_fifo": True}
         if avg_stats is not None:
-            for label in ("ram", "fifo"):
-                pb = (out["per_span"][label]["40"] - out["per_span"][label]["1"]) / 39
-                ov = out["per_span"][label]["1"] - pb
-                for kk in KS:
-                    if abs(out["per_span"][label][str(kk)] - (ov + pb * kk)) > 0.5:
-                        sys.exit(f"FAIL per-span linearity {label} k={kk} (fit ov={ov} pb={pb})")
-                cyc_avg = ov * avg_stats["spans"] + pb * avg_stats["payload_bytes"]
+            for label in ("ram", "fifo", "fifo_hw"):
+                fit_l = out["fit"][label]
+                cyc_avg = fit_l["overhead"] * avg_stats["spans"] + fit_l["per_byte"] * avg_stats["payload_bytes"]
                 row[f"avg_frame_{label}_cycles_fit"] = cyc_avg
                 row[f"avg_frame_{label}_fps_fit"] = A2_HZ / cyc_avg
-                out.setdefault("fit", {})[label] = {"overhead": ov, "per_byte": pb}
             row["avg_stats_frames1_7"] = avg_stats
         out["demos"][name] = row
         print(f"{name:<20} {stats['payload_bytes']:>7} {stats['spans']:>5} {stats['dirty_rows']:>4}  "
-              f"{ram_cyc:>7} {row['ram_fps']:>8.1f} {fifo_cyc:>8} {row['fifo_fps']:>8.1f}  "
-              f"{full_cyc:>9} {row['flip_fps']:>7.0f} {row_cyc_model:>8} {row['dirty_row_fps_model']:>8.1f}")
+              f"{ram_cyc:>7} {row['ram_fps']:>8.1f} {fifo_cyc:>8} {row['fifo_fps']:>8.1f} "
+              f"{fifo_hw_cyc:>9} {row['fifo_hw_fps']:>9.1f}  "
+              f"{full_cyc:>7} {row['flip_fps']:>7.0f} {row_cyc_model:>8} {row['dirty_row_fps_model']:>8.1f}")
     out["full_frame_cycles_mode3"] = full_cyc
     print("\nRESULT PASS bit-exact RAM+FIFO per-span and demo frames")
     if args.json:

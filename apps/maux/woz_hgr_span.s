@@ -6,13 +6,15 @@
 ;
 ; Param block (bench harness, $7000): [0]=mode [1]=nspans lo [2]=nspans hi
 ;   [3]=page hi ($20 = $2000 page, $40 = $4000 page)
-; Modes: 0 = RAM stream at $9000 (srcp=$9000)   1 = FIFO stream at $C090
+; Modes: 0 = RAM stream at $9000 (srcp=$9000)   1 = FIFO stand-in at $B000
 ;        3 = full-frame copy $9000 -> HGR page (8192 B, comparison, no spans)
 ; RAM stream: spans {row_lo,row_hi,byte_off,len,payload...} back to back.
-; FIFO stream: same bytes, read via lda $C090,x (X = stream index; bench
-;   chunks streams to <256 B per emu run and resumes X=0/base $C090 --
-;   on hardware the same loop reads one DATA register (e.g. $C096),
-;   identical 4-cycle lda abs cost, no chunking needed).
+; FIFO stream: same bytes, read via lda $B000,x (page-aligned a2emu65
+;   stand-in; X = stream index, bench chunks streams to <240 B per emu run
+;   and resumes X=0/base $B000 so X never wraps or crosses a page). The
+;   inx step is stand-in-only (+2 cycles per byte); real Slot-1 hardware
+;   reads one DATA register ($C090-$C09F window, e.g. $C096) per byte with
+;   no inx, so hardware-adjusted cycles = measured - 2*(4*nspans+payload).
 ; Exit: jmp $0780 (a2emu65 halt-pc). ZP: F0 srcp F2 dstp F4 cnt F6 len
 ;   F7 byte_off F8 row F9 page_hi.
 ; ABI: standalone bench/consumer body loaded at $0800. Clobbers A, X, Y
@@ -21,10 +23,11 @@
 ; Preconditions per span (enforced by woz_hgr_apply_ref / the RP2350
 ;   producer, not re-checked in this bounded bench loop): row < 192,
 ;   byte_off < 40, 1 <= len, byte_off + len <= 40. The FIFO path uses
-;   lda $C090,x only as an a2emu65 streaming stand-in (chunks stay <240
-;   bytes so X cannot wrap); real Slot-1 hardware reads one DATA register
-;   ($C090-$C09F window, e.g. $C096) per byte at the same 4-cycle cost.
-; Page select is masked to $20/$40 ($2000/$4000 HGR pages).
+;   lda $B000,x only as a page-aligned a2emu65 stand-in for repeated
+;   reads of a Slot-1 DATA register ($C090-$C09F, e.g. $C096); inx is
+;   stand-in overhead and is reported separately as hardware-adjusted.
+; Page select is clamped to $20/$40 ($2000/$4000 HGR pages): only $40
+;   selects page 2; every other value selects page 1 ($20).
 
         .setcpu "65C02"
         .org $0800
@@ -37,15 +40,16 @@ OFF     = $F7
 ROW     = $F8
 PAGEHI  = $F9
 PAR     = $7000
-FIFO    = $C090
+FIFO    = $B000
 
         .export start, apply_ram, apply_fifo
 
 start:
         lda PAR+3
-        and #$60
-        sta PAGEHI
-        sta CNT+1               ; overwritten by PAR+2 below (same size/cycles)
+        cmp #$40
+        beq @p2
+        lda #$20
+@p2:    sta PAGEHI
         lda PAR+1
         sta CNT
         lda PAR+2
@@ -65,8 +69,7 @@ full_main:
         sta SRCP
         lda #$90
         sta SRCP+1
-        lda #0
-        sta DSTP
+        stz DSTP
         lda PAGEHI
         sta DSTP+1
         lda #32
@@ -147,7 +150,7 @@ ram_copy:
 ram_done:
         jmp $0780
 
-; ---- FIFO mode: stream at $C090, X = stream index -------------------------
+; ---- FIFO mode: stream at $B000, X = stream index (stand-in + inx) --------
 apply_fifo:
 fifo_main:
         ldx #0
