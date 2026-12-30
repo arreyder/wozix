@@ -1,0 +1,171 @@
+From 4dc5aaa8888b414a5283e1ec029f1bf6abf75d42 Mon Sep 17 00:00:00 2001
+From: apple2-lab <apple2-lab@wozix.invalid>
+Date: Wed, 23 Dec 2026 19:18:12 -0600
+Subject: [PATCH] [PATCH] A2-1619: process priorities -- per-pid nice,
+ nice-weighted
+
+ timeslice, SYS_CRED ops 7/8
+
+K_NICE (sched.s) is a flat signed byte a pid, -20..+19, default 0.
+SCH_QSET turns it into the pid's timeslice at every dispatch:
+QUANTUM_TICKS - (nice >> 2), floored at one tick, so nice 0..3 keeps
+the old fixed 4-tick slice, -20 gets 9 and 12..19 get 1. Round-robin
+order is unchanged (no starvation). Spawn and fork copy the parent's
+nice in PRC_CRED_INH. SYS_CRED ops 7 (get) and 8 (set, clamped; root
+any, others only their own uid's pids and only up) live in the LC bank
+1 island at B1_NICE ($D02A, os/maux/direct/bank1_nice.inc).
+---
+ inc/direct.equ          |  3 +++
+ inc/sc.proc.equ         | 13 ++++++++++++
+ src/kernel/procspawn2.s |  8 ++++++--
+ src/kernel/sched.s      | 45 ++++++++++++++++++++++++++++++++++-------
+ 4 files changed, 60 insertions(+), 9 deletions(-)
+
+diff --git a/inc/direct.equ b/inc/direct.equ
+index 4f67a1d..44007f1 100644
+--- a/inc/direct.equ
++++ b/inc/direct.equ
+@@ -33,3 +33,6 @@ B1_SIG_TST   equ   $D015
+ B1_SIG_ZRO   equ   $D018
+ B1_SIG_INH   equ   $D01B
+ B1_SIG_DSP   equ   $D01E
++*-- A2-1619: SYS_CRED ops 7/8 (get/set nice), after the A2-1381 PTY
++*-- three ($D021/$D024/$D027, equ'd in procdev.s).
++B1_NICE      equ   $D02A
+diff --git a/inc/sc.proc.equ b/inc/sc.proc.equ
+index e460fac..11ac233 100644
+--- a/inc/sc.proc.equ
++++ b/inc/sc.proc.equ
+@@ -503,6 +503,19 @@ CRED_SETGID equ   4
+ * --                      none or the slot is free).
+ CRED_SETSID equ   5
+ CRED_GETSID equ   6
++* -- A2-1619: process priority (nice), the LC bank 1 island's
++* -- b1_nice (os/maux/direct/bank1_nice.inc). A signed byte a pid,
++* -- -20..+19, default 0, inherited by spawn and fork; the
++* -- scheduler turns it into the pid's timeslice (sched.s SCH_QSET).
++* --   op 7 CRED_GETNICE  a = a pid (0 = the caller): its nice, in A
++* --                      (sign-extend the byte). ERR_INVAL past 47.
++* --   op 8 CRED_SETNICE  a = a pid (0 = the caller), b = the new
++* --                      nice, clamped to -20..+19. Root may set
++* --                      any pid to anything; anyone else only its
++* --                      own uid's pids, and only up (nicer):
++* --                      ERR_PERM.
++CRED_GETNICE equ  7
++CRED_SETNICE equ  8
+ * -- SYS_XUNLINK (apple2-lab local, patch 0046, cutseg.s
+ * -- CSEG_XU via procdev.s CSEG_XU_TRAMP): atomic, type-
+ * -- constrained DESTROY. Parm is 3 bytes [mode,
+diff --git a/src/kernel/procspawn2.s b/src/kernel/procspawn2.s
+index 6dee542..5aa2860 100644
+--- a/src/kernel/procspawn2.s
++++ b/src/kernel/procspawn2.s
+@@ -1122,8 +1122,10 @@ PRC_CRED    lda   #3
+ :sess       cmp   #CRED_SETSID
+             beq   :setsid
+             cmp   #CRED_GETSID
+-            bne   :badj
+-            lda   PRC_PARM+1      ;a pid
++            beq   :getsid
++            jmp   B1_NICE         ;A2-1619: ops 7/8 (and the rest:
++                                  ;ERR_INVAL) in the LC bank 1 island
++:getsid     lda   PRC_PARM+1      ;a pid
+             cmp   #PCB_COUNT
+             bcs   :badj
+             jsr   PRC_SIG_RD
+@@ -1147,6 +1149,8 @@ PRC_CRED_INH
+             sta   K_UID_HI,x
+             lda   K_GID,y
+             sta   K_GID,x
++            lda   K_NICE,y        ;A2-1619: and its nice
++            sta   K_NICE,x
+             rts
+ 
+ *-- PRC_CRED_SPAWN -- the same, then a set-user-ID pair the loader
+diff --git a/src/kernel/sched.s b/src/kernel/sched.s
+index 63a9e93..af57dd1 100644
+--- a/src/kernel/sched.s
++++ b/src/kernel/sched.s
+@@ -150,6 +150,15 @@ K_STATE_SHD ds PCB_COUNT+1   ;A2-1059 P3.2: per pid, the last
+                              ;column stays coherent by
+                              ;construction; anything that can
+                              ;strand a queued pid clears it here.
++K_NICE      ds PCB_COUNT     ;A2-1619: per pid, the signed nice
++                             ;value -20..+19 (0 = default). Main
++                             ;RAM, FLAT, straight-indexed by pid.
++                             ;Read by SCH_QSET at every dispatch
++                             ;(the quantum), written only by the
++                             ;island's SYS_CRED op 8 (clamped)
++                             ;and PRC_CRED_INH (spawn and fork
++                             ;copy the parent's, so a reused pid
++                             ;never keeps its last occupant's).
+ K_TICK_HOOK    ds  2         ;optional per-tick poll hook.
+                              ;Defaults to a no-op; process.s
+                              ;installs TTY_POLL when a tty-
+@@ -428,6 +437,31 @@ PCB_BANK0   stz   BANKSEL
+ PCB_ANX_OFF sta   RAMWRTMAIN
+             rts
+ 
++*---------------------------------------------------------------
++* SCH_QSET -- A2-1619: A = pid -> K_QUANTUM = its timeslice by
++* nice, QUANTUM_TICKS - (nice >> 2) (arithmetic shift), floored
++* at 1 tick: nice -20 -> 9, -10 -> 7, 0..3 -> 4 (the old fixed
++* slice, so an un-niced machine schedules exactly as before),
++* 10 -> 2, 12..19 -> 1. Round-robin order is untouched, so a +19
++* job still gets a turn every pass (no starvation); a CPU-bound
++* pid's share is proportional to its slice. The floor is load-
++* bearing: SCH_TICK's `dec K_QUANTUM` must never start at 0.
++* Clobbers A, X, C.
++*---------------------------------------------------------------
++SCH_QSET    tax
++            lda   K_NICE,x
++            cmp   #$80                    ;C = sign
++            ror   a
++            cmp   #$80
++            ror   a                       ;nice >> 2: -5..+4
++            eor   #$FF                    ;-(n) - 1
++            clc
++            adc   #QUANTUM_TICKS+1        ;4 - n: 0..9
++            bne   :qok
++            inc   a                       ;floor 1
++:qok        sta   K_QUANTUM
++            rts
++
+ * See K.SCHED.TXT: "PCB_RD_FIELDS -- A = field offset (within"
+ *---------------------------------------------------------------
+ * CWD_PTR_FOR -- A = pid, K_CWD_PTR = that entry in the annex
+@@ -688,8 +722,7 @@ SCH_DISPATCH
+ 
+             lda   K_SW_INPID
+             sta   K_CURPID
+-            lda   #QUANTUM_TICKS
+-            sta   K_QUANTUM
++            jsr   SCH_QSET                       ;A2-1619: by nice
+ 
+             lda   K_SW_INBANK
+             sta   K_CURBANK                      ;shadow
+@@ -801,9 +834,8 @@ SCH_SWITCH
+ * -- C1 FIX: reset K_QUANTUM here too, not only on a real
+ * -- switch, else the next tick's dec wraps 0->$FF and skips
+ * -- SCH_SWITCH for 255 ticks. Full story: docs/SCHED.md.
+-            lda   #QUANTUM_TICKS
+-            sta   K_QUANTUM
+-            rts
++            lda   K_SW_OUTPID                   ;A2-1619: the
++            jmp   SCH_QSET                      ;one it keeps
+ 
+ :deadlock   ;-- v1 known limitation (docs/SCHED.md): no idle
+             ;process. -- Park, inspectable, rather than corrupt
+@@ -913,8 +945,7 @@ SCH_SWITCH
+             sta   K_TARGETSP
+             lda   K_SW_INPID
+             sta   K_CURPID
+-            lda   #QUANTUM_TICKS
+-            sta   K_QUANTUM
++            jsr   SCH_QSET                        ;A2-1619
+             lda   #1
+             sta   K_SWITCH
+             inc   K_SW_COUNT
+-- 
+2.53.0
+

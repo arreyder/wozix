@@ -1,0 +1,157 @@
+--- a/os/maux/vfs/minix_ro.c
++++ b/os/maux/vfs/minix_ro.c
+@@ -661,11 +661,29 @@
+     return 1;
+ }
+ 
++uint16_t mx_uid;
++uint16_t mx_gid;
++
++__attribute__((noinline)) uint8_t mx_perm(const mx_inode_t *in, uint8_t want)
++{
++    uint8_t m = (uint8_t)in->mode;      /* group and other */
++
++    if (!mx_uid)
++        return 0;
++    if (in->uid == mx_uid)              /* owner: bits 6-8 */
++        m = (uint8_t)((uint8_t)(in->mode >> 8) << 2 | m >> 6);
++    else if (in->gid == mx_gid)
++        m >>= 3;
++    return (m & want) != want;
++}
++
+ int mx_dir_scan(mx_fs_t *fs, const mx_inode_t *dir, const char *name, unsigned nlen,
+                 uint32_t *pos_out, uint16_t *ino_out)
+ {
+     uint32_t zbase;
+ 
++    if (mx_perm(dir, 1))
++        return MX_EACCES;
+     for (zbase = 0; dir->size >= zbase + MX_DIRENT_SIZE; zbase += MX_ZONE_SIZE) {
+         const uint8_t *zone;
+         uint32_t left = dir->size - zbase;
+--- a/os/maux/vfs/minix_ro.h
++++ b/os/maux/vfs/minix_ro.h
+@@ -35,6 +35,7 @@
+ /* Self-contained errno-style codes (negative). */
+ #define MX_OK        0
+ #define MX_EPERM    (-1)
++#define MX_EACCES  (-13)
+ #define MX_ENOENT   (-2)
+ #define MX_EIO      (-5)
+ #define MX_EEXIST  (-17)
+@@ -117,6 +118,18 @@
+  * trailing "/", 30-char names). On success fills ino_out/inode_out. */
+ int mx_lookup(mx_fs_t *fs, const char *path, uint16_t *ino_out, mx_inode_t *inode_out);
+ 
++/* A2-893: who is asking. uid 0 (the default) is root and may do anything.
++ * mx_perm: 0 if the caller may do `want` (4 read, 2 write, 1 search or
++ * execute) to the inode, by its owner, group or other bits, else 1.
++ * Searching a directory (mx_dir_scan: every path walk, every entry looked
++ * for) needs search permission on it; adding or removing an entry, write
++ * and search; in a sticky directory (01000) only the owner of the directory
++ * or of the entry may remove or rename it. A file or directory the caller
++ * creates is the caller's. All refusals are MX_EACCES. */
++extern uint16_t mx_uid;
++extern uint16_t mx_gid;
++uint8_t mx_perm(const mx_inode_t *in, uint8_t want);
++
+ /* Iterate a directory: *pos is a byte cursor (start 0). Returns 1 on an entry,
+  * 0 at EOF, < 0 on error. */
+ int mx_readdir(mx_fs_t *fs, const mx_inode_t *dir, uint32_t *pos, mx_dirent_t *out);
+--- a/os/maux/vfs/minix_rw.c
++++ b/os/maux/vfs/minix_rw.c
+@@ -609,6 +609,16 @@
+     return rw_dir_write_ent(fs, parentIno, pos, childIno, name);
+ }
+ 
++/* A2-893: 1 if `dir` is sticky and the caller owns neither it nor inode ino. */
++static __attribute__((noinline)) uint8_t rw_sticky(mx_fs_t *fs, const mx_inode_t *dir, uint16_t ino)
++{
++    mx_inode_t v;
++
++    if (!mx_uid || !(dir->mode & 01000) || dir->uid == mx_uid)
++        return 0;
++    return mx_read_inode(fs, ino, &v) != MX_OK || v.uid != mx_uid;
++}
++
+ static int rw_dir_remove(mx_fs_t *fs, uint16_t parentIno, const char *name, uint16_t *ino_out)
+ {
+     mx_inode_t dir;
+@@ -616,9 +626,13 @@
+     int e;
+     if (mx_read_inode(fs, parentIno, &dir) != MX_OK)
+         return MX_EINVAL;
++    if (mx_perm(&dir, 3))
++        return MX_EACCES;
+     e = rw_dir_find(fs, &dir, name, slen(name), &pos, ino_out);
+     if (e != MX_OK)
+         return e;
++    if (rw_sticky(fs, &dir, *ino_out))
++        return MX_EACCES;
+     e = rw_dir_write_ent(fs, parentIno, pos, 0, 0);
+     return e == MX_OK ? MX_OK : MX_EIO;
+ }
+@@ -734,6 +748,8 @@
+         return e;
+     if (!mx_is_dir(&pin))
+         return MX_ENOTDIR;
++    if (mx_perm(&pin, 3))
++        return MX_EACCES;
+     return MX_OK;
+ }
+ 
+@@ -798,6 +814,8 @@
+     mx_irq_gap();
+     inode_zero(&ni);
+     ni.mode = (uint16_t)(MX_IFREG | (mode & 07777u));
++    ni.uid = mx_uid;
++    ni.gid = mx_gid;
+     ni.nlinks = 1;
+     if (rw_write_inode(fs, nino, &ni) != MX_OK) {
+         rw_free_inode(fs, nino);
+@@ -833,6 +851,8 @@
+     }
+     inode_zero(&ni);
+     ni.mode = (uint16_t)(MX_IFDIR | (mode & 07777u));
++    ni.uid = mx_uid;
++    ni.gid = mx_gid;
+     ni.nlinks = 2;
+     ni.size = 2u * MX_DIRENT_SIZE;
+     ni.zone[0] = z;
+@@ -1034,6 +1054,8 @@
+         return e;
+     if (!mx_is_dir(&tmp))
+         return MX_ENOTDIR;
++    if (mx_perm(&tmp, 3))
++        return MX_EACCES;
+     e = rw_split(new_path, rw_pathbuf, sizeof rw_pathbuf,
+                  rw_newname, sizeof rw_newname);
+     if (e)
+@@ -1043,6 +1065,8 @@
+         return e;
+     if (!mx_is_dir(&tmp))
+         return MX_ENOTDIR;
++    if (mx_perm(&tmp, 3))
++        return MX_EACCES;
+     e = mx_lookup(fs, old_path, &oino, &tmp);
+     if (e)
+         return e;
+@@ -1087,6 +1111,8 @@
+         e = rw_dir_find(fs, &tmp, rw_oldname, slen(rw_oldname), &pos, &tino);
+         if (e)
+             return e;
++        if (rw_sticky(fs, &tmp, tino))
++            return MX_EACCES;
+         e = rw_dir_write_ent(fs, opino, pos, tino, rw_newname);
+         if (e)
+             return e;
+@@ -1098,6 +1124,8 @@
+      * accepted class: allocated, never dangling, fsck-repairable.
+      * A2-632: one gap after the lookup phase, as in CREATE, to split the
+      * masked stretch; the free-range and flush internals carry their own. */
++    if (mx_read_inode(fs, opino, &tmp) != MX_OK || rw_sticky(fs, &tmp, oino))
++        return MX_EACCES;
+     mx_irq_gap();
+     e = rw_dir_add(fs, npino, rw_newname, oino);
+     if (e != MX_OK)

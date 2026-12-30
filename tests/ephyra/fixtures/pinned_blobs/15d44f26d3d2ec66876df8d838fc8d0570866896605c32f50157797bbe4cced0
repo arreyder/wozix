@@ -1,0 +1,136 @@
+/* A2-1664: portable C99/65C02 client helper for UOV verification
+ * over the WPU $C0nX MMIO window (ops 8/9, see wpu_uov_svc.h).
+ *
+ * Zero-heap, 16-bit safe (no uint64_t, no size_t-sized lengths in
+ * the ABI: all lengths are uint16_t), and transport-agnostic: the
+ * caller supplies register read/write callbacks. The guest-side
+ * convenience constructor binds them to a volatile slot window
+ * pointer ($C0n0). On cc65/LLVM-MOS the window pointer must come
+ * from the caller's slot map; nothing here assumes it.
+ *
+ * Capability handling: the window ID register is probed first.
+ * If the device is absent (or transport is NULL) and a fallback
+ * hook is supplied, the hook runs instead (caller software verify);
+ * without a hook the call returns WPU_UOV_ERR_NO_DEVICE. A present
+ * device that reports invalid/malformed is NEVER silently passed
+ * to the fallback: REJECT and MALFORMED are terminal.
+ */
+#ifndef WPU_UOV_CLIENT_H
+#define WPU_UOV_CLIENT_H
+
+#include <stdint.h>
+#include <stddef.h>
+
+#define WPU_UOV_CLIENT_ID 0x57 /* 'W', value of window ID register */
+#define WPU_UOV_STAGING_MAX_PK 2048u
+
+typedef enum {
+    WPU_UOV_OK = 0,
+    WPU_UOV_REJECT = 1,
+    WPU_UOV_ERR_PARAM = -1,      /* bad args / params do not fit staging */
+    WPU_UOV_ERR_TRANSPORT = -2,  /* implausible window response */
+    WPU_UOV_ERR_NO_DEVICE = -3,  /* no WPU, no fallback supplied */
+    WPU_UOV_ERR_MALFORMED = -4   /* device reported malformed framing */
+} wpu_uov_status_t;
+
+typedef struct {
+    void *ctx;
+    uint8_t (*read)(void *ctx, uint8_t reg);
+    void (*write)(void *ctx, uint8_t reg, uint8_t val);
+} wpu_uov_transport_t;
+
+/* Software-verify fallback hook. Return convention matches
+ * uov_verify: 1 valid, 0 invalid, <0 malformed. */
+typedef int (*wpu_uov_fallback_t)(uint8_t v, uint8_t o,
+                                  const uint8_t *pk, uint16_t pk_len,
+                                  const uint8_t *sig, uint16_t sig_len,
+                                  const uint8_t *digest, uint16_t digest_len);
+
+/* Bind a transport to a volatile MMIO slot window at base ($C0n0). */
+void wpu_uov_client_init_window(wpu_uov_transport_t *tp, volatile uint8_t *window);
+
+/* --- chunked streaming client (A2-1668) --- */
+/* Software fallback for the streaming path (uint32 pk length, so
+ * >64KiB keys are representable). Same 1/0/<0 convention. */
+typedef int (*wpu_uov_stream_fallback_t)(uint8_t v, uint8_t o,
+                                         const uint8_t *pk, uint32_t pk_len,
+                                         const uint8_t *sig, uint16_t sig_len,
+                                         const uint8_t *digest, uint16_t digest_len);
+
+typedef struct {
+    const wpu_uov_transport_t *tp;
+    uint32_t pk_expected;
+    uint32_t pk_fed;
+    uint8_t started;
+} wpu_uov_stream_client_t;
+
+/* Begin a device streaming session: probe, STREAM_INIT, feed
+ * sig||digest. Returns a wpu_uov_status_t. Device-only: on absent
+ * device returns WPU_UOV_ERR_NO_DEVICE (use the _mem helper or the
+ * CLI's own fallback decision for that case). */
+int wpu_uov_stream_client_begin(wpu_uov_stream_client_t *cs,
+                                const wpu_uov_transport_t *tp,
+                                uint8_t v, uint8_t o, uint32_t pk_len,
+                                const uint8_t *sig, uint16_t sig_len,
+                                const uint8_t *digest, uint16_t digest_len);
+/* Feed pk bytes (split internally into <=1024B chunks, each
+ * committed with a STREAM_CHUNK op). */
+int wpu_uov_stream_client_chunk(wpu_uov_stream_client_t *cs,
+                                const uint8_t *data, uint32_t len);
+/* STREAM_FINAL -> status. */
+int wpu_uov_stream_client_finish(wpu_uov_stream_client_t *cs);
+
+/* Buffer-to-buffer streaming verify: device path when present,
+ * fallback hook when absent. Lengths are uint32_t (pk may exceed
+ * 64KiB at NIST scale); sig/digest lengths stay uint16_t and must
+ * match n/o exactly. Parameter limits match uov_stream
+ * (v+o <= 128, o <= 64). */
+int wpu_uov_stream_verify_mem(const wpu_uov_transport_t *tp,
+                              wpu_uov_stream_fallback_t fallback,
+                              uint8_t v, uint8_t o,
+                              const uint8_t *pk, uint32_t pk_len,
+                              const uint8_t *sig, uint16_t sig_len,
+                              const uint8_t *digest, uint16_t digest_len);
+
+/* Verify a UOV signature (digest form) through the WPU window.
+ * v/o are the UOV parameters (profile: v=12, o=8). Lengths must
+ * match the parameterized sizes exactly, as in uov_verify. */
+/* --- streaming SHAKE256 client (A2-1672, MMIO ops 13/14/15) --- */
+/* Software fallback hook for the SHAKE path. Returns 0 ok, <0 failure. */
+typedef int (*wpu_shake_fallback_t)(const uint8_t *data, uint32_t len,
+                                    uint8_t *out, uint8_t out_len);
+
+typedef struct {
+    const wpu_uov_transport_t *tp;
+    uint8_t out_len;
+    uint8_t started;
+} wpu_shake_client_t;
+
+/* Begin a device SHAKE256 session (probe + SHAKE-INIT with the
+ * requested output length, 1..64). Device-only: absent device
+ * returns WPU_UOV_ERR_NO_DEVICE (see the _mem helper for the
+ * fallback decision). */
+int wpu_shake_client_begin(wpu_shake_client_t *cs,
+                           const wpu_uov_transport_t *tp, uint8_t out_len);
+/* Feed message bytes (split internally into <=1024 B chunks, each
+ * committed with a SHAKE-CHUNK op; device bound is 2048 B). */
+int wpu_shake_client_chunk(wpu_shake_client_t *cs,
+                           const uint8_t *data, uint32_t len);
+/* SHAKE-FINAL, then read out_len digest bytes back via FEED. */
+int wpu_shake_client_finish(wpu_shake_client_t *cs, uint8_t *out);
+
+/* Buffer-to-buffer SHAKE256: device path when present, fallback
+ * hook when absent. Same status codes as the UOV paths. */
+int wpu_shake256_digest_mem(const wpu_uov_transport_t *tp,
+                            wpu_shake_fallback_t fallback,
+                            const uint8_t *data, uint32_t len,
+                            uint8_t *out, uint8_t out_len);
+
+int wpu_uov_mmio_verify(const wpu_uov_transport_t *tp,
+                        wpu_uov_fallback_t fallback,
+                        uint8_t v, uint8_t o,
+                        const uint8_t *pk, uint16_t pk_len,
+                        const uint8_t *sig, uint16_t sig_len,
+                        const uint8_t *digest, uint16_t digest_len);
+
+#endif

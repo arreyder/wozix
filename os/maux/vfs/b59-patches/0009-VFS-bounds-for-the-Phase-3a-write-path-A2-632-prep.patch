@@ -1,0 +1,214 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Agent 4 <agent-4@wozix.invalid>
+Date: Tue, 8 Dec 2026 12:00:00 -0600
+Subject: [PATCH] VFS: bounds for the Phase 3a write path (A2-632 prep)
+
+From the A2-625 proposal (blocked: 59,168-cycle WRITE stretch, CREATE
+11,022, TRUNC 6,694, write-path stack $0192/18 B), plus the two A2-625
+tooling gaps and one CREATE / one TRUNC phase-boundary gap toward the
+5,500-cycle interrupt window.
+
+- rw_bit_alloc skips full bytes and gaps every 64 bits (was a per-bit
+  32-bit scan with a gap every 256 bits).
+- mx_flush_slot is always-inline: one hardware-stack frame (6 B) less on
+  the evict -> write-back -> SmartPort chain (static $017E -> $0184).
+- rw_write_inode is a 64 B little-endian copy (was a ~2,625-cycle
+  field-by-field encode); mx_copy64 is now shared.
+- mx_create gaps after rw_alloc_inode and mx_truncate gaps before the
+  final rw_write_inode, splitting the CREATE/TRUNC masked stretches.
+- The p13 and minix-vfs-sim mos-sim harnesses build with MX_PATH_MAX=16
+  (their C stack ran into .bss at 64 KiB), and all three mos-sim
+  harnesses now fail fast unless $FFF0 - __bss_end >= 600 (600 B of C
+  stack room), read from the link map.
+---
+diff --git a/os/maux/vfs/minix_ro.c b/os/maux/vfs/minix_ro.c
+index 0bedcd4..7c446ca 100644
+--- a/os/maux/vfs/minix_ro.c
++++ b/os/maux/vfs/minix_ro.c
+@@ -19,7 +19,7 @@ void mx_zero(uint8_t *p, unsigned from, unsigned to)
+ 
+ /* A2-614: 64-byte copy, 8x unrolled (libc memcpy costs ~1,390 cycles for an
+  * inode on the 6502; this is about half). */
+-static void mx_copy64(void *dst, const void *src)
++void mx_copy64(void *dst, const void *src)
+ {
+     uint8_t *o = (uint8_t *)dst;
+     const uint8_t *q = (const uint8_t *)src;
+@@ -44,7 +44,10 @@ static uint32_t rd32(const uint8_t *p)
+ }
+ 
+ /* Flush one dirty slot via the pair-write ordering rule (2z, then 2z+1). */
+-static int mx_flush_slot(mx_fs_t *fs, mx_cache_slot_t *s)
++/* A2-632 (from the A2-625 proposal): always inline -- one hardware-stack frame (6 B) less on
++ * the write path's evict -> write-back -> SmartPort chain. */
++static inline __attribute__((always_inline))
++int mx_flush_slot(mx_fs_t *fs, mx_cache_slot_t *s)
+ {
+     if (!s->valid || !s->dirty)
+         return MX_OK;
+diff --git a/os/maux/vfs/minix_ro.h b/os/maux/vfs/minix_ro.h
+index 792be62..2203c1d 100644
+--- a/os/maux/vfs/minix_ro.h
++++ b/os/maux/vfs/minix_ro.h
+@@ -133,6 +133,7 @@ int32_t mx_read(mx_fs_t *fs, const mx_inode_t *ino, uint32_t offset, void *buf,
+ #define MX_GAP_BYTES 128u
+ void mx_irq_gap(void);
+ void mx_zero(uint8_t *p, unsigned from, unsigned to);
++void mx_copy64(void *dst, const void *src); /* 64 B, unrolled (A2-614) */
+ 
+ /* Resolve logical block -> absolute zone (0 = hole). Returns MX_OK, or MX_EIO
+  * when any zone taken from the inode or an indirect block falls outside
+diff --git a/os/maux/vfs/minix_rw.c b/os/maux/vfs/minix_rw.c
+index fccb4d8..2c7879f 100644
+--- a/os/maux/vfs/minix_rw.c
++++ b/os/maux/vfs/minix_rw.c
+@@ -46,13 +46,24 @@ static void inode_zero(mx_inode_t *in)
+ static uint32_t rw_bit_alloc(uint8_t *map, uint32_t max)
+ {
+     uint32_t n;
+-    for (n = 1; n <= max; ++n) {
+-        if (!(n & 0xFFu))
+-            mx_irq_gap(); /* A2-614: up to 8192 bits per bitmap zone */
+-        if (!(map[n >> 3] & (uint8_t)(1u << (n & 7)))) {
+-            map[n >> 3] |= (uint8_t)(1u << (n & 7));
+-            return n;
++    /* A2-632 (from the A2-625 proposal): skip full bytes and gap every 64 bits. The per-bit
++     * loop with a gap every 256 bits held I=1 for 59,168 cycles in EMU
++     * (one WRITE's zone allocation), over a 60 Hz tick. */
++    n = 1;
++    while (n <= max) {
++        uint8_t b = map[n >> 3];
++        if (b == 0xFFu) {
++            n = (n | 7u) + 1u;              /* next byte */
++        } else {
++            uint8_t bit = (uint8_t)(1u << (n & 7));
++            if (!(b & bit)) {
++                map[n >> 3] = (uint8_t)(b | bit);
++                return n;
++            }
++            ++n;
+         }
++        if (!(n & 0x3Fu))
++            mx_irq_gap();
+     }
+     return 0;
+ }
+@@ -127,6 +138,13 @@ static int rw_write_inode(mx_fs_t *fs, uint16_t ino, const mx_inode_t *in)
+     if (!z)
+         return MX_EIO;
+     p = z + off;
++#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
++    /* A2-632 (from the A2-625 proposal): as mx_read_inode (A2-614), a copy on LE; the field
++     * encode cost 2,625 masked cycles per call in EMU. */
++    (void)k;
++    mx_irq_gap();
++    mx_copy64(p, in);
++#else
+     wr16(p + 0, in->mode);
+     wr16(p + 2, in->nlinks);
+     wr16(p + 4, in->uid);
+@@ -137,6 +155,7 @@ static int rw_write_inode(mx_fs_t *fs, uint16_t ino, const mx_inode_t *in)
+     wr32(p + 20, in->ctime);
+     for (k = 0; k < 10; ++k)
+         wr32(p + 24 + k * 4, in->zone[k]);
++#endif
+     return MX_OK;
+ }
+ 
+@@ -518,6 +537,10 @@ int mx_create(mx_fs_t *fs, const char *path, uint16_t mode, uint16_t *ino_out)
+     nino = rw_alloc_inode(fs);
+     if (!nino)
+         return MX_ENOSPC;
++    /* A2-632: bound the CREATE masked stretch (EMU 11,022): the lookup +
++     * alloc phase above runs ~3-4 K cycles, so one gap here keeps both
++     * halves under the 5,500-cycle interrupt window. */
++    mx_irq_gap();
+     inode_zero(&ni);
+     ni.mode = (uint16_t)(MX_IFREG | (mode & 07777u));
+     ni.nlinks = 1;
+@@ -656,6 +679,10 @@ int mx_truncate(mx_fs_t *fs, uint16_t ino, uint32_t new_size)
+         }
+         in.size = new_size;
+     }
++    /* A2-632: bound the TRUNC masked stretch (EMU 6,694): the free phase
++     * above runs ~3-4 K cycles, so one gap here keeps both halves under
++     * the 5,500-cycle interrupt window. */
++    mx_irq_gap();
+     if (rw_write_inode(fs, ino, &in) != MX_OK)
+         return MX_EIO;
+     return MX_OK;
+diff --git a/scripts/test-m7-b59stub-sim.sh b/scripts/test-m7-b59stub-sim.sh
+index bfb0d73..009ac2d 100644
+--- a/scripts/test-m7-b59stub-sim.sh
++++ b/scripts/test-m7-b59stub-sim.sh
+@@ -47,12 +47,22 @@ assert fixed in s, "cannot find the fixed b59_read_blk512 prologue"
+ open(sys.argv[2], "w").write(s.replace(fixed, old, 1))
+ PY
+ 
++ck_stack_room() { # <map> <what>: the C stack lives between __bss_end and
++    # $FFF0 in mos-sim's 64 KiB; fail fast under 600 B (A2-632: the p13
++    # failure mode was a silent BRK once VFS text grew into the stack).
++    _bss=$(awk '/__bss_end =/ {print $1}' "$1")
++    [ -n "$_bss" ] || { echo "test-m7-b59stub-sim: no __bss_end in $1" >&2; exit 1; }
++    _room=$((0xFFF0 - 16#$_bss))
++    echo "$2: __bss_end=0x$_bss, C stack room = ${_room} B"
++    [ "$_room" -ge 600 ] || { echo "test-m7-b59stub-sim: $2 C stack room ${_room} B < 600 B" >&2; exit 1; }
++}
+ build() { # build <asm> <out-elf>
+     "$LLVM/mos-sim-clang" -mcpu=mos65c02 -Oz -Wall -Wextra \
+         -Wa,--defsym,P1_MAINCALL=0x0300 \
+         -Wa,--defsym,SP_BOUNCE=0x0A00 \
+         -T "$SIM/b59stub_sim.ld" -Wl,-Map="$WORK/$2.map" \
+         -o "$WORK/$2" "$SIM/b59stub_sim_test.c" "$SIM/b59stub_sim_fake.s" "$1"
++    ck_stack_room "$WORK/$2.map" "$2"
+ }
+ 
+ echo "== build: fixed stub (feat/a2-579) =="
+diff --git a/scripts/test-m7-p13-interleave.sh b/scripts/test-m7-p13-interleave.sh
+index 173e650..890403e 100644
+--- a/scripts/test-m7-p13-interleave.sh
++++ b/scripts/test-m7-p13-interleave.sh
+@@ -98,7 +98,15 @@ echo "== mos-sim build + run (65C02) =="
+ # at 609 B; 16 leaves 705 B, the old 688 B margin). Its paths are
+ # /a.bin and /b.bin, so the shorter buffers change no check.
+ "$LLVM/mos-sim-clang" -mcpu=mos65c02 -Oz -DMX_CACHE_SLOTS=2 -DMX_PATH_MAX=16 -Wall -Wextra -ffunction-sections -fdata-sections -Wl,--gc-sections \
+-    -I os/maux/vfs -I "$O/sim" -o "$WORK/sim.elf" $SRC
++    -I os/maux/vfs -I "$O/sim" -Wl,-Map="$WORK/sim.map" -o "$WORK/sim.elf" $SRC
++# A2-632: mos-sim's 64 KiB leaves the C stack between __bss_end and $FFF0;
++# fail fast when it has less than 600 B (this harness failed silently at
++# 233 B once the VFS text grew into it; 609 B still failed, 688 B passed).
++BSS_END_HEX=$(awk '/__bss_end =/ {print $1}' "$WORK/sim.map")
++[ -n "$BSS_END_HEX" ] || { echo "test-m7-p13-interleave: no __bss_end in $WORK/sim.map" >&2; exit 1; }
++STACK_ROOM=$((0xFFF0 - 16#$BSS_END_HEX))
++echo "sim.elf: __bss_end=0x$BSS_END_HEX, C stack room = $STACK_ROOM B"
++[ "$STACK_ROOM" -ge 600 ] || { echo "test-m7-p13-interleave: C stack room $STACK_ROOM B < 600 B" >&2; exit 1; }
+ "$LLVM/mos-sim" --cmos "$WORK/sim.elf" > "$WORK/sim.out" 2>&1 || true
+ grep -q '^sim: PASS' "$WORK/sim.out" || { echo "test-m7-p13-interleave: sim checks failed" >&2; grep -E '^FAIL' "$WORK/sim.out" || cat "$WORK/sim.out"; exit 1; }
+ grep '^IMAGE_HEX ' "$WORK/sim.out" | sed 's/^IMAGE_HEX //' | xxd -r -p > "$WORK/sim.img"
+diff --git a/scripts/test-minix-vfs-sim.sh b/scripts/test-minix-vfs-sim.sh
+index d5f1fd0..ab3ad4a 100755
+--- a/scripts/test-minix-vfs-sim.sh
++++ b/scripts/test-minix-vfs-sim.sh
+@@ -50,8 +50,20 @@ grep -q '^sim: PASS' "$WORK/host.out" || { echo "test-minix-vfs-sim: host checks
+ grep '^IMAGE_HEX ' "$WORK/host.out" | sed 's/^IMAGE_HEX //' | xxd -r -p > "$WORK/host.img"
+ 
+ echo "== mos-sim build + run (65C02) =="
+-"$LLVM/mos-sim-clang" -mcpu=mos65c02 -Oz -DMX_CACHE_SLOTS=2 -Wall -Wextra -ffunction-sections -fdata-sections -Wl,--gc-sections \
+-    -I os/maux/vfs -I "$ROOT/build/vfs/sim" -o "$WORK/sim.elf" $SRCS
++# A2-632 (from the A2-625 proposal): -DMX_PATH_MAX=16 as in test-m7-p13-interleave.sh -- mos-sim's
++# 64 KiB holds this harness's 16 KiB ramdisk, and the C stack between
++# __bss_end and $FFF0 ran out as the VFS grew. Its longest path is 12 chars.
++"$LLVM/mos-sim-clang" -mcpu=mos65c02 -Oz -DMX_CACHE_SLOTS=2 -DMX_PATH_MAX=16 -Wall -Wextra -ffunction-sections -fdata-sections -Wl,--gc-sections \
++    -I os/maux/vfs -I "$ROOT/build/vfs/sim" -Wl,-Map="$WORK/sim.map" -o "$WORK/sim.elf" $SRCS
++# A2-632: mos-sim's 64 KiB leaves the C stack between __bss_end and $FFF0;
++# fail fast when it has less than 600 B (the p13 failure mode was a silent
++# BRK at READ once the VFS text grew into it: 233 B of room). The link map
++# names __bss_end in hex.
++BSS_END_HEX=$(awk '/__bss_end =/ {print $1}' "$WORK/sim.map")
++[ -n "$BSS_END_HEX" ] || { echo "test-minix-vfs-sim: no __bss_end in $WORK/sim.map" >&2; exit 1; }
++STACK_ROOM=$((0xFFF0 - 16#$BSS_END_HEX))
++echo "sim.elf: __bss_end=0x$BSS_END_HEX, C stack room = $STACK_ROOM B"
++[ "$STACK_ROOM" -ge 600 ] || { echo "test-minix-vfs-sim: C stack room $STACK_ROOM B < 600 B" >&2; exit 1; }
+ "$LLVM/mos-sim" --cmos "$WORK/sim.elf" > "$WORK/sim.out" 2>&1 || true
+ grep -q '^sim: PASS' "$WORK/sim.out" || { echo "test-minix-vfs-sim: sim checks failed" >&2; grep -E '^FAIL' "$WORK/sim.out" || cat "$WORK/sim.out"; exit 1; }
+ grep '^IMAGE_HEX ' "$WORK/sim.out" | sed 's/^IMAGE_HEX //' | xxd -r -p > "$WORK/sim.img"

@@ -1,0 +1,147 @@
+#!/usr/bin/env bash
+# A2-587: build the maux side of the read-only Minix VFS mount and stage a
+# MAME card image.
+#
+#   scripts/build-maux-vfs.sh
+#
+# Needs: os/maux/build.sh patched (patch 0018 applied; the listing and
+# build/disks/maux-patched.po), the cc65 toolchain, build/tools/a2disk.
+# Inputs (environment, defaults shown):
+#   B59_IMAGE    the bound Bank-59 VFS image (A2-577/A2-580 integration
+#                line, built by scripts/test-m7-vfs-e2e.sh --stage-only in a
+#                checkout of the VFS sources); sha256 pinned below
+#   (see MINIX_IMAGE below)
+#   B59WT        VFS checkout with os/maux/vfs/b59-patches applied on f16211d6
+#                and test-m7-vfs-e2e.sh --stage-only run (default: the
+#                sibling ../a2-632-vfs); B59_IMAGE defaults inside it
+#   MINIX_IMAGE  REQUIRED: the Minix v2 data image for unit 2 (a2minix
+#                mkfs/put). The playground builder passes its own unit-2 image,
+#                so no sibling checkout is assumed. (Older revisions defaulted
+#                to ../a2-587-vfs/build/m7e2e/minix.po, an agent scratch.)
+#                sibling ../a2-587-vfs)
+#   B59_SHA      the pinned sha256 of B59_IMAGE (default below)
+# The sha pin is the durable check; the default paths are siblings of this
+# checkout, so set B59WT (or B59_IMAGE) after a cleanup.
+# Outputs in build/maux-vfs/: kbind.inc (kernel symbols from the listing),
+# VRES (768 B, Main $1000), VBOOT (512 B, Main $0800), and
+# build/disks/maux-minix-card.hdv: one 64 MiB AppleIISd card, the maux play
+# volume (+ VBOOT, VRES, B59VFS) as unit 1 and the Minix image at card
+# block 65536 as unit 2 (A2-582 layout).
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+TC="$ROOT/toolchains/.install/cc65/bin"
+ACX="$ROOT/toolchains/.install/bin/acx"
+O="$ROOT/build/maux-vfs"
+MP="$ROOT/third_party/src/maux-patched"
+# A2-749: the kernel listing may come from a sibling (re-qualification
+# against a new kernel line); GLUE_ONLY=1 stops after VBOOT/VRES, before
+# the B59 sha pin and the card stage, so the glue can be rebuilt against
+# another kernel's listing without that kernel's po/Minix image present.
+LST="${LST:-$MP/build/MAUXPLAY.SYSTEM_Output.txt}"
+GLUE_ONLY="${GLUE_ONLY:-}"
+# A2-609/A2-614: the Bank-59 image comes from the VFS tree with
+# os/maux/vfs/b59-patches applied on f16211d6 (zone-cache LRU fix and the
+# remount flush; 0003-0006 interrupt gaps, entry init, inode copy and
+# lookup inlining). The Minix data image is unchanged from A2-603.
+B59WT="${B59WT:-$ROOT/build/b59wt}"
+B59_IMAGE="${B59_IMAGE:-$B59WT/build/m7e2e/bank59_vfs.bin}"
+MINIX_IMAGE="${MINIX_IMAGE:-}"
+B59_SHA="${B59_SHA:-$(cat "$ROOT/os/maux/vfs/b59-patches/bank59_vfs.sha256")}"
+CARD="$ROOT/build/disks/maux-minix-card.hdv"
+
+[[ -f $LST ]] || { echo "build-maux-vfs: run os/maux/build.sh patched first" >&2; exit 1; }
+if [[ -z $GLUE_ONLY ]]; then
+for v in B59_IMAGE MINIX_IMAGE; do
+  [[ -f ${!v} ]] || {
+    if [[ $v = MINIX_IMAGE ]]; then
+      echo "build-maux-vfs: MINIX_IMAGE is required (the Minix v2 unit-2 image);" >&2
+      echo "  pass it explicitly, e.g. MINIX_IMAGE=<image.po> $0" >&2
+    else
+      echo "build-maux-vfs: $v=${!v} not found (set B59WT or $v)" >&2
+    fi
+    exit 1
+  }
+done
+echo "$B59_SHA  $B59_IMAGE" | sha256sum -c --quiet - \
+  || { echo "build-maux-vfs: $B59_IMAGE is not the pinned Bank-59 image" >&2; exit 1; }
+fi
+rm -rf "$O"; mkdir -p "$O"
+
+# kernel symbols the glue binds to (values from the merlin32 symbol dump;
+# KBSS cells are brace expressions, evaluated here)
+python3 -B - "$LST" "$O/kbind.inc" <<'PY'
+import re, sys
+lst, out = sys.argv[1], sys.argv[2]
+names = ['VFS_END', 'COPYOUT_ENTRY', 'VR_PEND', 'PRC_PATH_DST', 'PRC_PATHBUF',
+         'VR_LOOK', 'VR_END', 'PRC_ROI', 'PRC_FAIL_A', 'VFS_GO', 'P_TMP',
+         'PRC_IOBUF_ID', 'PALOBJ_FILE', 'VFS_CLSA', 'OFT_TYPE',
+         'PRC_OFT_SLOTP', 'PML_GFI_PARMS', 'K_NOSWITCH']
+# A2-749: older listings export the flat raw-close routine as VFS_CLSA;
+# a2-747's moved it to procdev.s and exports it as CSEG_CLSA. The glue's
+# K_VFS_CLSA binds to it either way (it is the "Bank-59 fd back" call);
+# the alias is printed so the binding stays auditable.
+alias = {'VFS_CLSA': 'CSEG_CLSA'}
+text = open(lst, errors='replace').read()
+vals = {}
+for n in names:
+    m = re.search(r'^\s+' + n + r'\s+=\s+(\S.*?)\s*$', text, re.M)
+    if not m and n in alias:
+        m = re.search(r'^\s+' + alias[n] + r'\s+=\s+(\S.*?)\s*$', text, re.M)
+        if m:
+            print(f'build-maux-vfs: {n} = {alias[n]} (alias)', file=sys.stderr)
+    if not m:
+        sys.exit(f'build-maux-vfs: {n} not in the listing')
+    expr = m.group(1).replace('{', '(').replace('}', ')').replace('$', '0x')
+    if not re.fullmatch(r'[0-9a-fA-Fx()+\-* ]+', expr):
+        sys.exit(f'build-maux-vfs: cannot evaluate {n} = {m.group(1)}')
+    vals[n] = eval(expr)
+with open(out, 'w') as f:
+    f.write('; GENERATED by scripts/build-maux-vfs.sh from\n; ' + lst + '\n')
+    for n in names:
+        sym = n if n.startswith('K_') else 'K_' + n  # A2-622 N-b: no K_K_
+        f.write(f'{sym:<18} = ${vals[n]:04X}\n')
+PY
+sed -i 's/^K_COPYOUT_ENTRY /K_COPYOUT       /' "$O/kbind.inc"
+cat "$O/kbind.inc"
+
+V="$ROOT/os/maux/vfs"
+for m in spblk vfsp1_asm; do
+  "$TC/ca65" --cpu 65SC02 -D 'SP_BOUNCE=$0800' -D SP_MASK_IRQ=1 -D VFS_INLINE_REQ=1 -l "$O/$m.lst" -o "$O/$m.o" "$V/$m.s"
+done
+"$TC/ca65" --cpu 65SC02 -I "$V" -I "$O" -l "$O/vfsmaux.lst" -o "$O/vfsmaux.o" "$V/maux/vfsmaux.s"
+( cd "$O" && "$TC/ld65" -C "$V/maux/vfsmaux.cfg" -m vfsmaux.map -Ln vfsmaux.lbl \
+    vfsmaux.o vfsp1_asm.o spblk.o )
+sed -n '/^Segment list/,/^Exports list/p' "$O/vfsmaux.map" | grep -E '^[A-Z]' | sed 's/^/  /'
+for f in VRES VBOOT; do echo "$f: $(stat -c %s "$O/$f") B sha256 $(sha256sum "$O/$f" | cut -d' ' -f1)"; done
+# A2-614 (N7): headroom of the two fixed windows (ld65 fails on overflow).
+python3 -B - "$O/vfsmaux.map" <<'PY'
+import re, sys
+segs = {m.group(1): (int(m.group(2), 16), int(m.group(3), 16))
+        for m in re.finditer(r'^(\w+)\s+([0-9A-F]{6})\s+([0-9A-F]{6})\s+[0-9A-F]{6}\s+\d+$',
+                             open(sys.argv[1]).read(), re.M)}
+for win, lo, hi, names in (("VRES", 0x1000, 0x12FF, ("VHDR", "CODE", "DATA")),
+                           ("VBOOT", 0x0800, 0x09FF, ("VBOOT", "SPBOOT", "VFSBOOT"))):
+    end = max(segs[n][1] for n in names if n in segs)
+    print(f"{win} window ${lo:04X}-${hi:04X}: last byte ${end:04X}, {hi - end} B free")
+PY
+
+if [[ -n $GLUE_ONLY ]]; then
+  echo "GLUE_ONLY: stopping after VBOOT/VRES (no B59 pin, no card stage)"
+  echo "kbind.inc source listing: $LST sha256 $(sha256sum "$LST" | cut -d' ' -f1)"
+  exit 0
+fi
+
+# the card
+cp build/disks/maux-patched.po "$O/unit1.po"
+"$ACX" import -d "$O/unit1.po" --raw -t BIN -a 0x0800 -n VBOOT "$O/VBOOT" >/dev/null
+"$ACX" import -d "$O/unit1.po" --raw -t BIN -a 0x1000 -n VRES "$O/VRES" >/dev/null
+"$ACX" import -d "$O/unit1.po" --raw -t BIN -a 0x0200 -n B59VFS "$B59_IMAGE" >/dev/null
+build/tools/a2disk normalize "$O/unit1.po"
+cp "$O/unit1.po" "$CARD"
+truncate -s $((65536 * 512)) "$CARD"
+dd if="$MINIX_IMAGE" of="$CARD" bs=512 seek=65536 conv=notrunc status=none
+truncate -s $((131072 * 512)) "$CARD"
+cp "$MINIX_IMAGE" "$O/minix-before.po"
+echo "card: $CARD $(stat -c %s "$CARD") B sha256 $(sha256sum "$CARD" | cut -d' ' -f1)"
+echo "minix: $MINIX_IMAGE $(stat -c %s "$MINIX_IMAGE") B sha256 $(sha256sum "$MINIX_IMAGE" | cut -d' ' -f1)"

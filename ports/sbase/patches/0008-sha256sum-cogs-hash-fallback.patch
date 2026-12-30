@@ -1,0 +1,175 @@
+From: apple2-lab (local port patch, not upstream)
+Subject: [PATCH] sha256sum: offer small inputs to the A2CoGS HASH service
+
+A2-1390 (Phase C of the owned async CoGS service), refactored in
+A2-1403 onto the shared opener: sha256sum offers inputs that fit one
+HASH ($30) frame to the card over the owned cogs_aq service and falls
+back to the 65C02 software SHA-256 for everything else (no card, busy
+lease, ERROR, timeout, or an input over the owned service's 1,037-byte
+frame; the card's own FIFO allows 2,045, cogs_aq does not).
+A2-1403 replaced the hand-rolled KSTAT+bind+open sequence with
+cogs_open_default() and the inline submit/poll loop with
+cogs_aq_hash_once(), which closes the session on every path. Digest
+bytes and printed output are unchanged; -c check mode stays upstream
+cryptcheck. pkg is deliberately not wired: it verifies arbitrary-size
+downloads through its own streaming SHA-256, which a one-shot HASH
+frame cannot replace.
+
+A2-1645 makes the offer ask maux_offload_enabled() first, so
+WOZIX_NO_OFFLOAD=1 (or WOZIX_OFFLOAD=0) in the environment forces this
+tool down the 65C02 path without any card I/O -- the A/B switch for
+`WOZIX_NO_OFFLOAD=1 time sha256sum big` on real silicon.
+---
+--- a/sha256sum.c
++++ b/sha256sum.c
+@@ -1,6 +1,17 @@
+ /* See LICENSE file for copyright and license details. */
++#include <errno.h>
++#include <fcntl.h>
+ #include <stdint.h>
+ #include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++
++#include <cogs.h>
++#include <cogs_port.h>
++#include <kstat.h>
++#include <maux.h>
++#include <offload.h>
+ 
+ #include "crypt.h"
+ #include "sha256.h"
+@@ -14,6 +25,120 @@
+ 	&s,
+ };
+ 
++/* apple2-lab port patch 0008 (A2-1390 Phase C, refactored in A2-1403):
++ * offer whole inputs to the A2CoGS HASH ($30) service over the owned async
++ * FIFO (cogs_aq), falling back to the 65C02 software SHA-256 for anything
++ * the card cannot take in one frame: no CoGS or a busy lease (both reported
++ * by cogs_open_default), an ERROR/timeout, or an input over the owned service's
++ * 1,037-byte HASH frame (the card's FIFO allows 2,045, cogs_aq does not).  The digest bytes and the printed output are
++ * identical either way; only the engine differs.  -c (check) mode is
++ * untouched upstream cryptcheck.
++ *
++ * The card HASH is one-shot, unlike the streaming software update, so the
++ * per-file path slurps up to the cap first: a file that fits is hashed
++ * whole, a larger one feeds the slurped prefix into the software state and
++ * streams the rest, exactly as cryptsum did. */
++
++static unsigned char cogssha_buf[COGS_HASH_AQ_MAX + 1];
++
++/* Between two empty polls, give the card the same 6-tick wait the other
++ * Phase C callers use; the submit deadline ends a silent card. */
++static void
++cogs_yield(void)
++{
++	struct maux_tickinfo tick;
++
++	if (maux_tick(&tick) == 0)
++		(void)maux_poll(0, tick.ticks + 6);
++}
++
++/* One card round trip, the same sequence as the other Phase C callers:
++ * cogs_open_default proves the card (SYS_KSTAT op 3, else the read-only
++ * slot scan) and takes the lease; cogs_aq_hash_once submits, polls to the
++ * $B0 reply and closes the session on every path.  0 = digest in md,
++ * -1 = fall back. */
++static int
++cogs_sha256(const unsigned char *data, size_t len, uint8_t *md)
++{
++	static struct cogs_aq aq;
++	static struct cogs_port port;
++
++	if (!maux_offload_enabled())
++		return -1;	/* WOZIX_NO_OFFLOAD=1: software path, no card I/O */
++	if (len > COGS_HASH_AQ_MAX)
++		return -1;
++	if (cogs_open_default(&aq, &port, 0) != 0)
++		return -1;	/* absent, ENOSYS scan miss, or a busy lease */
++	return cogs_aq_hash_once(&aq, data, (unsigned)len, md, 10000,
++				 cogs_yield);
++}
++
++/* cryptsum, plus the card offer for inputs that fit one HASH frame. */
++static int
++sha256sum_fd(int fd, const char *f, uint8_t *md, size_t sz)
++{
++	size_t got = 0;
++	ssize_t n;
++
++	(void)sz;
++	while (got < sizeof cogssha_buf &&
++	       (n = read(fd, cogssha_buf + got,
++			 sizeof cogssha_buf - got)) > 0)
++		got += (size_t)n;
++	if (n < 0) {
++		weprintf("%s: read error:", f);
++		return 1;
++	}
++	if (got <= COGS_HASH_AQ_MAX && cogs_sha256(cogssha_buf, got, md) == 0)
++		return 0;
++	/* Software: the slurped prefix first, then stream the rest. */
++	sha256_ops.init(sha256_ops.s);
++	if (got > 0)
++		sha256_ops.update(sha256_ops.s, cogssha_buf, got);
++	if (got > COGS_HASH_AQ_MAX) {
++		uint8_t buf[BUFSIZ];
++		while ((n = read(fd, buf, sizeof buf)) > 0)
++			sha256_ops.update(sha256_ops.s, buf, (size_t)n);
++		if (n < 0) {
++			weprintf("%s: read error:", f);
++			return 1;
++		}
++	}
++	sha256_ops.sum(sha256_ops.s, md);
++	return 0;
++}
++
++static int
++sha256main(int argc, char *argv[], uint8_t *md, size_t sz)
++{
++	int fd, ret = 0;
++
++	if (argc == 0) {
++		if (sha256sum_fd(0, "<stdin>", md, sz))
++			ret = 1;
++		else
++			mdprint(md, "<stdin>", sz);
++	} else {
++		for (; *argv; argc--, argv++) {
++			if ((*argv)[0] == '-' && !(*argv)[1]) {
++				*argv = "<stdin>";
++				fd = 0;
++			} else if ((fd = open(*argv, O_RDONLY)) < 0) {
++				weprintf("open %s:", *argv);
++				ret = 1;
++				continue;
++			}
++			if (sha256sum_fd(fd, *argv, md, sz))
++				ret = 1;
++			else
++				mdprint(md, *argv, sz);
++			if (fd != 0)
++				close(fd);
++		}
++	}
++	return ret;
++}
++
+ static void
+ usage(void)
+ {
+@@ -38,7 +163,10 @@
+ 		usage();
+ 	} ARGEND
+ 
+-	ret |= cryptfunc(argc, argv, &sha256_ops, md, sizeof(md));
++	if (cryptfunc == cryptcheck)
++		ret |= cryptfunc(argc, argv, &sha256_ops, md, sizeof(md));
++	else
++		ret |= sha256main(argc, argv, md, sizeof(md));
+ 	ret |= fshut(stdin, "<stdin>") | fshut(stdout, "<stdout>");
+ 
+ 	return ret;

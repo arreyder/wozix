@@ -1,0 +1,139 @@
+/* A2-1677 (GitHub #13): bus-snooped coherence + speculative prediction model.
+ *
+ * HOST research model only. Models 65C02 bus snooping over Apple //e
+ * Main/Aux RAM (RAMRD/RAMWRT/80STORE/ALTZP), Language Card banks 1/2
+ * (LCBANK1/LCBANK2 at $C080/$C081), and RamWorks banks selected via
+ * BANKSEL $C073. A bounded stride/pattern/frequency predictor emits
+ * speculative block-digest jobs; each job is epoch/generation tagged
+ * and must pass a strict commit-or-abort check at commit time.
+ *
+ * Coherence invariant: zero stale results. A cached/speculative
+ * digest is delivered only if, at commit/demand time, (a) its physical
+ * range had no overlapping write after enqueue, (b) its bank/region
+ * key still matches the current softswitch/bank mapping, (c) its
+ * generation is current, and (d) offload is enabled. Any failure
+ * aborts the entry and falls back to a reactive software recompute
+ * from current memory. Wasted speculation costs cycles, never
+ * correctness.
+ */
+#ifndef WPU_COH_H
+#define WPU_COH_H
+#include <stdint.h>
+#include <stddef.h>
+
+#define COH_QUEUE_DEPTH 8
+#define COH_CACHE_DEPTH 8
+#define COH_WRITE_LOG 64
+#define COH_FREQ_DEPTH 32
+#define COH_BLOCK_MAX 512
+#define COH_RAMWORKS_BANKS 64
+#define COH_RW_WINDOW_LO 0x4000u
+#define COH_RW_WINDOW_HI 0x6000u
+
+typedef enum {
+    COH_REGION_MAIN = 0, COH_REGION_AUX = 1, COH_REGION_LC1 = 2,
+    COH_REGION_LC2 = 3, COH_REGION_RAMWORKS = 4, COH_REGION_IO = 5,
+    COH_REGION_INVALID = 6
+} coh_region_t;
+
+typedef enum { COH_JOB_EMPTY=0, COH_JOB_QUEUED=1, COH_JOB_INFLIGHT=2,
+               COH_JOB_COMMITTED=3, COH_JOB_ABORTED=4 } coh_job_state_t;
+
+typedef struct {
+    uint32_t crc32; uint32_t fnv1a; uint32_t mul32;
+} coh_digest_t;
+
+typedef struct {
+    uint32_t hits, misses, reactive_computes;
+    uint32_t hints_emitted, hints_suppressed_conf, hints_suppressed_throttle;
+    uint32_t aborts_write, aborts_bank, aborts_epoch, aborts_disabled;
+    uint32_t false_commits; /* must stay 0; counted if ever delivered stale */
+    uint32_t speculation_cycles, commit_cycles, reactive_cycles;
+    uint32_t mispredicts;
+} coh_stats_t;
+
+typedef struct {
+    uint32_t phys_base; uint32_t phys_len;
+    uint16_t addr; uint16_t len;
+    uint8_t region; uint8_t bank; uint8_t lc_bank;
+    uint32_t generation; uint32_t write_seq_snapshot;
+    uint8_t state; coh_digest_t digest;
+} coh_entry_t;
+
+typedef struct { uint32_t phys_base, phys_len, seq; uint8_t region, bank, lc_bank, valid; } coh_wlog_t;
+
+typedef struct {
+    uint8_t *mem; size_t mem_len;
+    /* softswitch state (current mapping) */
+    uint8_t ramrd, ramwrt, altzp, store80, lc_read_bank2, lc_write_bank2;
+    uint8_t ramworks_bank; /* $C073 selected bank 0..63 */
+    uint8_t ramworks_active;
+    uint8_t no_offload; /* WOZIX_NO_OFFLOAD=1 / WOZIX_OFFLOAD=0 */
+    uint32_t generation; uint32_t write_seq;
+    /* predictor */
+    int32_t last_stride; uint32_t stride_conf; /* 0..7 saturating */
+    uint32_t last_read_addr; uint8_t last_read_valid;
+    uint8_t last_region; /* region of last read for confidence continuity */
+    uint32_t throttle_cooldown; /* reads remaining suppressed */
+    uint32_t abort_window, abort_window_reads;
+    uint32_t freq_keys[COH_FREQ_DEPTH]; /* phys_base hash slots */
+    uint32_t freq_count[COH_FREQ_DEPTH];
+    coh_entry_t queue[COH_QUEUE_DEPTH]; unsigned q_count;
+    coh_entry_t cache[COH_CACHE_DEPTH]; unsigned cache_next;
+    coh_wlog_t wlog[COH_WRITE_LOG]; unsigned wlog_next;
+    coh_stats_t stats;
+} wpu_coh_t;
+
+size_t coh_mem_size(void);
+/* Physical offset for (region,bank,lc,addr); UINT32_MAX if invalid band. */
+uint32_t coh_phys_offset(uint8_t region, uint8_t bank, uint8_t lc, uint16_t addr);
+
+void coh_init(wpu_coh_t *s, uint8_t *mem, size_t mem_len);
+void coh_init_from_env(wpu_coh_t *s, uint8_t *mem, size_t mem_len);
+int coh_offload_enabled(const wpu_coh_t *s);
+
+/* Softswitch setters (also usable via observe of $C01E etc not needed). */
+void coh_set_ramrd(wpu_coh_t *s, int on);
+void coh_set_ramwrt(wpu_coh_t *s, int on);
+void coh_set_altzp(wpu_coh_t *s, int on);
+void coh_set_80store(wpu_coh_t *s, int on);
+void coh_set_lcbank2_read(wpu_coh_t *s, int on);
+void coh_set_lcbank2_write(wpu_coh_t *s, int on);
+/* BANKSEL $C073 write: new RamWorks bank (low 6 bits). Bumps generation. */
+void coh_banksel(wpu_coh_t *s, uint8_t bank);
+
+/* Resolve current mapping for addr. Returns region (COH_REGION_*). */
+int coh_translate(const wpu_coh_t *s, uint16_t addr, int is_write,
+                  uint8_t *region_out, uint8_t *bank_out, uint8_t *lc_out,
+                  uint32_t *phys_out);
+
+/* Bus observation. Read trains predictor and may enqueue a hint for
+ * the next block. Write records wlog + memory byte (if data given via
+ * coh_write_mem helper in tests using mem directly) and invalidates.
+ * Use coh_observe_write_range for multi-byte writes.
+ * Returns 0 ok, -1 bad args. */
+int coh_observe_read(wpu_coh_t *s, uint16_t addr);
+int coh_observe_softswitch(wpu_coh_t *s, uint16_t addr, uint8_t data, int is_write);
+/* Record a write of len bytes at bus addr (current mapping). Caller
+ * should already have stored bytes into mem at translated phys, OR
+ * pass data!=NULL to have this function store them. */
+int coh_observe_write(wpu_coh_t *s, uint16_t addr, const uint8_t *data, uint16_t len);
+
+/* Explicit speculation enqueue (bounded queue). 0 queued, -1 bad, -2 full,
+ * -3 suppressed (confidence/throttle/offload). */
+int coh_speculate(wpu_coh_t *s, uint16_t addr, uint16_t len);
+/* Run queued jobs -> INFLIGHT->COMMITTED(cache) if still valid at run
+ * time, else ABORTED. Returns jobs processed. */
+unsigned coh_pump(wpu_coh_t *s, unsigned max_jobs);
+/* Demand digest: 1 hit (validated committed), 0 reactive fallback
+ * recompute (incl. abort). -1 bad args. false_commits incremented
+ * and never returns stale: fallback always recomputes on any doubt. */
+int coh_demand(wpu_coh_t *s, uint16_t addr, uint16_t len, coh_digest_t *out);
+unsigned coh_queued(const wpu_coh_t *s);
+uint32_t coh_net_savings(const wpu_coh_t *s); /* signed-ish via stats in bench instead */
+int32_t coh_predicted_savings(const wpu_coh_t *s);
+void coh_digest_sw(const uint8_t *p, unsigned len, coh_digest_t *out);
+uint32_t coh_reactive_cost(uint16_t len);
+uint32_t coh_spec_cost(uint16_t len);
+uint32_t coh_commit_cost(void);
+#endif

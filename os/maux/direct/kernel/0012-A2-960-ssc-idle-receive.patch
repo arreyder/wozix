@@ -1,0 +1,234 @@
+From 04c5cdc83081650a756dee7d2d1fa04200a8b3f6 Mon Sep 17 00:00:00 2001
+From: wozix-maintainer <maintainer@wozix.invalid>
+Date: Sat, 12 Dec 2026 22:02:47 -0600
+Subject: [PATCH] Direct kernel: an idle mode for polled SSC receive (A2-960)
+
+With the Super Serial Card's IRQ jumper off a byte is taken only when the
+kernel looks, and RTS went low at every syscall exit: netd and pppnetd lost
+most of what a peer sent while they ran or slept. SYS_NET INIT's third
+parameter byte (16) now keeps RTS high except while a read, a poll or, every
+eighth tick, the tick is reading the line.
+---
+ src/kernel/procnet.s  |  1 +
+ src/kernel/procpoll.s |  2 +-
+ src/kernel/ser.s      | 35 +++++++----------
+ src/kernel/serlseg.s  | 87 +++++++++++++++++++++++++++++++++++++++++++
+ src/kernel/tty.s      |  2 +-
+ src/test/playtest.s   |  1 +
+ 6 files changed, 104 insertions(+), 24 deletions(-)
+ create mode 100644 src/kernel/serlseg.s
+
+diff --git a/src/kernel/procnet.s b/src/kernel/procnet.s
+index 8d8d3b5..5caba64 100644
+--- a/src/kernel/procnet.s
++++ b/src/kernel/procnet.s
+@@ -190,6 +190,7 @@ NET_SYSCALL lda   #6
+             lda   NET_ACIA,x     ;drop a stale byte
+             lda   #1
+             sta   NET_ON
++            jsr   SERI_INIT         ;A2-960: idle mode, if asked
+             lda   SER_SLOT
+             jmp   PRC_RET_OK_A
+ :avail      lda   SER_BYTES
+diff --git a/src/kernel/procpoll.s b/src/kernel/procpoll.s
+index eec8964..8dbed3e 100644
+--- a/src/kernel/procpoll.s
++++ b/src/kernel/procpoll.s
+@@ -68,7 +68,7 @@ POLL_SYSCALL
+             bra   :next
+ :inval      lda   #ERR_INVAL
+             jmp   PRC_FAIL_A
+-:ser        lda   SER_BYTES
++:ser        jsr   SERI_POLL          ;A2-960: looks first
+             bne   :ready
+             bra   :next
+ :oft        tax
+diff --git a/src/kernel/ser.s b/src/kernel/ser.s
+index 41d035a..4dc8efd 100644
+--- a/src/kernel/ser.s
++++ b/src/kernel/ser.s
+@@ -103,6 +103,14 @@ SER_DETECT
+ * XOFF is what prevents that, and it goes out before the ring's
+ * last 63 bytes are spoken for.
+ *---------------------------------------------------------------
++* A2-960: the tick's door. Every eighth tick after a reader has
++* waited in idle mode, a window (serlseg.s).
++SER_TICK    lda   SER_WAIT
++            beq   SER_POLL
++            lda   K_VBL_TICKS
++            and   #7
++            bne   SER_POLL
++            jsr   SER_WINDOW
+ SER_POLL
+             lda   SER_PRESENT
+             beq   :done
+@@ -163,9 +171,9 @@ SER_TXBYTE  pha
+             cmp   P_COUNT
+             bcc   :done
+             jsr   SER_TXWAIT       ;out of the data register, then
+-            jsr   SER_CHARTM       ;  out of the shift register
+-            lda   #SER_CMD_OFF
+-            jmp   SER_CMD
++            ldy   #96              ;  the shift register (A2-960:
++            jsr   SER_PART         ;  1.2 characters, taking what
++            jmp   SER_CLOSE        ;  the peer sends meanwhile)
+ :done
+             rts
+ 
+@@ -255,7 +263,7 @@ SER_READ
+             stz   PRC_PARM+MLI_TRANSLO
+             stz   PRC_PARM+MLI_TRANSHI
+             jmp   PCPO_MLIPARM
+-:want       lda   SER_BYTES
++:want       jsr   SERI_POLL          ;A2-960: looks first
+             bne   :havedata
+             lda   #SER_RD_CHAN
+             jmp   PRC_BLCK_RTRY
+@@ -337,27 +345,10 @@ SER_GATE    lda   NET_ON
+ SER_UNGATE  lda   SER_HELD
+             beq   :no
+             lda   SER_BYTES
+-            cmp   #SER_NETSTOP
++            cmp   SER_FREEAT       ;A2-960: 0 in idle mode
+             bcs   :no
+             bra   SER_FREE
+ :no         rts
+-*-- one character time at the CONTROL byte's rate, for TX while held
+-SER_CHARTM  lda   SER_CTL
+-            and   #$0F
+-            tax
+-            ldy   SER_DLY,x
+-:outer      phy
+-            jsr   :half
+-            jsr   :half
+-            ply
+-            dey
+-            bne   :outer
+-            rts
+-:half       jsr   SER_SAMPLE
+-            ldx   #128
+-:in         dex
+-            bne   :in
+-            rts
+ *-- units of 1280 cycles (1.25 ms) for 10 bits, per 6551 rate code
+ SER_DLY     dfb   1,160,107,73,60,54,27,14,7,5,4,3,2,2,1,1
+ SER_HELD    ds    1        ;1 = RTS is high
+diff --git a/src/kernel/serlseg.s b/src/kernel/serlseg.s
+new file mode 100644
+index 0000000..040fa93
+--- /dev/null
++++ b/src/kernel/serlseg.s
+@@ -0,0 +1,87 @@
++*---------------------------------------------------------------
++* serlseg.s -- A2-960: the direct kernel's polled receive (in
++* LSEG, plain main RAM: ser.s and the tick reach it directly).
++*
++* With the SSC's IRQ jumper off a byte is taken only when the
++* kernel looks, and the 6551 holds one. A daemon that asks for
++* it (SYS_NET INIT, third parameter byte 1) gets RTS high except
++* while the kernel is reading the line: a read or a poll that
++* found the ring empty, and every eighth tick once a reader has
++* waited (SER_TICK, ser.s). A window ends when a whole span (about
++* three character times) brought nothing, or SER_WINMAX bytes are
++* queued; it raises RTS and reads one span more, for what was on
++* the way.
++*
++* Otherwise RTS follows the ring as before: the gateway client
++* writes the 6551 itself, and with RTS high the chip will not
++* send.
++*---------------------------------------------------------------
++SER_WINMAX  equ   48              ;ring bytes that end a window
++
++SER_FREEAT  dfb   SER_NETSTOP     ;SER_UNGATE releases below this
++                                  ;many ring bytes; 0 = idle mode
++SER_WAIT    ds    1               ;not 0: a reader has waited
++SER_SPANS   ds    1
++
++* SYS_NET INIT, after the port is set. The third parameter byte,
++* exclusive-or SER_NETSTOP, is the release threshold: 0 keeps the
++* old one, SER_NETSTOP asks for idle mode.
++SERI_INIT   stz   SER_WAIT
++            lda   PRC_PARM+2
++            eor   #SER_NETSTOP
++            sta   SER_FREEAT
++            bne   SER_DONE
++            jsr   SER_HOLD
++            jmp   SER_SPAN
++
++* A read or a poll: A = the ring's bytes, Z when none. In idle
++* mode an empty ring gets a window first. (SYS_NET avail stays a
++* look at the ring: a program with a backlog asks it that.)
++SERI_POLL   lda   SER_BYTES
++            bne   :out
++            lda   SER_FREEAT
++            bne   :out
++            jsr   SER_WINDOW
++            sec
++            ror   SER_WAIT
++:out        lda   SER_BYTES
++            rts
++
++* Open the line, take what comes, close it.
++SER_WINDOW  lda   SER_BYTES
++            cmp   #SER_WINMAX
++            bcs   SER_DONE
++            lda   #SER_CMD_ON
++            jsr   SER_CMD
++:more       lda   SER_BYTES
++            pha
++            jsr   SER_SPAN
++            pla
++            cmp   SER_BYTES       ;a span with nothing new
++            beq   SER_CLOSE
++            lda   SER_BYTES
++            cmp   #SER_WINMAX
++            bcc   :more
++SER_CLOSE   lda   #SER_CMD_OFF    ;RTS high, then one span for
++            jsr   SER_CMD         ;what was already on the way
++* One span: SER_DLY[rate] times 256 polls (3,328 cycles at 9600),
++* taking every byte. SER_PART starts with a part span of Y polls:
++* SER_TXBYTE's wait for the shift register.
++SER_SPAN    ldy   #0
++SER_PART    lda   SER_CTL
++            and   #$0F
++            tax
++            lda   SER_DLY,x
++            sta   SER_SPANS
++            ldx   SER_BASELO
++:poll       lda   SER_ACIA_PG+1,x
++            and   #SER_RDRF
++            beq   :none
++            phy
++            jsr   SER_TAKE        ;keeps X
++            ply
++:none       dey
++            bne   :poll
++            dec   SER_SPANS
++            bne   :poll
++SER_DONE    rts
+diff --git a/src/kernel/tty.s b/src/kernel/tty.s
+index efe566e..57dd1ac 100644
+--- a/src/kernel/tty.s
++++ b/src/kernel/tty.s
+@@ -553,7 +553,7 @@ TTY_TICK
+ :rst        jsr   TTY_FLTOGL
+             stz   TTY_FLSH
+ :nf1        jsr   TTY_POLL
+-            jsr   SER_POLL    ;ser.s: drain the 6551 RDRF byte,
++            jsr   SER_TICK    ;ser.s -> SER_POLL: the 6551,
+                               ;if the SSC was detected at boot
+             lda   K_SLP_ARM   ;SLEEP-1: a sleep deadline
+             beq   :nosl       ;armed? (one load a tick if not)
+diff --git a/src/test/playtest.s b/src/test/playtest.s
+index 389adac..003981a 100644
+--- a/src/test/playtest.s
++++ b/src/test/playtest.s
+@@ -214,4 +214,5 @@ CSEG_END
+ LSEG_LOW
+             org   LSEG_ORG
+             put   ../kernel/loopseg.s
++            put   ../kernel/serlseg.s
+ LSEG_END
+-- 
+2.53.0
+

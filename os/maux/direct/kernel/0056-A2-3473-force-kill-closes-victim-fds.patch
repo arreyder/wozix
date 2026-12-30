@@ -1,0 +1,67 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Agent 7 <agent-7@wozix.invalid>
+Date: Wed, 23 Dec 2026 08:41:51 -0600
+Subject: [PATCH] A2-3473: force-kill closes the victim's fds at once
+
+A forced kill through SYS_KILL runs in syscall context but left the
+victim's files and sockets for the parent's reap: PRC_DIE closes only
+pipes because a tick may not make MLI or socket-driver calls. Close all
+of the victim's remaining fds with PCLS_ALL_FDS right there, before
+waking the parent, so OFT entries and W5100 socket handles are reclaimed
+even if the parent has not waited yet. PRC_REAP_ONE's later close is
+then a no-op.
+
+Refs: gh#12
+---
+ src/kernel/procspawn2.s | 24 +++++++++++++++++++-----
+ 1 file changed, 19 insertions(+), 5 deletions(-)
+
+diff --git a/src/kernel/procspawn2.s b/src/kernel/procspawn2.s
+index 5aa2860..b418e02 100644
+--- a/src/kernel/procspawn2.s
++++ b/src/kernel/procspawn2.s
+@@ -482,8 +482,11 @@ PRC_SWP_CON  ds 1                        ;the sweep's console
+ * change to the marking discipline belongs in BOTH routines" is
+ * now one change. IN: A = the victim's pid, X = its wait status
+ * ($80|signo). The victim goes ZOMBIE with WCHAN 0 and that
+-* status; its fds and bank stay for the parent's reap, so this
+-* is legal in tick context. Then the CRASH-SAFETY BACKSTOP
++* status; its bank stays for the parent's reap. This routine is
++* legal in tick context: it closes pipe ends, but files and
++* sockets wait for the reap. PRC_KILL's syscall-context :force
++* calls PCLS_ALL_FDS right after this so a kill(2) does not hold
++* OFT or socket slots until the reap. Then the CRASH-SAFETY BACKSTOP
+ * (stty seed, 2026-09-02): the victim's OWN console (its fd0,
+ * if one) goes back to cooked+echo -- a raw-mode reader killed
+ * here must not leave the glass wedged -- and its alt-screen,
+@@ -884,9 +887,11 @@ PRC_TMD_RST
+ *---------------------------------------------------------------
+ * PRC_KILL -- SYS_KILL(pid), syscall context. PRC_INTR_SWP
+ * above is this routine's tick-context TWIN: same marking
+-* (zombie + $80|signo status + wake the parent, fds left for
+-* the parent's reap; ^C's own signo is 2), different context
+-* rules -- here the caller's
++* (zombie + $80|signo status + wake the parent; ^C's own signo
++* is 2), different context rules. A force kill closes all the
++* victim's remaining fds here, in syscall context, before the
++* parent is woken (tick deaths still leave files/sockets for
++* the reap) -- here the caller's
+ * P_*/parm scratch is live and the return travels through
+ * PRC_RET_OK0/PRC_FAIL_A, which restore the caller's bank
+ * themselves. The marking is shared (PRC_DIE, PRC_ZOMB). Policy
+@@ -979,6 +984,15 @@ PRC_KILL
+             tax                   ;STATUS_INTR encoding
+             lda   PRC_PARM+0
+             jsr   PRC_DIE         ;marking + backstops
++*-- A2-3473: a forced kill by syscall closes every remaining fd of the
++*-- victim HERE, in syscall context (MLI and the socket driver are legal),
++*-- not only at the parent's reap. PRC_DIE closed the pipes (tick-safe);
++*-- files and sockets would otherwise hold OFT and W5100 socket slots until
++*-- a parent that might not wait at all reaps the zombie. PCLS_ALL_FDS
++*-- clears the entries, so PRC_REAP_ONE's close is a no-op later.
++            lda   PRC_PARM+0
++            sta   P_PID
++            jsr   PCLS_ALL_FDS
+             jsr   PRC_ADOPT       ;its children go to init
+             lda   PRC_KILL_PAR
+             jsr   SCH_WAKEUP

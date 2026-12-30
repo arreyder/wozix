@@ -1,0 +1,184 @@
+#!/usr/bin/env bash
+# A2-1731: ed base-vs-head differential on the host (0 boots, 0 Docker).
+#
+# find_sub() no longer recomputes strlen(s); the substitution matrix must
+# still produce the base bytes for every shape: first-online/global, '&' and
+# backslash escapes in the replacement, an empty or repeated pattern, empty
+# replacement, ranges, printing (p/n), multiple writes and a long line with
+# many matches (the case the fix targets).  Every case runs both revisions
+# with the same script/file stubs and the captured write() stream must match
+# byte for byte; the head build is also ASan+UBSan clean.  Two simple
+# substitution goldens are pinned.
+#
+# usage: scripts/test-a21731-equivalence.sh [BASE_COMMIT]
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+BASE="${1:-54d19f03}"
+W="$(mktemp -d)"
+trap 'rm -rf "$W"' EXIT
+fail=0
+
+python3 - >"$W/fixtures.h" <<'PY'
+def cstr(s):
+    out = '"'
+    for ch in s:
+        if ch == '\\': out += '\\\\'
+        elif ch == '"': out += '\\"'
+        elif ch == '\n': out += '\\n'
+        elif ch == '\t': out += '\\t'
+        elif 32 <= ord(ch) < 127: out += ch
+        else: out += '\\%03o' % ord(ch)
+    return out + '"'
+
+base_file = "alpha aa beta\nno match here\naa aa aa\ntail aa\n"
+long_line = ("a" * 200) + "\n"
+cases = [
+    ("1,$s/aa/bb/g\n1,$p\nq\n",          base_file),
+    ("s/aa/bb/\np\nq\n",                 base_file),
+    ("1,$s/a/[&]/g\n1,$p\nq\n",          base_file),
+    ("1,$s/aa/\\&/g\n1,$p\nq\n",         base_file),
+    ("1,$s/aa/x/g\n1,$p\nq\n",           base_file),
+    ("1,$s/zz/y/\n1,$p\nq\n",            base_file),
+    ("1,$s/aa/Q/\n1,$s//R/g\n1,$p\nq\n", base_file),
+    (",s/aa/bb/\n1,$p\nq\n",             base_file),
+    ("1,$s/aa//g\n1,$p\nq\n",            base_file),
+    ("1,$n\nq\n",                        base_file),
+    ("1,$s/a/b/g\n1,$p\nw\nw\nq\n",      long_line),
+    ("1,$s/aa/bb/g\nw\n1,$p\nq\n",       base_file),
+]
+print("/* generated case table */")
+for i, (sc, fi) in enumerate(cases):
+    print("static const char sc%d[] = %s;" % (i, cstr(sc)))
+    print("static const char fi%d[] = %s;" % (i, cstr(fi)))
+print("static const char *const scripts[] = {%s};"
+      % ",".join("sc%d" % i for i in range(len(cases))))
+print("static const char *const files[] = {%s};"
+      % ",".join("fi%d" % i for i in range(len(cases))))
+print("static const unsigned ncases = %d;" % len(cases))
+PY
+
+for kind in base new; do
+    mkdir -p "$W/$kind"
+    if [ "$kind" = base ]; then
+        git -C "$ROOT" show "$BASE:apps/maux/ed.c" >"$W/$kind/ed.c"
+    else
+        cp "$ROOT/apps/maux/ed.c" "$W/$kind/ed.c"
+    fi
+    {
+        echo '#include <unistd.h>'
+        echo '#include <stdio.h>'
+        echo '#include <stdlib.h>'
+        echo '#include <string.h>'
+        echo '#define main ed_prod_main'
+        echo '#include "ed.c"'
+        echo '#undef main'
+        cat "$W/fixtures.h"
+        cat <<'C'
+
+static unsigned char eout[65536];
+static unsigned long eoutlen;
+static const char *cur_script;
+static unsigned long scpos;
+static const char *cur_file;
+static unsigned long fipos;
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    (void)fd;
+    if (eoutlen + n <= sizeof eout) {
+        memcpy(eout + eoutlen, p, n);
+        eoutlen += n;
+    }
+    return (ssize_t)n;
+}
+
+ssize_t read(int fd, void *p, size_t n)
+{
+    char *q = (char *)p;
+    const char *src = (fd == 3) ? cur_file : cur_script;
+    unsigned long *pos = (fd == 3) ? &fipos : &scpos;
+    unsigned long avail = strlen(src) - *pos;
+
+    if (!avail)
+        return 0;
+    if (n > avail)
+        n = avail;
+    if (n > 255)
+        n = 255;
+    memcpy(q, src + *pos, n);
+    *pos += n;
+    return (ssize_t)n;
+}
+
+int open(const char *path, int flags, ...)
+{
+    (void)path;
+    if (flags & 1)          /* O_WRONLY on the host */
+        return 4;
+    fipos = 0;
+    return 3;
+}
+
+int close(int fd) { (void)fd; return 0; }
+int isatty(int fd) { (void)fd; return 0; }
+
+int main(int argc, char **argv)
+{
+    char *eargv[2];
+    unsigned idx = (argc > 1) ? (unsigned)atoi(argv[1]) : 0;
+
+    cur_script = scripts[idx];
+    cur_file = files[idx];
+    scpos = 0;
+    fipos = 0;
+    eargv[0] = (char *)"ed";
+    eargv[1] = (char *)"/tmp/a21731-ed.txt";
+    ed_prod_main(2, eargv);
+    fwrite(eout, 1, eoutlen, stdout);
+    return 0;
+}
+C
+    } >"$W/$kind/driver.c"
+done
+
+for kind in base new; do
+    gcc -O1 -w -I"$ROOT/apps/maux" -I"$W/$kind" \
+        -idirafter "$ROOT/sdk/maux/include" \
+        -o "$W/ed-$kind" "$W/$kind/driver.c"
+done
+gcc -O1 -w -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -I"$ROOT/apps/maux" -I"$W/new" -idirafter "$ROOT/sdk/maux/include" \
+    -o "$W/ed-new-san" "$W/new/driver.c"
+
+for idx in $(seq 0 11); do
+    set +e
+    "$W/ed-base" "$idx" >"$W/base.out" 2>"$W/base.err"; brc=$?
+    "$W/ed-new" "$idx" >"$W/new.out" 2>"$W/new.err"; nrc=$?
+    "$W/ed-new-san" "$idx" >"$W/san.out" 2>"$W/san.err"; src=$?
+    set -e
+    if [ "$brc" != "$nrc" ] || ! cmp -s "$W/base.out" "$W/new.out" \
+       || ! cmp -s "$W/base.err" "$W/new.err"; then
+        echo "FAIL: case $idx (rc base=$brc new=$nrc)"
+        cmp -s "$W/base.out" "$W/new.out" || { diff <(xxd "$W/base.out") <(xxd "$W/new.out") | head -6 || true; }
+        fail=1
+    else
+        echo "ok: case $idx (rc=$brc, $(wc -c <"$W/new.out") B out)"
+    fi
+    if [ "$src" != "$nrc" ] || ! cmp -s "$W/new.out" "$W/san.out" \
+       || ! cmp -s "$W/new.err" "$W/san.err" \
+       || grep -qE "AddressSanitizer|runtime error" "$W/san.err"; then
+        echo "FAIL: case $idx sanitizers (rc plain=$nrc san=$src)"
+        head -6 "$W/san.err" || true
+        fail=1
+    fi
+done
+
+# goldens: case 0 substitutes every "aa" and prints the whole file
+"$W/ed-new" 0 >"$W/g1.out"
+grep -q '^45$' "$W/g1.out" || { echo "FAIL: load count golden"; fail=1; }
+grep -q '^alpha bb beta$' "$W/g1.out" || { echo "FAIL: substitution golden"; fail=1; }
+grep -q '^bb bb bb$' "$W/g1.out" || { echo "FAIL: global golden"; fail=1; }
+[ "$fail" = 0 ] && echo "ok: substitution goldens pinned"
+
+echo "== equivalence: $([ "$fail" = 0 ] && echo PASS || echo FAIL)"
+exit "$fail"

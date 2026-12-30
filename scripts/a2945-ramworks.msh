@@ -1,0 +1,54 @@
+# A2-945: 4 MB (64-bank) RamWorks qualification on the promoted unified
+# workstation card (ab4f1606...). Staged at /root/a2945-ramworks.msh and typed
+# as ONE command (`msh /root/a2945-ramworks.msh`); sync + shutdown are inside
+# it, so nothing is ever typed while a script runs (the A2-940/A2-941 lesson).
+#
+# The 64-bank model is MAME's RamWorks III with A2_RW_BANKS=64: harness.lua
+# masks every $C073 write to 6 bits, the aliasing a card that decodes only 64
+# bank numbers shows (the 4 MiB row of scripts/test-mem-exhaust.sh). Expected
+# glass: a2boot "RAM 4096 KiB aux (64 banks)", the direct boot's census
+# "[ OK ] Memory 4096 KiB aux in 64 banks", SYS_KSTAT 63 total (bank 59 is the
+# VFS's), the data pool 15 banks (960 KiB), bank 62's $9000 still holding its
+# probe signature $3E, and RAMTEST OK in a 16 KiB userland buffer.
+echo A2945-RAMWORKS
+echo P01
+uname -a
+echo P02
+lsslot
+echo P03
+free
+echo P04
+vmstat
+echo P05
+mem -b 62 9000 4
+echo P06
+poke -w -b 48 A000 03 13 23 33
+mem -b 48 A000 4
+poke -w -b 55 A000 05 15 25 35
+mem -b 55 A000 4
+poke -w -b 62 A000 06 16 26 36
+mem -b 62 A000 4
+echo P07
+ramtest
+echo P08
+cbank 15
+echo P09
+dmesg | grep Driver
+echo P10
+ls /lib/drv/nsc.drv
+echo P11
+ls /bin | wc -l
+echo P12
+df /
+echo P13
+ps
+echo P14
+uname -a | wc -l
+echo P15
+echo A2945-FILE > /root/a2945.tmp
+cat /root/a2945.tmp
+rm /root/a2945.tmp
+cat /root/a2945.tmp
+echo A2945-DONE
+sync
+shutdown

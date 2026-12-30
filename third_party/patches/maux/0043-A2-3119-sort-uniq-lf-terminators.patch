@@ -1,0 +1,229 @@
+From eb97e25b6cedd0a3242b6239df631abd2913ab53 Mon Sep 17 00:00:00 2001
+From: Agent 5 <agent-5@wozix.invalid>
+Date: Mon, 21 Dec 2026 11:51:46 -0600
+Subject: [PATCH] A2-3119: LF/CRLF line endings for native sort and uniq
+
+sort READALL and uniq GETLINE terminated lines only on CR ($8D/$0D),
+so a Unix LF file slurped as one line. Both now also end a line on
+LF ($0A/high-bit $8A), and an LF immediately after a CR terminator
+is skipped as the second half of one CRLF ending (no phantom blank
+line). uniq LINEMAX widens 255 -> 2047 bytes (16-bit LINELEN +
+CURSOR store) so >255B and >512B records pass through whole
+instead of taking the documented forced break.
+
+Rework of A2-3106: the sbase ports failed Bar 3 (+2627.89% sort,
++156%..+200% uniq cycles vs native). Keeping the lean native
+binaries and teaching them LF keeps the cycle profile at parity.
+---
+ src/bin/sort.s   | 48 ++++++++++++++++++++++++++-----------
+ src/bin/uniq.s   |  9 ++++---
+ src/bin/uniqio.s | 61 ++++++++++++++++++++++++++++++++++++------------
+ 3 files changed, 86 insertions(+), 32 deletions(-)
+
+diff --git a/src/bin/sort.s b/src/bin/sort.s
+index f762ae6..9959484 100644
+--- a/src/bin/sort.s
++++ b/src/bin/sort.s
+@@ -420,24 +420,47 @@ START       stz   WANT_R
+ *---------------------------------------------------------------
+ READALL     stz   BUFPOS
+             stz   BUFLEN
++            stz   SRT_SKIPLF
+ :loop       jsr   GETBYTE
+             bcs   :eof
+             sta   SRT_CBYTE
+-            jsr   CHKROOM
+-*-- EITHER TERMINATOR ends a line: maux writes $8D, a file that
+-*-- came from outside carries ProDOS semantics: $0D.
++*-- A2-3119: LF after a CR terminator is the second half of one
++*-- CRLF ending, not a blank line -- skip exactly that one byte.
++            lda   SRT_SKIPLF
++            beq   :chk
++            stz   SRT_SKIPLF
++            lda   SRT_CBYTE
++            cmp   #$0A
++            beq   :loop
++            cmp   #$8A
++            beq   :loop
++:chk        jsr   CHKROOM
++*-- ANY TERMINATOR ends a line: maux writes $8D, a file that
++*-- came from outside carries ProDOS semantics: $0D.  A2-3119
++*-- adds Unix LF ($0A / high-bit $8A); CRLF is ONE ending.
+             lda   SRT_CBYTE
+             cmp   #$8D
+-            beq   :eol1
++            beq   :eolcr
+             cmp   #$0D
++            beq   :eolcr
++            cmp   #$0A
++            beq   :eol1
++            cmp   #$8A
+             bne   :put
+ :eol1       lda   #0
+-:put        sta   (SRT_TPOS)
+-            lda   SRT_CBYTE
+-            cmp   #$8D
+-            beq   :eol2
+-            cmp   #$0D
+-            bne   :adv
++            sta   (SRT_TPOS)
++            bra   :eol2
++:eolcr      lda   #1
++            sta   SRT_SKIPLF
++            lda   #0
++            sta   (SRT_TPOS)
++            bra   :eol2
++:put        lda   SRT_CBYTE
++            sta   (SRT_TPOS)
++            inc   SRT_TPOS
++            bne   :loop
++            inc   SRT_TPOS+1
++            bra   :loop
+ :eol2       jsr   ADDLINE
+             inc   SRT_TPOS
+             bne   :sl
+@@ -447,10 +470,6 @@ READALL     stz   BUFPOS
+             lda   SRT_TPOS+1
+             sta   SRT_LSTART+1
+             bra   :loop
+-:adv        inc   SRT_TPOS
+-            bne   :loop
+-            inc   SRT_TPOS+1
+-            bra   :loop
+ :eof        rts
+ 
+ *---------------------------------------------------------------
+@@ -833,6 +852,7 @@ KT_NUM      ds    MAXKEYS        ;per key: N (field_start)
+ KT_END      ds    MAXKEYS   ;         M (0 = to end of line)
+ KT_FLG      ds    MAXKEYS        ;         FK_ flags
+ ERRFLAG     ds    1
++SRT_SKIPLF  ds    1              ;A2-3119: skip one LF after CR
+ BUFPOS      ds    1
+ BUFLEN      ds    1
+ NLINES      ds    2              ;16-bit: the line count is
+diff --git a/src/bin/uniq.s b/src/bin/uniq.s
+index 7496096..ba80240 100644
+--- a/src/bin/uniq.s
++++ b/src/bin/uniq.s
+@@ -33,7 +33,7 @@
+ * and empty/shorter output files are unaffected. This is a
+ * documented v1 limitation, not silent data loss.
+ *
+-* LINE BUFFER: two LINEMAX(255)-byte buffers, CURBUF and PREVBUF
++* LINE BUFFER: two LINEMAX(2047)-byte buffers, CURBUF and PREVBUF
+ * -- a streaming tool needs no arena, just "current" and
+ * "previous". OVERFLOW is NOT silently truncated: once LINEMAX
+ * bytes have accumulated, GETLINE returns them as a complete
+@@ -75,7 +75,7 @@
+             put   ../../inc/mli.equ
+ 
+ BUFSZ       equ   255              ;read chunk -- see GETBYTE
+-LINEMAX     equ   255              ;longest line before a forced
++LINEMAX     equ   2047             ;longest line before a forced
+                                    ;break -- see header
+ CNTFLD      equ   5                ;-c count field width (65535
+                                    ;is 5 digits -- RUNCNT's cap)
+@@ -254,6 +254,7 @@ ERROPEN     lda   #<CANTOPEN
+ *---------------------------------------------------------------
+ RUNUNIQ     stz   BUFPOS
+             stz   BUFLEN
++            stz   SKIPLF
+             jsr   GETLINE
+             bcs   :rudone            ;empty input -- nothing
+             jsr   SAVEPREV
+@@ -421,7 +422,9 @@ PNVAL       ds    1              ;PARSENUM8's own output
+ RUNCNT      ds    2              ;current run length, saturating
+ BUFPOS      ds    1
+ BUFLEN      ds    1
+-LINELEN     ds    1
++LINELEN     ds    2
++CBYTE       ds    1              ;GETLINE's current input byte
++SKIPLF      ds    1              ;A2-3119: skip one LF after CR
+ CNTLEN      ds    1
+ PADCNT      ds    1
+ 
+diff --git a/src/bin/uniqio.s b/src/bin/uniqio.s
+index 1d492db..c2bad81 100644
+--- a/src/bin/uniqio.s
++++ b/src/bin/uniqio.s
+@@ -18,31 +18,62 @@
+ * next byte and returns the remainder as a further line.
+ *---------------------------------------------------------------
+ GETLINE     stz   LINELEN
+-:next       lda   LINELEN
+-            cmp   #LINEMAX
++            stz   LINELEN+1
++*-- cursor rides PTR0 (zero page -- Merlin's (zp) addressing
++*-- requires it); every caller re-sets PTR0 after GETLINE returns
++            lda   #<CURBUF
++            sta   PTR0
++            lda   #>CURBUF
++            sta   PTR0+1
++:next       lda   LINELEN+1
++            cmp   #>LINEMAX
++            bcc   :fetch
++            lda   LINELEN
++            cmp   #<LINEMAX
+             bcs   :haveline          ;forced break -- see header
+-            jsr   GETBYTE
++:fetch      jsr   GETBYTE
+             bcs   :eofhit
+-            cmp   #$8D               ;either terminator ends the
+-            beq   :haveline          ;line -- a foreign file
+-            cmp   #$0D               ;carries ProDOS semantics
++            sta   CBYTE
++*-- A2-3119: LF after a CR terminator is the second half of one
++*-- CRLF ending, not a blank line -- skip exactly that one byte.
++            lda   SKIPLF
++            beq   :terms
++            stz   SKIPLF
++            lda   CBYTE
++            cmp   #$0A
++            beq   :next
++            cmp   #$8A
++            beq   :next
++:terms      lda   CBYTE
++            cmp   #$8D               ;CR (maux $8D / ProDOS $0D)
++            beq   :crterm
++            cmp   #$0D
++            beq   :crterm
++            cmp   #$0A               ;LF ($0A / high-bit $8A) also
++            beq   :haveline          ;ends a line (A2-3119)
++            cmp   #$8A
+             beq   :haveline
+-            ldy   LINELEN
+-            sta   CURBUF,y
+-            inc   LINELEN
++            lda   CBYTE
++            sta   (PTR0)
++            inc   PTR0
++            bne   :leninc
++            inc   PTR0+1
++:leninc     inc   LINELEN
++            bne   :next
++            inc   LINELEN+1
+             bra   :next
+-
+-:haveline   ldy   LINELEN
+-            lda   #0
+-            sta   CURBUF,y
++:crterm     lda   #1
++            sta   SKIPLF
++:haveline   lda   #0
++            sta   (PTR0)
+             clc
+             rts
+ 
+ :eofhit     lda   LINELEN
++            ora   LINELEN+1
+             beq   :nothing
+-            ldy   LINELEN
+             lda   #0
+-            sta   CURBUF,y
++            sta   (PTR0)
+             clc
+             rts
+ :nothing    sec
+-- 
+2.53.0
+

@@ -1,0 +1,21 @@
+# A2-1889: one-boot smoke of /bin/a2proactive --counters on the stock //e.
+#
+# Staged at /root/a21889.msh and typed as one command (`msh /root/a21889.msh`),
+# with sync + shutdown inside it.  Every check appends its exit code and its
+# output to /root/a21889.log, so the HOST reads the result off the booted
+# volume without scraping the screen.
+#
+# With no A2FPGA card the SDK must probe the engine absent; --counters must
+# still replay the held-out tape (req=4106) and report the counters n/a.
+echo A21889-START > /root/a21889.log
+a2proactive --help >> /root/a21889.log 2>&1
+echo A21889-HELP-RC=$? >> /root/a21889.log
+a2proactive --self-test >> /root/a21889.log 2>&1
+echo A21889-SELFTEST-RC=$? >> /root/a21889.log
+a2proactive --counters >> /root/a21889.log 2>&1
+echo A21889-COUNTERS-RC=$? >> /root/a21889.log
+a2proactive --bench 4 >> /root/a21889.log 2>&1
+echo A21889-BENCH-RC=$? >> /root/a21889.log
+echo A21889-DONE >> /root/a21889.log
+sync
+shutdown

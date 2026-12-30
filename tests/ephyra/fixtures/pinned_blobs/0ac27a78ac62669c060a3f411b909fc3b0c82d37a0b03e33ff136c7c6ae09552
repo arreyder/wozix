@@ -1,0 +1,2622 @@
+#!/usr/bin/env python3
+"""A2-1696: matched a2emu65 cycle benchmarks for the seq and base64 tools.
+
+Same shape as scripts/bench-core-cycles.py (A2-1080): each tool's source is
+compiled twice -- the base commit's version and the working tree's -- with the
+same workload appended, so the tool's own functions are callable and
+production codegen is preserved.  The workload drives the tool's real code
+path (seq through its argument parser and output loop, base64 through its
+encode/decode loops) over deterministic fixtures.
+
+The tool's I/O entry points are replaced with -D in the tool's own translation
+unit, so no maux syscall is ever executed: every byte the tool emits lands in
+a fixed .bss output buffer that is dumped and compared byte for byte between
+the two builds, and the emitted byte count must match too.  The cycle delta is
+the proof; the call counters (one per stub invocation) show how many guest
+write/putchar calls each build makes.
+
+  python3 -I -B scripts/bench-userland-cycles.py [--tools seq,base64]
+      [--base 0303be45] [--rounds N] [--keep] [--profile]
+  python3 -I -B scripts/bench-userland-cycles.py --list-shipped [--check a,b]
+
+--profile (A2-1719) builds the same pair with the harness read()/write()
+stubs marked __attribute__((noinline)) -- a throwaway copy, never the
+measured build -- runs the head binary under a2emu65 --profile and prints
+the ranked per-symbol attribution.  The measured table is unchanged: the
+inline/stub split moves cycles, so only the profile copy is outlined.
+
+--list-shipped (A2-1719) answers "can this tool be screened here at all?"
+from the maker files: TOOLS (scripts/build-playground-card.sh) + CLASSIC
+(scripts/build-direct-workstation-image.sh) are the shipped /bin set,
+PORTS_SBASE (Makefile) are the sbase ports this harness cannot drive, and
+the WORKLOADS keys are the benchable subset.  --check names a short list.
+
+The stubs are deliberately trivial (bounds check + store) so the measured
+cycles are the tool's own code; a real maux write() costs several hundred
+cycles more than the stub call, so the guest-side win is larger than the
+stub-based delta (reported as the call-count drop).
+"""
+import bisect
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+EMU = Path('~/wozix/tools/a2emu65')
+NM = ROOT / 'toolchains/.install/llvm-mos-repaired/bin/llvm-nm'
+CLANG = 'sdk/maux/bin/mos-maux-clang'
+BASE = '0303be45'
+ROUNDS = 16
+OUT = 32768
+
+# A2-1731: LC-overlay tools build exactly like their Makefile rule: MAUX_LC=1
+# in the environment switches the driver to crt0-lc/link-lc, the link needs
+# the same overlay build id the Makefile computes, and a2emu65 needs
+# --lc-ram.  The flat bench build of awk (~7 KB over) is why this exists.
+LLVM_BIN = ROOT / 'toolchains/.install/llvm-mos-repaired/bin'
+# awk's program ends in an exit syscall, so its run halts with the kernel
+# trampoline's BRK instead of the workload's jmp $0780.
+BRK_HALT_TOOLS = {'awk', 'ed'}
+LC_TOOLS = {
+    'awk': {
+        'env': {'MAUX_NOSTDIO': '1', 'MAUX_LC': '1'},
+        'cflags': ['-DAWK_USE_LC'],
+        'bid_flags': 'MAUX_NOSTDIO=1 MAUX_LC=1 -mcpu=mos65c02 -Oz -DAWK_USE_LC',
+    },
+}
+
+WORKLOADS = {}
+
+# ------------------------------------------------------------------ seq -----
+WORKLOADS['seq'] = ("""
+#include <unistd.h>
+
+static volatile unsigned char s_out[%(out)d];
+static unsigned long s_len, s_writes, s_ret;
+
+/* capture the byte stream at the maux write() boundary; the tool's stdout
+ * path stays real (ministdio putchar/fputs for the base build), so the
+ * measured cycles include the actual stdio cost and s_writes counts the
+ * guest write() calls each build makes */
+ssize_t write(int fd, const void *p, size_t n)
+{
+    const unsigned char *q = (const unsigned char *)p;
+    size_t i;
+    (void)fd;
+    ++s_writes;
+    for (i = 0; i < n; ++i) {
+        if (s_len < sizeof s_out)
+            s_out[s_len] = q[i];
+        ++s_len;
+    }
+    return (ssize_t)n;
+}
+
+static char s_a0[] = "seq", s_a1[] = "1", s_a2[] = "100";
+static char s_aw[] = "-w", s_am[] = "-s", s_ac[] = ",";
+static char *s_v1[] = { s_a0, s_a1, s_a2, 0 };              /* seq 1 100 */
+static char *s_v2[] = { s_a0, s_aw, s_a1, s_a2, 0 };        /* seq -w 1 100 */
+static char *s_v3[] = { s_a0, s_am, s_ac, s_a1, s_a2, 0 };  /* seq -s , 1 100 */
+
+static void s_workload(unsigned rounds)
+{
+    unsigned r;
+    for (r = 0; r < rounds; ++r) {
+        s_ret += (unsigned long)seq_prod_main(3, s_v1);
+        s_ret += (unsigned long)seq_prod_main(4, s_v2);
+        s_ret += (unsigned long)seq_prod_main(5, s_v3);
+    }
+}
+""" % {'out': OUT}, [])
+
+# ------------------------------------------------------------- hexdump -----
+WORKLOADS['hexdump'] = ("""
+#include <unistd.h>
+
+static volatile unsigned char h_out[%(out)d];
+static unsigned char h_row[16];
+static unsigned long h_len, h_writes, h_ret;
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    const unsigned char *q = (const unsigned char *)p;
+    size_t i;
+    (void)fd;
+    ++h_writes;
+    for (i = 0; i < n; ++i) {
+        if (h_len < sizeof h_out)
+            h_out[h_len] = q[i];
+        ++h_len;
+    }
+    return (ssize_t)n;
+}
+
+static const int h_modes[7] = { MODE_DEF, MODE_X, MODE_C, MODE_B,
+                                MODE_CH, MODE_D, MODE_O };
+
+static void h_workload(unsigned rounds)
+{
+    unsigned r, m, i;
+    for (i = 0; i < sizeof h_row; ++i)
+        h_row[i] = (unsigned char)(i * 19 + 3);
+    h_row[0] = 0;
+    h_row[1] = (unsigned char)'A';
+    h_row[2] = 0x7F;
+    h_row[3] = (unsigned char)'\\n';
+    for (r = 0; r < rounds; ++r) {
+        for (m = 0; m < 7; ++m) {
+            mode = h_modes[m];
+            print_row(0x1234UL + r, h_row, 16);
+            print_row(0x2000UL + r, h_row, 5);   /* short row + padding */
+        }
+    }
+    h_ret += (unsigned long)mode;
+}
+""" % {'out': OUT}, [])
+
+# --------------------------------------------------------------- stat ------
+WORKLOADS['stat'] = (r"""
+#include <unistd.h>
+
+static volatile unsigned char t_out[32768];
+static unsigned long t_len, t_writes;
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    const unsigned char *q = (const unsigned char *)p;
+    size_t i;
+    (void)fd;
+    ++t_writes;
+    for (i = 0; i < n; ++i) {
+        if (t_len < sizeof t_out)
+            t_out[t_len] = q[i];
+        ++t_len;
+    }
+    return (ssize_t)n;
+}
+
+static char t_name[] = "/bin/sha256sum";
+static struct stat t_st;
+static const char *t_fmts[] = {
+    "%n %s %b %F %a %f %u %g",
+    "%s %n",
+    "%n",
+    "mode=%a type=%F size=%s blocks=%b uid=%u gid=%g",
+    "name=%n size=%s",
+    "%%literal%% %n",
+    "%q %n",
+    "plain text with no directives",
+    "%F/%a/%f/%u/%g"
+};
+
+static void t_workload(unsigned rounds)
+{
+    unsigned r, i;
+    t_st.st_mode = 0100644;
+    t_st.st_size = 12345;
+    t_st.st_uid = 0;
+    t_st.st_gid = 0;
+    for (r = 0; r < rounds; ++r) {
+        for (i = 0; i < sizeof t_fmts / sizeof t_fmts[0]; ++i) {
+            t_st.st_mode = (r & 1) ? 0040755 : 0100644;
+            t_st.st_size = 1000 + (long)r * 7 + (long)i;
+            t_st.st_uid = r & 3;
+            t_st.st_gid = i & 3;
+            print_fmt(t_fmts[i], t_name, &t_st);
+        }
+        print_default(t_name, &t_st);
+        t_st.st_mode = 0040755;
+        print_default("/tmp", &t_st);
+        t_st.st_mode = 0020666;
+        print_default("/dev/tty", &t_st);
+    }
+}
+""", [])
+
+# ----------------------------------------------------------------- jq ------
+WORKLOADS['jq'] = (r"""
+#include <unistd.h>
+
+static volatile unsigned char j_out[8192];
+static unsigned long j_len, j_writes, j_ret;
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    const unsigned char *q = (const unsigned char *)p;
+    size_t i;
+    (void)fd;
+    ++j_writes;
+    for (i = 0; i < n; ++i) {
+        if (j_len < sizeof j_out)
+            j_out[j_len] = q[i];
+        ++j_len;
+    }
+    return (ssize_t)n;
+}
+
+static const char *j_docs[] = {
+    "{\"a\":[1,2,3],\"b\":{\"c\":\"hello\",\"d\":true},\"e\":null,\"f\":12345,\"g\":[{\"h\":\"x\"},{\"h\":\"y\"}]}",
+    "[1,2,3,4,5,6,7,8,9,10]",
+    "{\"x\":[true,false,null,0,1]}",
+    "\"just a string\"",
+    "12345"
+};
+
+static void j_workload(unsigned rounds)
+{
+    unsigned r, i, len;
+    for (r = 0; r < rounds; ++r) {
+        for (i = 0; i < sizeof j_docs / sizeof j_docs[0]; ++i) {
+            len = (unsigned)strlen(j_docs[i]);
+            memcpy(g_in, j_docs[i], len + 1);
+            j_ret += (unsigned long)run_one(g_in, len, ".", 0, 1);
+            memcpy(g_in, j_docs[i], len + 1);
+            j_ret += (unsigned long)run_one(g_in, len, ".", 0, 0);
+        }
+    }
+}
+""", [])
+
+# -------------------------------------------------------------- rgrep ------
+WORKLOADS['rgrep'] = (r"""
+#include <unistd.h>
+
+/* A2-1716: the fixture emits 248 B/round, so a right-sized capture buffer
+ * keeps the harness's BSS zeroing from dominating the measurement. */
+static volatile unsigned char r_out[4096];
+static unsigned char r_in[4096];
+static unsigned r_inlen, r_pos;
+static volatile unsigned long r_len, r_writes, r_ret;
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    const unsigned char *q = (const unsigned char *)p;
+    size_t i;
+    (void)fd;
+    ++r_writes;
+    for (i = 0; i < n; ++i) {
+        if (r_len < sizeof r_out)
+            r_out[r_len] = q[i];
+        ++r_len;
+    }
+    return (ssize_t)n;
+}
+
+ssize_t read(int fd, void *p, size_t n)
+{
+    unsigned char *q = (unsigned char *)p;
+    unsigned i;
+    (void)fd;
+    if (r_pos >= r_inlen) {
+        r_pos = 0;
+        return 0;
+    }
+    if (n > r_inlen - r_pos)
+        n = r_inlen - r_pos;
+    if (n > 255)
+        n = 255;
+    for (i = 0; i < n; ++i)
+        q[i] = r_in[r_pos + i];
+    r_pos += n;
+    return (ssize_t)n;
+}
+
+static char r_block[] = "alpha one two|gamma beta two|alpha three four|delta five six";
+static char r_pat[] = "alpha";
+
+static void r_workload(unsigned rounds)
+{
+    unsigned r, i;
+    r_inlen = 0;
+    for (i = 0; i < 8; ++i) {
+        int k;
+        for (k = 0; r_block[k]; ++k)
+            r_in[r_inlen++] = (r_block[k] == '|') ? 10 : (unsigned char)r_block[k];
+        r_in[r_inlen++] = 10;
+    }
+    fixed = 1;
+    icase = 0;
+    multi = 0;
+    force_H = 0;
+    force_h = 0;
+    npats = 1;
+    fixed_pats[0] = r_pat;
+    for (r = 0; r < rounds; ++r) {
+        r_pos = 0;
+        r_ret += (unsigned long)scan(0, "file.txt");
+    }
+}
+""", [])
+
+# ----------------------------------------------------------------- bc ------
+WORKLOADS['bc'] = (r"""
+#include <unistd.h>
+
+static volatile unsigned char b_out[16384];
+static unsigned long b_len, b_writes;
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    const unsigned char *q = (const unsigned char *)p;
+    size_t i;
+    (void)fd;
+    ++b_writes;
+    for (i = 0; i < n; ++i) {
+        if (b_len < sizeof b_out)
+            b_out[b_len] = q[i];
+        ++b_len;
+    }
+    return (ssize_t)n;
+}
+
+static const char *b_lines[] = {
+    "1+2",
+    "2^30",
+    "scale=9; 1/3",
+    "scale=4; 10/3",
+    "obase=16; 255",
+    "obase=2; 255",
+    "obase=10; 12345",
+    "a=7; a*a",
+    "scale=0; 100/7",
+    "scale=6; 2/7",
+    "ibase=16; FF",
+    "ibase=10; 99"
+};
+
+static void b_workload(unsigned rounds)
+{
+    unsigned r, i;
+    bc_init(&g_c);
+    for (r = 0; r < rounds; ++r)
+        for (i = 0; i < sizeof b_lines / sizeof b_lines[0]; ++i)
+            run_line(b_lines[i]);
+}
+""", [])
+
+WORKLOADS['unzx02'] = (r"""
+#include <unistd.h>
+
+/* A2-1724: a real 4 KiB document fragment compressed by the lab encoder
+ * (internal/zx02, 2475 bytes, 60.4%), served through the tool's own
+ * in_get/out_put callbacks so uz_decode/runs the shipped CLI path. */
+static const unsigned char u_zx02[] = {
+    0xea, 0x44, 0x23, 0x20, 0x60, 0x6d, 0x61, 0x75, 0x78, 0x60, 0x20, 0x50,
+    0x72, 0x6f, 0x76, 0x65, 0x6e, 0x20, 0x4f, 0x70, 0x74, 0x69, 0x6d, 0x69,
+    0x7a, 0x61, 0x0a, 0x6f, 0x18, 0xbe, 0x4a, 0x50, 0x6c, 0x61, 0x79, 0x62,
+    0x6f, 0x6f, 0x6b, 0x20, 0x28, 0x4c, 0x69, 0x76, 0x69, 0x6e, 0x67, 0x20,
+    0x52, 0x65, 0x66, 0x65, 0x72, 0x4a, 0xb4, 0x63, 0x65, 0x29, 0x0a, 0x0a,
+    0x3e, 0x20, 0x2a, 0x2a, 0x50, 0x75, 0x72, 0x70, 0x6f, 0x73, 0x65, 0x3a,
+    0x12, 0xad, 0x20, 0x43, 0x6f, 0x64, 0x69, 0x66, 0x79, 0x20, 0x65, 0x11,
+    0x88, 0x72, 0x0a, 0x6f, 0x3c, 0x8b, 0x45, 0x70, 0x0c, 0x74, 0x28, 0x24,
+    0x0e, 0x74, 0x68, 0x10, 0x4d, 0x20, 0x06, 0x73, 0x20, 0x70, 0x24, 0xd4,
+    0x64, 0x75, 0x86, 0xa4, 0x64, 0x20, 0x61, 0x20, 0x5b, 0x44, 0x6a, 0x69,
+    0x14, 0x4a, 0x2c, 0x30, 0x52, 0x69, 0x67, 0x68, 0x2d, 0x68, 0x58, 0x94,
+    0x63, 0x74, 0x20, 0x77, 0xd6, 0x84, 0x67, 0x6e, 0x33, 0x3e, 0x49, 0x28,
+    0x31, 0x2e, 0x30, 0x32, 0x33, 0x20, 0x4d, 0x48, 0x7a, 0x20, 0x36, 0x35,
+    0x43, 0x14, 0x20, 0x2b, 0x8e, 0x0e, 0x51, 0x61, 0x6d, 0x57, 0x6f, 0x72,
+    0x6b, 0x94, 0x14, 0x53, 0x35, 0x48, 0x72, 0x74, 0x50, 0x18, 0x45, 0x6a,
+    0x16, 0x55, 0xc4, 0x0e, 0xd1, 0x63, 0x65, 0x74, 0x20, 0x49, 0x49, 0x2f,
+    0x1e, 0x99, 0x47, 0x53, 0x29, 0x20, 0x73, 0x6f, 0x23, 0x92, 0x2a, 0x46,
+    0x77, 0x20, 0x48, 0x20, 0x11, 0x78, 0x66, 0xc1, 0x44, 0x10, 0xf9, 0x0a,
+    0x92, 0x6f, 0x6c, 0xec, 0x94, 0x64, 0x61, 0x65, 0x6d, 0xd4, 0x0f, 0x64,
+    0x0e, 0x4f, 0x14, 0x2c, 0x47, 0x51, 0x6b, 0x87, 0x6c, 0x91, 0x6d, 0x68,
+    0x06, 0x5f, 0x75, 0x50, 0xbc, 0xcc, 0xaf, 0xd1, 0x6d, 0x20, 0x62, 0x8a,
+    0x64, 0x09, 0x7d, 0x75, 0x6c, 0x61, 0xbe, 0x3e, 0x73, 0x84, 0xa4, 0x61,
+    0x86, 0x91, 0x6f, 0x66, 0x43, 0x89, 0xee, 0x73, 0x63, 0xc1, 0x77, 0x72,
+    0xd5, 0x41, 0x51, 0x1d, 0x2e, 0x36, 0xc7, 0x1e, 0x45, 0x1d, 0x5e, 0x64,
+    0x51, 0x58, 0x22, 0xba, 0xdc, 0x72, 0x73, 0x2e, 0x41, 0x18, 0x45, 0x0f,
+    0x99, 0xf4, 0x98, 0x0e, 0xbb, 0x44, 0x4f, 0x06, 0x88, 0x77, 0x6f, 0xd0,
+    0x61, 0x62, 0x6c, 0xbf, 0x51, 0x62, 0xde, 0x2f, 0x50, 0xa6, 0xe4, 0x19,
+    0x61, 0x77, 0x89, 0x24, 0x3a, 0x69, 0x74, 0x12, 0xd4, 0x6e, 0x75, 0x6d,
+    0x32, 0x7a, 0x99, 0x0a, 0x63, 0xdc, 0x15, 0x20, 0x66, 0x74, 0xb4, 0xca,
+    0x26, 0x21, 0x48, 0x4f, 0x53, 0x54, 0x3d, 0x26, 0x83, 0x89, 0x3c, 0x62,
+    0x27, 0x1a, 0x4a, 0x68, 0x75, 0x02, 0xaf, 0x81, 0x69, 0x73, 0x92, 0x57,
+    0x98, 0x28, 0x60, 0x61, 0x32, 0x08, 0x71, 0x75, 0x54, 0x60, 0x9d, 0x9a,
+    0x82, 0x27, 0x36, 0x2d, 0x73, 0x54, 0xaa, 0x15, 0x0d, 0x24, 0x2e, 0x63,
+    0x10, 0x54, 0x0a, 0x81, 0x98, 0xda, 0x69, 0x78, 0x74, 0x43, 0x76, 0x5b,
+    0x48, 0x61, 0x6e, 0x64, 0xef, 0xa5, 0x69, 0x63, 0x20, 0x67, 0xfb, 0x73,
+    0x64, 0x61, 0xe2, 0x80, 0x94, 0xa9, 0xa3, 0x47, 0x18, 0x69, 0x3b, 0x68,
+    0x1b, 0x49, 0xd6, 0x6f, 0x75, 0x29, 0xc4, 0x4d, 0x41, 0x4d, 0x45, 0xd4,
+    0x3f, 0xd5, 0x24, 0x64, 0x77, 0x06, 0xf6, 0x65, 0x3b, 0x0a, 0x60, 0x45,
+    0x4d, 0x55, 0x59, 0x17, 0x14, 0xd8, 0x16, 0x8d, 0x13, 0x73, 0x45, 0x26,
+    0x66, 0x75, 0x69, 0xee, 0xf1, 0x1c, 0x61, 0x86, 0x96, 0x71, 0x75, 0x08,
+    0x81, 0xbf, 0x63, 0xb2, 0x11, 0x18, 0x3b, 0x06, 0xa9, 0x50, 0x48, 0x59,
+    0x53, 0x49, 0x43, 0x41, 0x4c, 0x9d, 0x81, 0x98, 0xe8, 0x68, 0x61, 0x72,
+    0x85, 0x4a, 0x98, 0x4e, 0x46, 0x0a, 0x41, 0x70, 0x70, 0xdb, 0x89, 0x74,
+    0x65, 0x2f, 0xa2, 0xbd, 0x99, 0xfa, 0x18, 0x94, 0x68, 0xe8, 0x46, 0x54,
+    0x55, 0x32, 0xa8, 0x2d, 0x31, 0x30, 0x15, 0x20, 0x96, 0xfa, 0x82, 0xc7,
+    0xb6, 0x65, 0x62, 0x30, 0x64, 0x62, 0x39, 0x66, 0x62, 0x60, 0x13, 0x60,
+    0x69, 0xef, 0x16, 0x2d, 0xd9, 0x6d, 0xaf, 0x1a, 0x74, 0x0a, 0x03, 0x45,
+    0x31, 0x36, 0x33, 0x2f, 0x07, 0x60, 0x11, 0x78, 0x63, 0x95, 0xa5, 0x43,
+    0x15, 0xe7, 0xd2, 0x94, 0xe1, 0xa5, 0xc2, 0xb9, 0x48, 0x28, 0x41, 0xa3,
+    0x76, 0x39, 0x34, 0x04, 0x8b, 0x29, 0x5e, 0x62, 0x3b, 0x23, 0x6c, 0x9a,
+    0x45, 0x74, 0x61, 0x84, 0xc7, 0x89, 0x06, 0x05, 0x66, 0x2d, 0x50, 0x41,
+    0x2f, 0x42, 0x0a, 0x6f, 0xe6, 0x79, 0x49, 0xf7, 0x11, 0xdd, 0x58, 0x70,
+    0x86, 0x30, 0x64, 0x94, 0xdf, 0x89, 0xc8, 0x37, 0x32, 0xa9, 0x8c, 0x57,
+    0x56, 0x73, 0x85, 0xd1, 0x4e, 0xe1, 0xa6, 0x83, 0x69, 0xe5, 0x84, 0x0a,
+    0xe5, 0xd9, 0x88, 0xa7, 0x4e, 0x26, 0x43, 0x68, 0x50, 0xd1, 0x68, 0x1f,
+    0x9f, 0x16, 0x58, 0x63, 0xda, 0x27, 0xdb, 0x86, 0x9d, 0x49, 0x5a, 0x9c,
+    0x6e, 0x6f, 0xd9, 0xe1, 0xa7, 0xf2, 0xda, 0x62, 0x11, 0x53, 0x0c, 0x6e,
+    0x9b, 0x66, 0x09, 0xb3, 0x23, 0x23, 0xa9, 0x53, 0xc7, 0x48, 0xd3, 0x61,
+    0x67, 0x50, 0x61, 0x79, 0x48, 0x87, 0x08, 0x50, 0xcd, 0xc5, 0xb3, 0x52,
+    0x45, 0x0a, 0x7c, 0x20, 0x40, 0x7c, 0x1f, 0xd0, 0x13, 0x6c, 0x54, 0xfd,
+    0x41, 0x0d, 0x4d, 0x36, 0x8b, 0x25, 0x7a, 0x57, 0x69, 0x2b, 0x1b, 0x57,
+    0x27, 0xc5, 0x5d, 0xe1, 0x5d, 0x5d, 0x1f, 0xf6, 0x22, 0xa1, 0xc1, 0xe1,
+    0xdf, 0x42, 0x20, 0x8d, 0x44, 0x3a, 0x2d, 0x00, 0x20, 0x0d, 0xaf, 0x41,
+    0x57, 0x31, 0x19, 0x19, 0xf6, 0xa8, 0x5d, 0x89, 0x5f, 0x73, 0xf6, 0x6e,
+    0x8d, 0xa8, 0x28, 0x29, 0x60, 0xf3, 0x47, 0xc9, 0x60, 0x66, 0xa1, 0x9b,
+    0x06, 0x27, 0x2b, 0x86, 0x6c, 0x78, 0x11, 0xf2, 0x76, 0x13, 0xf0, 0x1f,
+    0x63, 0x7c, 0xf3, 0x46, 0x0c, 0x43, 0xc7, 0xb7, 0x1e, 0xdd, 0x67, 0x20,
+    0x06, 0x9e, 0x50, 0x71, 0xa6, 0x2c, 0x67, 0xb4, 0x94, 0x22, 0xa4, 0x49,
+    0x52, 0x51, 0x2d, 0xa0, 0xde, 0x73, 0x6b, 0x65, 0x22, 0x3f, 0x43, 0x6c,
+    0x6c, 0xc1, 0x69, 0x31, 0x2e, 0x33, 0x9c, 0xcb, 0x96, 0x72, 0xe2, 0x86,
+    0x92, 0x20, 0x32, 0x86, 0x46, 0x6d, 0x73, 0x89, 0xdc, 0x10, 0xa5, 0x36,
+    0x39, 0x35, 0x36, 0xc1, 0x0d, 0x7c, 0x2d, 0x89, 0xe4, 0xf1, 0x94, 0x73,
+    0x68, 0x96, 0x24, 0xda, 0x41, 0x6e, 0x79, 0x88, 0xd1, 0x6a, 0x2f, 0x37,
+    0xcf, 0xc7, 0x63, 0x81, 0x39, 0x68, 0xa5, 0x73, 0x05, 0x0b, 0x6c, 0xb4,
+    0xa0, 0xc7, 0x7c, 0x63, 0x6d, 0xde, 0x77, 0xcb, 0x86, 0x20, 0x65, 0x88,
+    0xb3, 0xa6, 0x43, 0x4f, 0x57, 0x2f, 0xe0, 0xb7, 0x99, 0x74, 0x2d, 0x77,
+    0x6a, 0x34, 0x35, 0xda, 0xb4, 0x61, 0x76, 0x6f, 0x69, 0x64, 0x56, 0xb6,
+    0x36, 0x34, 0x20, 0x4b, 0x42, 0xdf, 0x8c, 0x4e, 0x76, 0x30, 0x72, 0x63,
+    0x6f, 0x70, 0x79, 0x29, 0x2e, 0x0b, 0x0b, 0x32, 0x1a, 0x4b, 0xc9, 0x7b,
+    0x87, 0x75, 0x99, 0xfe, 0x8e, 0x5d, 0xc0, 0x96, 0xb0, 0xb8, 0xa3, 0x16,
+    0x73, 0xcc, 0x6d, 0x92, 0xe9, 0x25, 0x60, 0x6b, 0x15, 0x1d, 0x5f, 0x58,
+    0x82, 0x60, 0x2b, 0x49, 0x52, 0x74, 0x64, 0x86, 0x4c, 0x66, 0x15, 0xbd,
+    0x98, 0x2a, 0xcf, 0x29, 0x4b, 0x16, 0x41, 0x36, 0x2e, 0x35, 0xc3, 0x97,
+    0x25, 0x72, 0xde, 0x9e, 0x59, 0x6f, 0x36, 0xa1, 0xdc, 0x70, 0x84, 0x3f,
+    0x82, 0xd3, 0x34, 0x38, 0x2e, 0xd4, 0x98, 0x2f, 0x20, 0x34, 0x37, 0x2e,
+    0x38, 0x0d, 0x24, 0x2f, 0x73, 0x80, 0x45, 0x76, 0xb0, 0x60, 0x1a, 0xd4,
+    0x36, 0x28, 0x0a, 0x4d, 0x39, 0x27, 0xc7, 0x05, 0x48, 0x33, 0x38, 0x32,
+    0x86, 0x3b, 0x91, 0x37, 0x68, 0xb1, 0x20, 0x70, 0x0d, 0xd5, 0x7e, 0x31,
+    0x37, 0x46, 0xa8, 0xe1, 0x81, 0x35, 0x72, 0xc9, 0x7d, 0x24, 0xca, 0x36,
+    0x36, 0x81, 0xca, 0x5b, 0x30, 0x2e, 0x34, 0x30, 0x77, 0x1c, 0x39, 0xab,
+    0xc9, 0x77, 0x35, 0xe4, 0x66, 0x38, 0xd5, 0x64, 0x72, 0x76, 0x31, 0x89,
+    0xde, 0x67, 0x73, 0x74, 0x17, 0xa7, 0xd6, 0x11, 0x63, 0xd8, 0x62, 0x74,
+    0x60, 0x2f, 0xa0, 0x69, 0x63, 0x60, 0x27, 0x88, 0x39, 0x32, 0xb6, 0xe3,
+    0xeb, 0x3d, 0x54, 0x43, 0x50, 0x2f, 0x55, 0x44, 0x50, 0xdb, 0x5a, 0x1e,
+    0xdf, 0x27, 0x8e, 0x20, 0x26, 0xc5, 0x01, 0x84, 0xe1, 0x31, 0x1d, 0x54,
+    0x67, 0x7e, 0xb1, 0xf7, 0x21, 0x8b, 0x69, 0xc9, 0x1b, 0x26, 0x10, 0x66,
+    0x75, 0xe4, 0x35, 0xb6, 0x20, 0x53, 0x53, 0x48, 0x2f, 0x7d, 0x4a, 0x88,
+    0xe1, 0xf2, 0x74, 0x1a, 0x82, 0x2f, 0x46, 0x89, 0x73, 0x1c, 0x95, 0x8a,
+    0x9c, 0x65, 0x70, 0x6f, 0xa6, 0xe0, 0x19, 0xe4, 0x44, 0x4e, 0x53, 0x2f,
+    0x44, 0x48, 0xbd, 0x41, 0xa3, 0x69, 0xac, 0xe3, 0x77, 0x97, 0x68, 0x25,
+    0xc2, 0x33, 0xc6, 0x60, 0x97, 0x8e, 0x28, 0x97, 0x25, 0x0b, 0xe3, 0x92,
+    0x4f, 0x5f, 0x4e, 0x4f, 0x4e, 0x42, 0x4c, 0x4f, 0x43, 0x4b, 0x1d, 0x1b,
+    0x73, 0xc1, 0x85, 0x2e, 0xb1, 0x53, 0xbc, 0x1f, 0x68, 0x58, 0x9b, 0x2d,
+    0x62, 0x5b, 0xf8, 0x72, 0x56, 0x26, 0xd5, 0x9b, 0x17, 0x71, 0x30, 0x70,
+    0x18, 0xbc, 0x2d, 0x28, 0x9e, 0x71, 0x75, 0x5b, 0x35, 0x86, 0xdd, 0x45,
+    0x06, 0xcf, 0x58, 0x07, 0x4d, 0x2c, 0x93, 0x31, 0x9d, 0x38, 0x33, 0xe2,
+    0x80, 0x93, 0x32, 0xd8, 0x89, 0xc0, 0x79, 0x63, 0x0a, 0x73, 0x4d, 0x4c,
+    0x4c, 0x56, 0x4d, 0x41, 0xd8, 0x19, 0x71, 0x37, 0x95, 0x1d, 0x50, 0x32,
+    0xc0, 0x50, 0x87, 0x0f, 0x9b, 0x2f, 0x37, 0x19, 0xff, 0xc8, 0xfc, 0xc3,
+    0x19, 0x41, 0xcc, 0x62, 0x47, 0x73, 0x38, 0x34, 0xdd, 0x72, 0xab, 0x8a,
+    0x7f, 0x73, 0x64, 0x6b, 0x2f, 0x66, 0x03, 0x71, 0x4f, 0x29, 0xe6, 0xa5,
+    0x49, 0x83, 0xf9, 0x75, 0xc7, 0x6d, 0xe0, 0x23, 0x9a, 0x69, 0x2d, 0x26,
+    0x30, 0x6e, 0x6e, 0xb6, 0xab, 0x73, 0xb9, 0x7e, 0x27, 0x97, 0x66, 0x97,
+    0xe4, 0xef, 0x7c, 0x61, 0x91, 0x98, 0xbe, 0x68, 0x2f, 0x18, 0x62, 0x42,
+    0xc7, 0x6a, 0x5f, 0x43, 0x86, 0x49, 0x6c, 0x50, 0x94, 0x79, 0x36, 0x9f,
+    0x6a, 0x07, 0xf3, 0x72, 0x89, 0xa9, 0xcc, 0x77, 0x39, 0x34, 0x49, 0xa2,
+    0xde, 0x66, 0x6d, 0xa6, 0xb6, 0xc7, 0xb9, 0x99, 0x97, 0x68, 0x20, 0x2c,
+    0x47, 0x67, 0x55, 0x06, 0xfd, 0x6d, 0xb2, 0xcf, 0x1a, 0x73, 0x9a, 0xd7,
+    0x27, 0x73, 0x6e, 0xd0, 0xa8, 0x45, 0x6c, 0x66, 0x1b, 0x59, 0x11, 0xa8,
+    0xd9, 0xa9, 0x89, 0xc5, 0x69, 0xa0, 0xb3, 0x1c, 0x69, 0x86, 0x79, 0x60,
+    0xd9, 0x36, 0x37, 0x34, 0x6b, 0xa2, 0xb1, 0x29, 0x31, 0x32, 0x36, 0x6b,
+    0xd9, 0x8b, 0xa8, 0xb7, 0xb6, 0x41, 0x94, 0x51, 0x6d, 0x55, 0x5c, 0x66,
+    0xa4, 0x00, 0xa2, 0xf9, 0x59, 0xb8, 0xd2, 0xb2, 0x26, 0x6a, 0x70, 0x60,
+    0x76, 0xb1, 0x27, 0xb5, 0xf1, 0x47, 0xfc, 0x53, 0x1c, 0x73, 0xe9, 0xb7,
+    0x9c, 0x93, 0x77, 0x35, 0xb5, 0x99, 0xa9, 0x9c, 0xa3, 0x12, 0x2c, 0xa5,
+    0xde, 0x28, 0x5b, 0x5b, 0x68, 0xb2, 0x84, 0x0d, 0xb8, 0x57, 0x2c, 0xab,
+    0x19, 0x7e, 0x73, 0x51, 0xd8, 0xe3, 0xb1, 0x2c, 0xfd, 0x6f, 0xd7, 0xe6,
+    0x55, 0xf1, 0x10, 0xee, 0xe0, 0x7b, 0x69, 0x64, 0x25, 0x97, 0xfe, 0x95,
+    0x4b, 0x5c, 0xb2, 0x6a, 0x6c, 0x60, 0x4b, 0xda, 0xf4, 0x57, 0x4e, 0x2d,
+    0x4f, 0x56, 0x45, 0x52, 0xbc, 0x5c, 0x75, 0x64, 0x6b, 0x1f, 0x60, 0x88,
+    0x1f, 0x79, 0x2d, 0x9f, 0x12, 0x2d, 0x81, 0x29, 0x2e, 0x70, 0x79, 0x60,
+    0xad, 0x83, 0x82, 0x35, 0xcd, 0x34, 0xc3, 0x97, 0xb0, 0x9b, 0x50, 0x38,
+    0x0a, 0x63, 0x78, 0x72, 0x73, 0x46, 0xaf, 0xb8, 0xef, 0xdb, 0x6c, 0x56,
+    0xab, 0x72, 0x7e, 0x47, 0x6f, 0x2d, 0xd6, 0x63, 0xb3, 0x23, 0x29, 0x20,
+    0x49, 0x2f, 0x4f, 0xf1, 0x9b, 0xb9, 0x09, 0x62, 0x63, 0x78, 0x6d, 0xe7,
+    0x9f, 0xb8, 0xdd, 0xd9, 0xa3, 0x8f, 0x26, 0x39, 0x34, 0xb1, 0x6b, 0xac,
+    0x5d, 0xd7, 0x31, 0x41, 0x59, 0x57, 0xa9, 0xb7, 0x1a, 0x20, 0x91, 0x35,
+    0x62, 0xb7, 0x4e, 0x81, 0xb5, 0x28, 0xaa, 0x26, 0x23, 0xa8, 0xc5, 0xa2,
+    0x61, 0x20, 0x72, 0x04, 0x3b, 0xcc, 0x87, 0x9c, 0x34, 0x38, 0xe7, 0x68,
+    0x21, 0x86, 0x30, 0xb3, 0xa5, 0x29, 0x31, 0x31, 0x2e, 0x35, 0xa4, 0x53,
+    0x91, 0x2f, 0x42, 0x8f, 0xac, 0x2f, 0xb7, 0x60, 0xf9, 0x34, 0x91, 0x4b,
+    0x84, 0x95, 0x34, 0xad, 0x43, 0x4f, 0x50, 0x59, 0x49, 0x4e, 0x5f, 0x4c,
+    0x43, 0x71, 0x37, 0x30, 0xad, 0xb1, 0xfd, 0x39, 0x63, 0x1e, 0x4c, 0x42,
+    0x18, 0xbc, 0x6b, 0x21, 0xb3, 0x67, 0x4d, 0x4d, 0x49, 0xe2, 0x1d, 0xdd,
+    0xe6, 0xbe, 0x1f, 0x13, 0xc7, 0x4f, 0x97, 0x5f, 0x05, 0x99, 0x2d, 0x0f,
+    0x17, 0x2f, 0x19, 0x69, 0x48, 0xf8, 0xcb, 0x70, 0x29, 0x91, 0x69, 0x65,
+    0x43, 0xbb, 0x2d, 0x41, 0xc6, 0x50, 0x45, 0xed, 0x41, 0xd8, 0xdb, 0xdb,
+    0xa4, 0xc5, 0x68, 0x73, 0x5b, 0xde, 0xd5, 0xdf, 0x14, 0xdb, 0xa4, 0xa5,
+    0x1f, 0xda, 0xde, 0x76, 0x2c, 0xf0, 0xb8, 0x9d, 0x26, 0x62, 0x6f, 0x95,
+    0x67, 0x1c, 0xbe, 0x0d, 0x1f, 0x64, 0x6f, 0x77, 0xba, 0x24, 0x33, 0xae,
+    0xda, 0x53, 0x53, 0x43, 0xb5, 0x07, 0x6d, 0x44, 0x88, 0xb6, 0x5a, 0x98,
+    0x71, 0x2c, 0x36, 0x6a, 0x42, 0xd8, 0x77, 0x97, 0x49, 0x50, 0x42, 0xc7,
+    0x5a, 0x58, 0x42, 0x40, 0x0b, 0x9f, 0x73, 0x79, 0x73, 0x63, 0x97, 0x7b,
+    0x94, 0x33, 0x8a, 0x7c, 0x67, 0x15, 0xf7, 0xe2, 0xe7, 0xdf, 0x6c, 0xf0,
+    0xca, 0x7d, 0x70, 0x0b, 0x1f, 0x31, 0x37, 0x07, 0xc6, 0xf4, 0x77, 0xd6,
+    0xde, 0x34, 0xb2, 0xbb, 0x65, 0x38, 0x82, 0x85, 0xde, 0x6f, 0x0c, 0x04,
+    0x3f, 0x33, 0x3d, 0xdf, 0x79, 0x37, 0x51, 0xd1, 0x4b, 0x92, 0xcc, 0x84,
+    0x9a, 0x52, 0x45, 0x41, 0x44, 0xe4, 0x3d, 0xb4, 0x32, 0x2c, 0x31, 0x39,
+    0x36, 0x59, 0xdd, 0xc2, 0x52, 0x5d, 0x06, 0xa4, 0xe2, 0x88, 0x92, 0x33,
+    0x38, 0x2e, 0x36, 0x25, 0x1b, 0x68, 0x69, 0x1d, 0x6c, 0x33, 0x7a, 0x31,
+    0x4f, 0x30, 0xfc, 0x77, 0xa9, 0xed, 0x57, 0x87, 0x28, 0x8d, 0xfb, 0x9d,
+    0x85, 0x1a, 0x10, 0x60, 0x7f, 0xf4, 0x36, 0xf9, 0xe2, 0x0f, 0x9f, 0xc7,
+    0x7d, 0x71, 0xdc, 0xd0, 0x6c, 0xe9, 0xb1, 0x87, 0x2f, 0xa6, 0xad, 0x6b,
+    0x09, 0xf1, 0x54, 0x55, 0xe6, 0x34, 0x5e, 0x31, 0x5f, 0xcf, 0x1f, 0x2c,
+    0x6f, 0xd7, 0xa3, 0xf1, 0x25, 0x7d, 0x62, 0xf3, 0x5b, 0x90, 0x97, 0x1b,
+    0xa1, 0x21, 0xb6, 0xa0, 0x27, 0xcf, 0xa5, 0x35, 0x76, 0xc9, 0xda, 0x66,
+    0x1a, 0x34, 0x66, 0x1a, 0xb5, 0xd1, 0xcb, 0x6f, 0x69, 0x90, 0x56, 0xca,
+    0x83, 0x7a, 0x1a, 0x03, 0x8c, 0xbf, 0x68, 0x2f, 0x79, 0x9c, 0xf1, 0xc3,
+    0x37, 0x8a, 0x69, 0x79, 0x74, 0x65, 0x2d, 0x48, 0x7d, 0xfa, 0x09, 0x1c,
+    0x6b, 0x94, 0x6f, 0x2d, 0xc8, 0xad, 0xda, 0x20, 0x43, 0x52, 0x5b, 0x0f,
+    0xa3, 0xff, 0x27, 0x75, 0x6d, 0xa6, 0xa5, 0x9e, 0xd6, 0x83, 0xfc, 0x1b,
+    0x49, 0x45, 0xc6, 0xef, 0xb7, 0xf9, 0x1e, 0x35, 0x6b, 0xa4, 0x2b, 0xfb,
+    0x57, 0x5d, 0xa7, 0x17, 0x18, 0x2f, 0xd8, 0x6a, 0x6d, 0x04, 0xc3, 0x2f,
+    0x7d, 0xdc, 0x57, 0x73, 0x6c, 0x6a, 0x70, 0x78, 0x65, 0xdd, 0xd3, 0x9e,
+    0x04, 0x1d, 0x43, 0x27, 0xc6, 0x2c, 0x9d, 0xe7, 0xe8, 0x11, 0x99, 0x60,
+    0x6a, 0x08, 0xc6, 0x21, 0x29, 0x1b, 0xf4, 0xb3, 0x75, 0x6e, 0x2b, 0x5e,
+    0x98, 0xec, 0xe3, 0xb7, 0x9a, 0xb3, 0xc5, 0x77, 0x08, 0x1d, 0x2c, 0x2d,
+    0xf8, 0x62, 0x04, 0x92, 0x62, 0x69, 0x6d, 0xab, 0x26, 0x70, 0x73, 0xd8,
+    0xd5, 0x2d, 0x38, 0xe1, 0xa9, 0xc2, 0x25, 0x9e, 0x46, 0x49, 0x46, 0x4f,
+    0xe3, 0x4f, 0x64, 0xcc, 0x96, 0x7a, 0x6f, 0x1d, 0x97, 0x52, 0x1a, 0xc1,
+    0xe3, 0x99, 0x78, 0x98, 0x6e, 0x78, 0x81, 0xbd, 0x63, 0x7a, 0x12, 0x46,
+    0x6f, 0x74, 0x45, 0x38, 0x40, 0x76, 0x66, 0x7a, 0xb4, 0x89, 0x15, 0xac,
+    0x4d, 0xf6, 0xf8, 0x71, 0x49, 0xa5, 0xb0, 0x41, 0xa2, 0x34, 0x30, 0x2e,
+    0x35, 0x86, 0x60, 0x96, 0xf3, 0x85, 0x3b, 0xea, 0xa4, 0xa8, 0x0d, 0x69,
+    0xb8, 0xfa, 0x06, 0xc7, 0x60, 0xd9, 0x6d, 0xf1, 0x8b, 0x21, 0x57, 0x37,
+    0xc5, 0x56, 0x32, 0x57, 0x7c, 0xbd, 0xb6, 0x96, 0xa9, 0xf7, 0xf7, 0x26,
+    0x35, 0x31, 0xb7, 0x5b, 0x16, 0x33, 0x11, 0x27, 0x38, 0x38, 0x21, 0x93,
+    0x42, 0xa9, 0x45, 0x2d, 0x35, 0x39, 0x20, 0x56, 0x46, 0xf9, 0xef, 0x13,
+    0x61, 0x55, 0x78, 0x89, 0x7b, 0x61, 0xb7, 0x4d, 0x89, 0x4a, 0x69, 0x78,
+    0x65, 0x31, 0x63, 0x89, 0x52, 0x65, 0x99, 0x0a, 0x1a, 0xf1, 0xad, 0xe8,
+    0x0b, 0x52, 0xc0, 0x12, 0x64, 0x61, 0x2f, 0xe3, 0x63, 0x2f, 0xdf, 0x68,
+    0xdf, 0xdb, 0x18, 0x6b, 0xb4, 0xde, 0x77, 0x61, 0x79, 0xb6, 0x61, 0x6f,
+    0xd7, 0x85, 0x31, 0x05, 0x61, 0x16, 0x20, 0x79, 0x5a, 0xa1, 0x93, 0xc9,
+    0x49, 0xab, 0x45, 0x5f, 0x6c, 0x36, 0xa1, 0x0b, 0x9a, 0x9c, 0xa1, 0x93,
+    0xb6, 0xc0, 0xad, 0x61, 0x66, 0x6b, 0x7c, 0x5d, 0x6f, 0x58, 0x39, 0x9d,
+    0xe7, 0x11, 0x94, 0x6e, 0x9d, 0x78, 0x6e, 0xdc, 0x6f, 0x2d, 0x26, 0xbf,
+    0xe8, 0xdd, 0x85, 0x68, 0xaa, 0xa7, 0x11, 0x0b, 0x39, 0x1e, 0x4c, 0xa0,
+    0x0b, 0xd5, 0x74, 0x77, 0x65, 0x0b, 0xaa, 0x35, 0xe3, 0x60, 0xfd, 0xed,
+    0x5a, 0xe6, 0x6b, 0x78, 0x37, 0xbb, 0x69, 0x5c, 0xd0, 0xc2, 0xe3, 0x6e,
+    0x2d, 0x73, 0x18, 0x85, 0x89, 0x78, 0xbb, 0xde, 0x6d, 0x17, 0xbe, 0x21,
+    0x57, 0x60, 0xb1, 0x5a, 0x65, 0xc5, 0xc8, 0x2f, 0x19, 0x1e, 0x5f, 0x26,
+    0x78, 0x6b, 0x5f, 0x1c, 0xae, 0x60, 0xd1, 0xc8, 0x33, 0x33, 0xde, 0xa5,
+    0x37, 0xd3, 0xe9, 0x6a, 0x32, 0x2e, 0x38, 0x2d, 0x83, 0xae, 0x50, 0x81,
+    0x5d, 0x9c, 0x2e, 0x62, 0x16, 0x53, 0x60, 0x3b, 0x76, 0x33, 0x32, 0x33,
+    0xbe, 0xad, 0x9b, 0xc6, 0x33, 0xf5, 0xff, 0xf8, 0xb7, 0xb6, 0x20, 0x09,
+    0x20, 0xa6, 0xd2, 0xe9, 0x91, 0x2b, 0x37, 0x33, 0x35, 0x55, 0xa1, 0xcd,
+    0xaa, 0xaa, 0x00
+};
+static const unsigned u_zx02_len = sizeof u_zx02;
+static volatile unsigned char u_out[16384];
+static unsigned long u_len, u_writes, u_ret;
+static unsigned u_pos;
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    const unsigned char *q = (const unsigned char *)p;
+    size_t i;
+    (void)fd;
+    ++u_writes;
+    for (i = 0; i < n; ++i) {
+        if (u_len < sizeof u_out)
+            u_out[u_len] = q[i];
+        ++u_len;
+    }
+    return (ssize_t)n;
+}
+
+/* the compressed stream as the input file; in_get refills through read() */
+ssize_t read(int fd, void *p, size_t n)
+{
+    unsigned char *q = (unsigned char *)p;
+    unsigned i, avail = u_zx02_len - u_pos;
+    (void)fd;
+    if (avail > n)
+        avail = (unsigned)n;
+    for (i = 0; i < avail; ++i)
+        q[i] = u_zx02[u_pos + i];
+    u_pos += avail;
+    return (ssize_t)avail;
+}
+
+int open(const char *path, int flags, ...)
+{
+    (void)path;
+    (void)flags;
+    return 5;
+}
+
+int close(int fd)
+{
+    (void)fd;
+    return 0;
+}
+
+static struct uz u_z;
+
+static void u_workload(unsigned rounds)
+{
+    unsigned r;
+
+    for (r = 0; r < rounds; ++r) {
+        long n;
+
+        u_pos = 0;
+        g_in.fd = 5;
+        g_in.n = g_in.i = 0;
+        g_out.fd = 6;
+        g_out.n = 0;
+        u_z.get = in_get;
+        u_z.put = out_put;
+#ifdef UZ_STAGE
+        u_z.putn = out_putn;    /* A2-1724 bulk sinks (new core only) */
+        u_z.getn = in_getn;
+#endif
+        u_z.ctx = 0;
+        n = uz_decode(&u_z);
+        if (n < 0)
+            --u_ret;                    /* sticky failure flag */
+        else
+            u_ret += (unsigned long)n;
+        if (out_flush(&g_out) < 0)
+            --u_ret;
+    }
+}
+""", [])
+
+WORKLOADS['vmstat'] = (r"""
+#include <unistd.h>
+
+/* A2-1726: vmstat's cumulative report (one sample).  The kernel probes are
+ * stubbed with a deterministic series, like the iostat workload. */
+static volatile unsigned char m_out[16384];
+static volatile unsigned long m_len, m_writes, m_ret;
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    const unsigned char *q = (const unsigned char *)p;
+    size_t i;
+    (void)fd;
+    ++m_writes;
+    for (i = 0; i < n; ++i) {
+        if (m_len < sizeof m_out)
+            m_out[m_len] = q[i];
+        ++m_len;
+    }
+    return (ssize_t)n;
+}
+
+int maux_kstat_sys(struct maux_kstat_sys *out)
+{
+    static unsigned long t;
+    t += 600;
+    out->ticks = t;
+    out->idle_ticks = t - 200;
+    out->kern_ticks = 50;
+    out->switches = 300 + t / 5;
+    out->syscalls = 700 + t / 7;
+    out->mli_reads = 1000 + t / 10;
+    out->mli_writes = 500 + t / 20;
+    out->pipe_reads = 200 + t / 30;
+    out->pipe_writes = 100 + t / 40;
+    out->spawns = 3;
+    out->forks = 1;
+    out->timer_mode = 1;
+    out->banks_total = 100;
+    out->banks_free = 60;
+    out->banks_lazy = 5;
+    out->pool_total = 10;
+    out->pool_free = 4;
+    out->oft_used = 5;
+    out->oft_max = 32;
+    out->pipes_used = 2;
+    out->pipes_max = 8;
+    return 0;
+}
+
+int maux_pstat(unsigned char slot, struct maux_pstat *out)
+{
+    if (slot >= 4)
+        return -1;
+    out->pid = (unsigned char)(slot + 1);
+    out->state = (slot == 0) ? MAUX_PCB_RUNNING
+              : (slot == 1) ? MAUX_PCB_RUNNABLE
+              : (slot == 2) ? MAUX_PCB_BLOCKED : MAUX_PCB_UNUSED;
+    out->wchan = 0;
+    out->bank = 0;
+    out->parent = 0;
+    out->exitstat = 0;
+    return 0;
+}
+
+static char m_a0[] = "vmstat";
+static char *m_argv[] = { m_a0, 0 };
+
+static void m_workload(unsigned rounds)
+{
+    unsigned r;
+    for (r = 0; r < rounds; ++r)
+        m_ret += (unsigned long)vmstat_prod_main(1, m_argv);
+}
+""", [])
+
+WORKLOADS['base64'] = (r"""
+#include <unistd.h>
+
+/* A2-1728: base64 encode of a deterministic 4 KiB buffer through the real
+ * CLI (emit_ch -> putchar -> ministdio -> write). */
+static volatile unsigned char b_out[8192];
+static unsigned long b_len, b_writes, b_ret;
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    const unsigned char *q = (const unsigned char *)p;
+    size_t i;
+    (void)fd;
+    ++b_writes;
+    for (i = 0; i < n; ++i) {
+        if (b_len < sizeof b_out)
+            b_out[b_len] = q[i];
+        ++b_len;
+    }
+    return (ssize_t)n;
+}
+
+static unsigned char b_in[4096];
+static unsigned b_inlen;
+static unsigned b_pos;
+
+ssize_t read(int fd, void *p, size_t n)
+{
+    unsigned char *q = (unsigned char *)p;
+    unsigned i;
+    (void)fd;
+    if (b_pos >= b_inlen)
+        return 0;
+    if (n > b_inlen - b_pos)
+        n = b_inlen - b_pos;
+    if (n > 255)
+        n = 255;
+    for (i = 0; i < n; ++i)
+        q[i] = b_in[b_pos + i];
+    b_pos += n;
+    return (ssize_t)n;
+}
+
+static char b_a0[] = "base64";
+static char *b_argv[] = { b_a0, 0 };
+
+static void b_workload(unsigned rounds)
+{
+    unsigned r, i;
+
+    for (i = 0; i < sizeof b_in; ++i)
+        b_in[i] = (unsigned char)(i * 13u + (i >> 3));
+    b_inlen = (unsigned)sizeof b_in;
+    for (r = 0; r < rounds; ++r) {
+        b_pos = 0;
+        b_ret += (unsigned long)base64_prod_main(1, b_argv);
+    }
+}
+""", [])
+
+WORKLOADS['awk'] = (r"""
+#include <unistd.h>
+
+/* A2-1731: awk's interpreter on a BEGIN-only arithmetic loop (no input
+ * file) -- the per-instruction cost of the VM, measured through the real
+ * LC-overlay build. */
+static volatile unsigned char w_out[256];
+static unsigned long w_len, w_writes, w_ret;
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    const unsigned char *q = (const unsigned char *)p;
+    size_t i;
+    (void)fd;
+    ++w_writes;
+    for (i = 0; i < n; ++i) {
+        if (w_len < sizeof w_out)
+            w_out[w_len] = q[i];
+        ++w_len;
+    }
+    return (ssize_t)n;
+}
+
+static char w_a0[] = "awk";
+static char w_a1[] = "BEGIN{for(i=0;i<200;i++){s+=i*7+3; t=t+i%5} print s, t}";
+static char *w_argv[] = { w_a0, w_a1, 0 };
+
+/* One invocation only: awk's main() ends in an exit syscall (and touches
+ * stdin after the BEGIN block), so the run ends in the kernel trampoline
+ * the bench cannot serve.  That trap is deterministic and comes after the
+ * BEGIN output, which is what is measured; --rounds therefore selects one
+ * run regardless of its value. */
+static void w_workload(unsigned rounds)
+{
+    (void)rounds;
+    w_ret += (unsigned long)awk_prod_main(2, w_argv);
+}
+""", [])
+
+WORKLOADS['ed'] = (r"""
+#include <unistd.h>
+
+/* A2-1731: ed's substitution path -- 64 lines with five "aa" each, one
+ * global s command, then 1,$p (prints through fd 1) and w (rewrites the
+ * file through fd 4).  fd 0 carries the command script, fd 3 the input
+ * file. */
+static volatile unsigned char e_out[8192];   /* BSS eats ed's heap */
+static unsigned long e_len, e_writes, e_ret;
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    const unsigned char *q = (const unsigned char *)p;
+    size_t i;
+    (void)fd;
+    ++e_writes;
+    for (i = 0; i < n; ++i) {
+        if (e_len < sizeof e_out)
+            e_out[e_len] = q[i];
+        ++e_len;
+    }
+    return (ssize_t)n;
+}
+
+static const char e_script[] = "1,$s/aa/bb/g\n1,$p\nw\nq\n";
+static unsigned e_spos;
+static unsigned char e_file[2816];
+static unsigned e_flen, e_fpos;
+
+ssize_t read(int fd, void *p, size_t n)
+{
+    unsigned char *q = (unsigned char *)p;
+    unsigned i, avail;
+
+    if (fd == 3) {
+        avail = e_flen - e_fpos;
+        if (!avail)
+            return 0;
+        if (n > avail)
+            n = avail;
+        if (n > 255)
+            n = 255;
+        for (i = 0; i < n; ++i)
+            q[i] = e_file[e_fpos + i];
+        e_fpos += n;
+        return (ssize_t)n;
+    }
+    avail = (unsigned)(sizeof e_script - 1) - e_spos;
+    if (!avail)
+        return 0;
+    if (n > avail)
+        n = avail;
+    for (i = 0; i < n; ++i)
+        q[i] = (unsigned char)e_script[e_spos + i];
+    e_spos += n;
+    return (ssize_t)n;
+}
+
+int open(const char *path, int flags, ...)
+{
+    (void)path;
+    if (flags & 0x02)       /* O_WRONLY (the lab's fcntl.h: RDONLY 0x01) */
+        return 4;
+    e_fpos = 0;
+    return 3;
+}
+
+int close(int fd)
+{
+    (void)fd;
+    return 0;
+}
+
+/* ed probes the console once; the bench has no tty */
+int isatty(int fd)
+{
+    (void)fd;
+    return 0;
+}
+
+static char e_a0[] = "ed";
+static char e_a1[] = "/tmp/a21731-ed.txt";
+static char *e_argv[] = { e_a0, e_a1, 0 };
+
+static void e_workload(unsigned rounds)
+{
+    unsigned r, i, k;
+
+    e_flen = 0;
+    for (i = 0; i < 64; ++i) {
+        for (k = 0; k < 40; ++k) {
+            e_file[e_flen++] = (unsigned char)
+                ((k % 8 == 0 || k % 8 == 1) ? 'a' : (unsigned char)('c' + ((i + k) % 20)));
+        }
+        e_file[e_flen++] = '\n';
+    }
+    for (r = 0; r < rounds; ++r) {
+        e_spos = 0;
+        e_fpos = 0;
+        e_ret += (unsigned long)ed_prod_main(2, e_argv);
+    }
+}
+""", [])
+
+# --------------------------------------------------------------- lsx ------
+WORKLOADS['lsx'] = (r"""
+#include <unistd.h>
+
+static volatile unsigned char l_out[16384];
+static unsigned long l_len, l_writes;
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    const unsigned char *q = (const unsigned char *)p;
+    size_t i;
+    (void)fd;
+    ++l_writes;
+    for (i = 0; i < n; ++i) {
+        if (l_len < sizeof l_out)
+            l_out[l_len] = q[i];
+        ++l_len;
+    }
+    return (ssize_t)n;
+}
+
+static char l_name[] = "some-file-name.txt";
+static char l_long[] = "a-very-long-file-name-for-padding.dat";
+static struct stat l_st;
+static const unsigned long l_sizes[] = { 0UL, 1UL, 511UL, 512UL, 4096UL,
+                                         123456UL, 4294967295UL };
+
+static void l_entry(const char *nm, unsigned i, unsigned r)
+{
+    l_st.st_mode = (i & 1) ? 0100644 : 0040755;
+    l_st.st_nlink = 1 + i;
+    l_st.st_uid = 1000 + i;
+    l_st.st_gid = 100 + i;
+    l_st.st_size = (long)l_sizes[i % 7];
+    l_st.st_ino = 4096 + i;
+    l_st.st_mtime = (i % 5 == 4)
+                        ? 1700000000UL + (unsigned long)r * 60UL + i
+                        : 1700000000UL + (unsigned long)r * 60UL;
+    print_entry(nm, &l_st, nm);
+}
+
+static void l_workload(unsigned rounds)
+{
+    unsigned r, i;
+    opts.long_fmt = 1;
+    opts.numeric = 1;
+    opts.inode = 0;
+    color_on = 0;
+    for (r = 0; r < rounds; ++r)
+        for (i = 0; i < 7; ++i)
+            l_entry(i & 2 ? l_long : l_name, i, r);
+    opts.inode = 1;
+    color_on = 1;
+    for (r = 0; r < rounds; ++r)
+        for (i = 0; i < 7; ++i)
+            l_entry(l_name, i, r);
+    opts.inode = 0;
+    color_on = 0;
+    opts.long_fmt = 0;
+    for (r = 0; r < rounds; ++r)
+        for (i = 0; i < 7; ++i)
+            l_entry(l_name, i, r);
+}
+""", [])
+
+# --------------------------------------------------------------- mem ------
+WORKLOADS['mem'] = (r"""
+#include <unistd.h>
+
+static volatile unsigned char m_out[32768];
+static unsigned long m_len, m_writes;
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    const unsigned char *q = (const unsigned char *)p;
+    size_t i;
+    (void)fd;
+    ++m_writes;
+    for (i = 0; i < n; ++i) {
+        if (m_len < sizeof m_out)
+            m_out[m_len] = q[i];
+        ++m_len;
+    }
+    return (ssize_t)n;
+}
+
+/* mem_asm.S's globals and entry point, replaced by a deterministic byte
+ * source; the workload only uses the non-main-bank path so nothing here
+ * touches real bank switching. */
+volatile unsigned mx_addr;
+volatile unsigned char mx_bank, mx_own, mx_main, mx_write, mx_value;
+
+unsigned char mx_access(void)
+{
+    return (unsigned char)(mx_addr * 7u + 3u);
+}
+
+int maux_ttygeo(int fd, struct maux_ttygeo *out)
+{
+    (void)fd;
+    out->cols = 80;
+    out->rows = 24;
+    out->flags = 0;
+    out->extra = 0;
+    return 0;
+}
+
+static struct mem_req m_req;
+
+static void m_workload(unsigned rounds)
+{
+    unsigned r;
+    own_bank = 0;
+    m_req.bank = 3;
+    m_req.cmd = 0;
+    m_req.io = 0;
+    m_req.write = 0;
+    m_req.addr = 0x0900UL;
+    m_req.len = 256;
+    for (r = 0; r < rounds; ++r)
+        dump(&m_req);
+}
+""", [])
+
+# ----------------------------------------------------------------- df ------
+WORKLOADS['df'] = (r"""
+#include <unistd.h>
+
+static volatile unsigned char d_out[32768];
+static unsigned long d_len, d_writes;
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    const unsigned char *q = (const unsigned char *)p;
+    size_t i;
+    (void)fd;
+    ++d_writes;
+    for (i = 0; i < n; ++i) {
+        if (d_len < sizeof d_out)
+            d_out[d_len] = q[i];
+        ++d_len;
+    }
+    return (ssize_t)n;
+}
+
+static const char *d_paths[] = { "/", "/mnt/data", "/mnt/src", "/tmp" };
+static struct df_opts d_o;
+static struct df_usage d_zu, d_iu;
+
+static void d_one(unsigned i, unsigned r)
+{
+    d_zu.total = 200000UL + (unsigned long)r * 37UL + i;
+    d_zu.free_n = 60000UL + (unsigned long)i * 11UL;
+    d_zu.used = d_zu.total - d_zu.free_n;
+    d_zu.pct = 60u + i;
+    d_iu.total = 8192UL + i;
+    d_iu.free_n = 2048UL + (unsigned long)i * 3UL;
+    d_iu.used = d_iu.total - d_iu.free_n;
+    d_iu.pct = 70u + i;
+    print_rows(d_paths[i], &d_zu, &d_iu, &d_o);
+}
+
+static void d_workload(unsigned rounds)
+{
+    unsigned r, i;
+    d_o.inodes_only = 0;
+    d_o.human = 0;
+    d_o.path = 0;
+    for (r = 0; r < rounds; ++r)
+        for (i = 0; i < 4; ++i)
+            d_one(i, r);
+    d_o.human = 1;
+    for (r = 0; r < rounds; ++r)
+        for (i = 0; i < 4; ++i)
+            d_one(i, r);
+    d_o.inodes_only = 1;
+    d_o.human = 0;
+    for (r = 0; r < rounds; ++r)
+        for (i = 0; i < 4; ++i)
+            d_one(i, r);
+}
+""", [])
+
+# -------------------------------------------------------------- pgrep ------
+WORKLOADS['pgrep'] = (r"""
+#include <unistd.h>
+
+static volatile unsigned char p_out[16384];
+static unsigned long p_len, p_writes, p_ret;
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    const unsigned char *q = (const unsigned char *)p;
+    size_t i;
+    (void)fd;
+    ++p_writes;
+    for (i = 0; i < n; ++i) {
+        if (p_len < sizeof p_out)
+            p_out[p_len] = q[i];
+        ++p_len;
+    }
+    return (ssize_t)n;
+}
+
+static struct maux_pstat p_st[16];
+static char p_cmds[16][24];
+static unsigned p_live = 12;
+
+int maux_pstat(unsigned char slot, struct maux_pstat *out)
+{
+    if ((unsigned)slot >= p_live)
+        return -1;
+    *out = p_st[slot];
+    return 0;
+}
+
+int maux_pstat_cmd(unsigned char slot, char *buf, unsigned len)
+{
+    const char *s;
+    unsigned i = 0;
+    if ((unsigned)slot >= p_live)
+        return -1;
+    s = p_cmds[slot];
+    while (s[i] && i + 1 < len) {
+        buf[i] = s[i];
+        ++i;
+    }
+    buf[i] = 0;
+    return 0;
+}
+
+static char p_a0[] = "pgrep", p_a1[] = "-l", p_a2[] = "sh";
+static char *p_argv[] = { p_a0, p_a1, p_a2, 0 };
+
+static void p_fill(void)
+{
+    unsigned i;
+    for (i = 0; i < 16; ++i) {
+        p_st[i].pid = (unsigned char)(3 + i);
+        p_st[i].state = 1;
+        p_cmds[i][0] = 's';
+        p_cmds[i][1] = 'h';
+        p_cmds[i][2] = (char)('0' + (i % 10));
+        p_cmds[i][3] = 0;
+    }
+}
+
+static void p_workload(unsigned rounds)
+{
+    unsigned r;
+    p_fill();
+    for (r = 0; r < rounds; ++r)
+        p_ret += (unsigned long)pgrep_prod_main(3, p_argv);
+}
+""", [])
+
+# -------------------------------------------------------------- free ------
+WORKLOADS['free'] = (r"""
+#include <unistd.h>
+
+static volatile unsigned char f_out[32768];
+static volatile unsigned long f_len, f_writes, f_ret;
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    const unsigned char *q = (const unsigned char *)p;
+    size_t i;
+    (void)fd;
+    ++f_writes;
+    for (i = 0; i < n; ++i) {
+        if (f_len < sizeof f_out)
+            f_out[f_len] = q[i];
+        ++f_len;
+    }
+    return (ssize_t)n;
+}
+
+int maux_kstat_sys(struct maux_kstat_sys *out)
+{
+    out->banks_total = 8;
+    out->banks_free = 2;
+    out->banks_lazy = 1;
+    out->pool_total = 3;
+    out->pool_free = 1;
+    out->oft_used = 5;
+    out->oft_max = 32;
+    out->pipes_used = 2;
+    out->pipes_max = 8;
+    return 0;
+}
+
+static char f_a0[] = "free";
+static char *f_argv[] = { f_a0, 0 };
+
+static void f_workload(unsigned rounds)
+{
+    unsigned r;
+    for (r = 0; r < rounds; ++r)
+        f_ret += (unsigned long)free_prod_main(1, f_argv);
+}
+""", [])
+
+# --------------------------------------------------------------- who ------
+WORKLOADS['who'] = (r"""
+#include <unistd.h>
+
+static volatile unsigned char w_out[32768];
+static volatile unsigned long w_len, w_writes, w_ret;
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    const unsigned char *q = (const unsigned char *)p;
+    size_t i;
+    (void)fd;
+    ++w_writes;
+    for (i = 0; i < n; ++i) {
+        if (w_len < sizeof w_out)
+            w_out[w_len] = q[i];
+        ++w_len;
+    }
+    return (ssize_t)n;
+}
+
+/* one synthetic utmp file of UT_MAX records, served through read/open so
+ * who's own ut_read_any/ut_decode run unchanged */
+static unsigned char w_utmp[UT_MAX * UT_SIZE];
+static unsigned w_utmp_len;
+static unsigned w_pos;
+
+int open(const char *path, int flags, ...)
+{
+    (void)path;
+    (void)flags;
+    w_pos = 0;
+    return 3;
+}
+
+int close(int fd)
+{
+    (void)fd;
+    return 0;
+}
+
+ssize_t read(int fd, void *p, size_t n)
+{
+    unsigned char *q = (unsigned char *)p;
+    unsigned i;
+    (void)fd;
+    if (w_pos >= w_utmp_len)
+        return 0;
+    if (n > w_utmp_len - w_pos)
+        n = w_utmp_len - w_pos;
+    for (i = 0; i < n; ++i)
+        q[i] = w_utmp[w_pos + i];
+    w_pos += (unsigned)n;
+    return (ssize_t)n;
+}
+
+/* slot i (0..5) is session shell pid 10+i; slot 6 is init pid 1 */
+int maux_pstat(unsigned char slot, struct maux_pstat *out)
+{
+    if (slot > 6)
+        return -1;
+    out->pid = (unsigned char)(slot == 6 ? 1 : 10 + slot);
+    out->parent = (unsigned char)(slot == 6 ? 0 : 1);
+    out->state = MAUX_PCB_RUNNABLE;
+    return 0;
+}
+
+int maux_kstat_proc(unsigned char slot, struct maux_kstat_proc *out)
+{
+    (void)slot;
+    (void)out;
+    return -1;
+}
+
+static void w_fill(void)
+{
+    unsigned i;
+    static const char *lines[6] = { "ttya0", "ttya1", "ttyb0", "ttyb1",
+                                    "ttyc0", "ttyc1" };
+    static const char *users[6] = { "root", "alice", "bob", "carol", "dave",
+                                    "erin" };
+    for (i = 0; i < 6; ++i) {
+        struct utmp_ent e;
+        memset(&e, 0, sizeof e);
+        e.type = UT_USER;
+        e.pid = (unsigned char)(10 + i);
+        e.getty = 1;
+        strncpy(e.line, lines[i], UT_LINE - 1);
+        strncpy(e.user, users[i], UT_NAME - 1);
+        e.login = 1700000000UL + (unsigned long)i * 3600UL;
+        ut_encode(&e, w_utmp + i * UT_SIZE);
+    }
+    w_utmp_len = 6 * UT_SIZE;
+}
+
+static void w_workload(unsigned rounds)
+{
+    unsigned r;
+    w_fill();
+    for (r = 0; r < rounds; ++r)
+        w_ret += (unsigned long)who_prod_main();
+}
+""", [])
+
+# ------------------------------------------------------------- iostat ------
+WORKLOADS['iostat'] = (r"""
+#include <unistd.h>
+
+static volatile unsigned char i_out[16384];
+static volatile unsigned long i_len, i_writes, i_ret;
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    const unsigned char *q = (const unsigned char *)p;
+    size_t i;
+    (void)fd;
+    ++i_writes;
+    for (i = 0; i < n; ++i) {
+        if (i_len < sizeof i_out)
+            i_out[i_len] = q[i];
+        ++i_len;
+    }
+    return (ssize_t)n;
+}
+
+int maux_devlist(unsigned char *buf, unsigned maxn)
+{
+    if (maxn < 3)
+        return 0;
+    buf[0] = 0x70;
+    buf[1] = 0x60;
+    buf[2] = 0x50;
+    return 3;
+}
+
+int maux_kstat_sys(struct maux_kstat_sys *out)
+{
+    static unsigned long t;
+    t += 600;
+    out->ticks = t;
+    out->idle_ticks = t - 200;
+    out->kern_ticks = 50;
+    out->mli_reads = 1000 + t / 10;
+    out->mli_writes = 500 + t / 20;
+    out->pipe_reads = 200 + t / 30;
+    out->pipe_writes = 100 + t / 40;
+    out->oft_used = 5;
+    out->oft_max = 32;
+    out->pipes_used = 2;
+    out->pipes_max = 8;
+    return 0;
+}
+
+static char i_a0[] = "iostat";
+static char *i_argv[] = { i_a0, 0 };
+
+static void i_workload(unsigned rounds)
+{
+    unsigned r;
+    for (r = 0; r < rounds; ++r)
+        i_ret += (unsigned long)iostat_prod_main(1, i_argv);
+}
+""", [])
+
+# ----------------------------------------------------------------- w -------
+WORKLOADS['w'] = (r"""
+#include <unistd.h>
+
+static volatile unsigned char v_out[32768];
+static volatile unsigned long v_len, v_writes, v_ret;
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    const unsigned char *q = (const unsigned char *)p;
+    size_t i;
+    (void)fd;
+    ++v_writes;
+    for (i = 0; i < n; ++i) {
+        if (v_len < sizeof v_out)
+            v_out[v_len] = q[i];
+        ++v_len;
+    }
+    return (ssize_t)n;
+}
+
+static unsigned char v_utmp[UT_MAX * UT_SIZE];
+static unsigned v_utmp_len;
+static unsigned v_pos;
+
+int open(const char *path, int flags, ...)
+{
+    (void)path;
+    (void)flags;
+    v_pos = 0;
+    return 3;
+}
+
+int close(int fd)
+{
+    (void)fd;
+    return 0;
+}
+
+ssize_t read(int fd, void *p, size_t n)
+{
+    unsigned char *q = (unsigned char *)p;
+    unsigned i;
+    (void)fd;
+    if (v_pos >= v_utmp_len)
+        return 0;
+    if (n > v_utmp_len - v_pos)
+        n = v_utmp_len - v_pos;
+    for (i = 0; i < n; ++i)
+        q[i] = v_utmp[v_pos + i];
+    v_pos += (unsigned)n;
+    return (ssize_t)n;
+}
+
+static const char *v_cmds[7] = { "msh", "getty", "msh", "msh", "msh", "msh", "init" };
+
+int maux_pstat(unsigned char slot, struct maux_pstat *out)
+{
+    if (slot > 6)
+        return -1;
+    out->pid = (unsigned char)(slot == 6 ? 1 : 10 + slot);
+    out->parent = (unsigned char)(slot == 6 ? 0 : 1);
+    out->state = MAUX_PCB_RUNNABLE;
+    return 0;
+}
+
+int maux_pstat_cmd(unsigned char slot, char *buf, unsigned len)
+{
+    const char *s;
+    unsigned i = 0;
+    if (slot > 6)
+        return -1;
+    s = v_cmds[slot];
+    while (s[i] && i + 1 < len) {
+        buf[i] = s[i];
+        ++i;
+    }
+    buf[i] = 0;
+    return 0;
+}
+
+int maux_kstat_proc(unsigned char slot, struct maux_kstat_proc *out)
+{
+    (void)out;
+    return slot > 6 ? -1 : 0;
+}
+
+int maux_tick(struct maux_tickinfo *out)
+{
+    out->mode = 1;
+    out->ticks = 36000;
+    return 0;
+}
+
+time_t time(time_t *t)
+{
+    time_t v = 1700000000L;
+    if (t)
+        *t = v;
+    return v;
+}
+
+int maux_kstat_sys(struct maux_kstat_sys *out)
+{
+    out->ticks = 36000;
+    out->idle_ticks = 35000;
+    return 0;
+}
+
+static void v_fill(void)
+{
+    unsigned i;
+    static const char *lines[6] = { "ttya0", "ttya1", "ttyb0", "ttyb1",
+                                    "ttyc0", "ttyc1" };
+    static const char *users[6] = { "root", "alice", "bob", "carol", "dave",
+                                    "erin" };
+    for (i = 0; i < 6; ++i) {
+        struct utmp_ent e;
+        memset(&e, 0, sizeof e);
+        e.type = UT_USER;
+        e.pid = (unsigned char)(10 + i);
+        e.getty = 1;
+        strncpy(e.line, lines[i], UT_LINE - 1);
+        strncpy(e.user, users[i], UT_NAME - 1);
+        e.login = 1700000000UL + (unsigned long)i * 3600UL;
+        ut_encode(&e, v_utmp + i * UT_SIZE);
+    }
+    v_utmp_len = 6 * UT_SIZE;
+}
+
+static void v_workload(unsigned rounds)
+{
+    unsigned r;
+    v_fill();
+    for (r = 0; r < rounds; ++r)
+        v_ret += (unsigned long)w_prod_main();
+}
+""", [])
+
+# -------------------------------------------------------------- tree ------
+WORKLOADS['tree'] = (r"""
+#include <unistd.h>
+
+static volatile unsigned char t_out[32768];
+static volatile unsigned long t_len, t_writes, t_ret;
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    const unsigned char *q = (const unsigned char *)p;
+    size_t i;
+    (void)fd;
+    ++t_writes;
+    for (i = 0; i < n; ++i) {
+        if (t_len < sizeof t_out)
+            t_out[t_len] = q[i];
+        ++t_len;
+    }
+    return (ssize_t)n;
+}
+
+/* a synthetic directory tree served through opendir/readdir: "." holds
+ * three directories and five files; each directory holds eight files */
+struct td_ctx {
+    char path[64];
+    unsigned idx;
+    unsigned n;
+};
+static struct td_ctx td_ctx[4];
+static unsigned td_depth;
+static struct dirent td_de;
+
+static unsigned td_count(const char *path)
+{
+    if (strcmp(path, ".") == 0)
+        return 9;                       /* ".", "..", dir0-2, file0-4 */
+    if (strncmp(path, "./dir", 5) == 0)
+        return 10;                      /* ".", "..", f0-7 */
+    return 0;
+}
+
+DIR *opendir(const char *path)
+{
+    unsigned n = td_count(path);
+    if (n == 0 || td_depth >= 4)
+        return 0;
+    strncpy(td_ctx[td_depth].path, path, sizeof td_ctx[0].path - 1);
+    td_ctx[td_depth].path[sizeof td_ctx[0].path - 1] = 0;
+    td_ctx[td_depth].idx = 0;
+    td_ctx[td_depth].n = n;
+    return (DIR *)&td_ctx[td_depth++];
+}
+
+struct dirent *readdir(DIR *dir)
+{
+    struct td_ctx *c = (struct td_ctx *)dir;
+    if (!c || c->idx >= c->n)
+        return 0;
+    memset(td_de.d_name, 0, sizeof td_de.d_name);
+    if (c->idx == 0) {
+        strcpy(td_de.d_name, ".");
+        td_de.d_type = DT_DIR;
+    } else if (c->idx == 1) {
+        strcpy(td_de.d_name, "..");
+        td_de.d_type = DT_DIR;
+    } else if (strcmp(c->path, ".") == 0) {
+        if (c->idx < 5) {
+            td_de.d_name[0] = 'd';
+            td_de.d_name[1] = 'i';
+            td_de.d_name[2] = 'r';
+            td_de.d_name[3] = (char)('0' + (c->idx - 2));
+            td_de.d_name[4] = 0;
+            td_de.d_type = DT_DIR;
+        } else {
+            td_de.d_name[0] = 'f';
+            td_de.d_name[1] = 'i';
+            td_de.d_name[2] = 'l';
+            td_de.d_name[3] = 'e';
+            td_de.d_name[4] = (char)('0' + (c->idx - 5));
+            td_de.d_name[5] = 0;
+            td_de.d_type = DT_REG;
+        }
+    } else {
+        td_de.d_name[0] = 'f';
+        td_de.d_name[1] = (char)('0' + (c->idx - 2));
+        td_de.d_name[2] = '.';
+        td_de.d_name[3] = 't';
+        td_de.d_name[4] = 'x';
+        td_de.d_name[5] = 't';
+        td_de.d_name[6] = 0;
+        td_de.d_type = DT_REG;
+    }
+    c->idx++;
+    return &td_de;
+}
+
+int closedir(DIR *dir)
+{
+    (void)dir;
+    if (td_depth)
+        --td_depth;
+    return 0;
+}
+
+static char ta0[] = "tree";
+static char *t_argv[] = { ta0, 0 };
+
+static void t_workload(unsigned rounds)
+{
+    unsigned r;
+    for (r = 0; r < rounds; ++r) {
+        td_depth = 0;
+        t_ret += (unsigned long)tree_prod_main(1, t_argv);
+    }
+}
+""", [])
+
+# ----------------------------------------------------------- netstat ------
+WORKLOADS['netstat'] = (r"""
+#include <unistd.h>
+
+static volatile unsigned char n_out[32768];
+static volatile unsigned long n_len, n_writes, n_ret;
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    const unsigned char *q = (const unsigned char *)p;
+    size_t i;
+    (void)fd;
+    ++n_writes;
+    for (i = 0; i < n; ++i) {
+        if (n_len < sizeof n_out)
+            n_out[n_len] = q[i];
+        ++n_len;
+    }
+    return (ssize_t)n;
+}
+
+/* the tool's kernel calls: zeroed stats, idle line lock, no SSC */
+unsigned char maux_syscall(unsigned char call, void *parm)
+{
+    (void)call;
+    (void)parm;
+    return 0;
+}
+
+unsigned maux_syscall_a(unsigned char call, void *parm)
+{
+    (void)call;
+    (void)parm;
+    return 0x100;
+}
+
+int maux_kstat_sys(struct maux_kstat_sys *out)
+{
+    out->pipes_used = 2;
+    out->pipes_max = 8;
+    out->pipe_reads = 1234;
+    out->pipe_writes = 567;
+    out->oft_used = 5;
+    out->oft_max = 32;
+    out->spawns = 11;
+    out->forks = 3;
+    return 0;
+}
+
+static char n_a0[] = "netstat", n_a1[] = "-s";
+static char *n_argv[] = { n_a0, n_a1, 0 };
+
+static void n_workload(unsigned rounds)
+{
+    unsigned r;
+    for (r = 0; r < rounds; ++r)
+        n_ret += (unsigned long)netstat_prod_main(2, n_argv);
+}
+""", [])
+
+# ------------------------------------------------------------- a2dump ------
+WORKLOADS['a2dump'] = (r"""
+#include <unistd.h>
+
+static volatile unsigned char a_out[16384];
+static volatile unsigned long a_len, a_writes, a_ret;
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    const unsigned char *q = (const unsigned char *)p;
+    size_t i;
+    (void)fd;
+    ++a_writes;
+    for (i = 0; i < n; ++i) {
+        if (a_len < sizeof a_out)
+            a_out[a_len] = q[i];
+        ++a_len;
+    }
+    return (ssize_t)n;
+}
+
+static char a_tap[4096];
+static unsigned a_taplen;
+static unsigned a_pos;
+
+int open(const char *path, int flags, ...)
+{
+    (void)path;
+    (void)flags;
+    a_pos = 0;
+    return 3;
+}
+
+int close(int fd)
+{
+    (void)fd;
+    return 0;
+}
+
+ssize_t read(int fd, void *p, size_t n)
+{
+    unsigned char *q = (unsigned char *)p;
+    unsigned i;
+    (void)fd;
+    if (a_pos >= a_taplen)
+        return 0;
+    if (n > a_taplen - a_pos)
+        n = a_taplen - a_pos;
+    if (n > 255)
+        n = 255;
+    for (i = 0; i < n; ++i)
+        q[i] = (unsigned char)a_tap[a_pos + i];
+    a_pos += (unsigned)n;
+    return (ssize_t)n;
+}
+
+static char a_a0[] = "a2dump";
+static char *a_argv[] = { a_a0, 0 };
+
+static void a_fill(void)
+{
+    static const char hexd[] = "0123456789abcdef";
+    unsigned rec, k;
+    a_taplen = 0;
+    for (rec = 0; rec < 12; ++rec) {
+        unsigned char pkt[30];
+        pkt[0] = 0x45;
+        pkt[1] = 0x00;
+        pkt[2] = 0x00;
+        pkt[3] = (unsigned char)sizeof pkt;
+        pkt[8] = 64;
+        pkt[9] = 1;                    /* ICMP */
+        pkt[12] = 10; pkt[13] = 0; pkt[14] = 0; pkt[15] = 1;
+        pkt[16] = 10; pkt[17] = 0; pkt[18] = 0; pkt[19] = 2;
+        pkt[20] = 8;                   /* echo request */
+        pkt[21] = 0;
+        pkt[24] = 0x12; pkt[25] = 0x34;/* id */
+        pkt[26] = 0; pkt[27] = (unsigned char)rec;   /* seq */
+        for (k = 28; k < sizeof pkt; ++k)
+            pkt[k] = (unsigned char)(k + rec);
+        a_tap[a_taplen++] = (char)((rec & 1) ? 'T' : 'R');
+        a_tap[a_taplen++] = 'X';
+        a_tap[a_taplen++] = ' ';
+        for (k = 0; k < sizeof pkt; ++k) {
+            a_tap[a_taplen++] = hexd[(pkt[k] >> 4) & 15];
+            a_tap[a_taplen++] = hexd[pkt[k] & 15];
+        }
+        a_tap[a_taplen++] = '\n';
+    }
+    a_tap[a_taplen] = 0;
+}
+
+static void a_workload(unsigned rounds)
+{
+    unsigned r;
+    a_fill();
+    for (r = 0; r < rounds; ++r)
+        a_ret += (unsigned long)a2dump_prod_main(1, a_argv);
+}
+""", [])
+
+# -------------------------------------------------------------- less ------
+WORKLOADS['less'] = (r"""
+#include <unistd.h>
+
+static volatile unsigned char ls_out[24576];
+static volatile unsigned long ls_len, ls_writes, ls_ret;
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    const unsigned char *q = (const unsigned char *)p;
+    size_t i;
+    (void)fd;
+    ++ls_writes;
+    for (i = 0; i < n; ++i) {
+        if (ls_len < sizeof ls_out)
+            ls_out[ls_len] = q[i];
+        ++ls_len;
+    }
+    return (ssize_t)n;
+}
+
+#define LS_NLINES 60
+static char ls_buf[LS_NLINES * 80];
+static size_t ls_lines[LS_NLINES];
+
+static void ls_fill(void)
+{
+    unsigned i, k;
+    char *p = ls_buf;
+    for (i = 0; i < LS_NLINES; ++i) {
+        unsigned len = 30 + (i * 7) % 45;
+        ls_lines[i] = (size_t)(p - ls_buf);
+        for (k = 0; k < len; ++k)
+            *p++ = (char)('!' + (i + k) % 60);
+        *p++ = 0;
+    }
+    buf = ls_buf;
+    lines = ls_lines;
+    nlines = LS_NLINES;
+    show_nums = 1;
+    quit_eof = 0;
+}
+
+static void ls_workload(unsigned rounds)
+{
+    unsigned r;
+    ls_fill();
+    /* one wide render takes the non-cached fallback path (per-char output) */
+    draw_page(20, 12, 100, "file.txt", 0);
+    for (r = 0; r < rounds; ++r) {
+        draw_page((size_t)(r * 7) % 45, 12, 80, "file.txt", 0);
+        ls_ret += (unsigned long)ls_len;
+    }
+}
+""", [])
+
+# --------------------------------------------------------------- tar ------
+WORKLOADS['tar'] = (r"""
+#include <unistd.h>
+
+static volatile unsigned char ta_out[16384];
+static volatile unsigned long ta_len, ta_writes, ta_ret;
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    const unsigned char *q = (const unsigned char *)p;
+    size_t i;
+    (void)fd;
+    ++ta_writes;
+    for (i = 0; i < n; ++i) {
+        if (ta_len < sizeof ta_out)
+            ta_out[ta_len] = q[i];
+        ++ta_len;
+    }
+    return (ssize_t)n;
+}
+
+#define TA_NMEM 16
+static unsigned char ta_arch[TA_NMEM * 512 + 1024];
+static unsigned ta_archlen;
+static unsigned ta_pos;
+
+ssize_t read(int fd, void *p, size_t n)
+{
+    unsigned char *q = (unsigned char *)p;
+    unsigned i;
+    (void)fd;
+    if (ta_pos >= ta_archlen)
+        return 0;
+    if (n > ta_archlen - ta_pos)
+        n = ta_archlen - ta_pos;
+    for (i = 0; i < n; ++i)
+        q[i] = ta_arch[ta_pos + i];
+    ta_pos += (unsigned)n;
+    return (ssize_t)n;
+}
+
+static void ta_oct(unsigned char *p, int n, unsigned long v)
+{
+    int i;
+    p[n - 1] = 0;
+    for (i = n - 2; i >= 0; --i) {
+        p[i] = (unsigned char)('0' + (v & 7));
+        v >>= 3;
+    }
+}
+
+static void ta_fill(void)
+{
+    static const char *names[TA_NMEM] = {
+        "alpha.txt", "beta.txt", "gamma.dat", "delta.bin",
+        "sub/nested-one.txt", "sub/nested-two.dat",
+        "a-very-long-member-name-for-padding-and-more.bin",
+        "epsilon", "zeta", "eta", "theta", "iota", "kappa",
+        "lambda", "mu", "nu"
+    };
+    unsigned i, k;
+    ta_archlen = 0;
+    for (i = 0; i < TA_NMEM; ++i) {
+        unsigned char *h = ta_arch + i * 512;
+        unsigned long sum;
+        for (k = 0; k < 512; ++k)
+            h[k] = 0;
+        for (k = 0; names[i][k]; ++k)
+            h[k] = (unsigned char)names[i][k];
+        ta_oct(h + 100, 8, 0644);
+        ta_oct(h + 108, 8, 0);
+        ta_oct(h + 116, 8, 0);
+        ta_oct(h + 124, 12, 0);
+        ta_oct(h + 136, 12, 1700000000UL / 100);
+        h[156] = '0';
+        h[257] = 'u'; h[258] = 's'; h[259] = 't';
+        h[260] = 'a'; h[261] = 'r';
+        for (k = 148; k < 156; ++k)
+            h[k] = ' ';
+        sum = header_checksum(h);
+        for (k = 155; k >= 148; --k) {
+            h[k] = (unsigned char)('0' + (sum & 7));
+            sum >>= 3;
+        }
+        h[148] = '0';
+        ta_archlen += 512;
+    }
+    for (k = 0; k < 1024; ++k)
+        ta_arch[ta_archlen + k] = 0;
+    ta_archlen += 1024;
+}
+
+static void ta_workload(unsigned rounds)
+{
+    unsigned r;
+    ta_fill();
+    opt_verbose = 1;
+    for (r = 0; r < rounds; ++r) {
+        ta_pos = 0;
+        ta_ret += (unsigned long)read_archive(0, 0, 0, 0);
+    }
+}
+""", [])
+
+# ----------------------------------------------------------- service ------
+WORKLOADS['service'] = (r"""
+#include <unistd.h>
+
+static volatile unsigned char sv_out[8192];
+static volatile unsigned long sv_len, sv_writes, sv_ret;
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    const unsigned char *q = (const unsigned char *)p;
+    size_t i;
+    (void)fd;
+    ++sv_writes;
+    for (i = 0; i < n; ++i) {
+        if (sv_len < sizeof sv_out)
+            sv_out[sv_len] = q[i];
+        ++sv_len;
+    }
+    return (ssize_t)n;
+}
+
+/* no pid files, no runlevel file: current_runlevel falls back to the conf */
+int open(const char *path, int flags, ...)
+{
+    (void)path;
+    (void)flags;
+    return -1;
+}
+
+int close(int fd)
+{
+    (void)fd;
+    return 0;
+}
+
+static struct rc_conf sv_c;
+
+static void sv_fill(void)
+{
+    memset(&sv_c, 0, sizeof sv_c);
+    sv_c.default_runlevel = 2;
+    sv_c.enable_dmesg = 1;
+    sv_c.enable_timesync = 1;
+    sv_c.enable_inetd = 1;
+    sv_c.enable_crond = 0;
+    sv_c.enable_netd = 1;
+    sv_c.enable_httpd = 0;
+    sv_c.enable_gopherd = 1;
+}
+
+static void sv_workload(unsigned rounds)
+{
+    unsigned r;
+    sv_fill();
+    for (r = 0; r < rounds; ++r)
+        sv_ret += (unsigned long)cmd_list(&sv_c);
+}
+""", [])
+
+# ------------------------------------------------------------ sysmon ------
+WORKLOADS['sysmon'] = (r"""
+#include <unistd.h>
+
+static volatile unsigned char sy_out[8192];
+static volatile unsigned long sy_len, sy_writes, sy_ret;
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    const unsigned char *q = (const unsigned char *)p;
+    size_t i;
+    (void)fd;
+    ++sy_writes;
+    for (i = 0; i < n; ++i) {
+        if (sy_len < sizeof sy_out)
+            sy_out[sy_len] = q[i];
+        ++sy_len;
+    }
+    return (ssize_t)n;
+}
+
+static struct maux_kstat_sys sy_a, sy_b;
+
+static void sy_workload(unsigned rounds)
+{
+    unsigned r;
+    memset(&sy_a, 0, sizeof sy_a);
+    memset(&sy_b, 0, sizeof sy_b);
+    sy_b.ticks = 3600;
+    sy_b.idle_ticks = 2000;
+    sy_b.switches = 600;
+    sy_b.banks_total = 8;
+    sy_b.banks_free = 3;
+    for (r = 0; r < rounds; ++r) {
+        sy_a = sy_b;
+        sy_b.ticks += 60;
+        sy_b.idle_ticks += 20 + (r % 3);
+        sy_b.switches += 3 + (r % 5);
+        sy_b.banks_free = (unsigned char)(3 - (r % 3));
+        render(&sy_a, &sy_b, 7 + (int)(r % 4), 0, 0);
+        sy_ret = sy_len;
+    }
+}
+""", [])
+
+# --------------------------------------------------------------- tac ------
+WORKLOADS['tac'] = (r"""
+#include <unistd.h>
+
+static volatile unsigned char tc_out[16384];
+static volatile unsigned long tc_len, tc_writes, tc_ret;
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    const unsigned char *q = (const unsigned char *)p;
+    size_t i;
+    (void)fd;
+    ++tc_writes;
+    for (i = 0; i < n; ++i) {
+        if (tc_len < sizeof tc_out)
+            tc_out[tc_len] = q[i];
+        ++tc_len;
+    }
+    return (ssize_t)n;
+}
+
+static char tc_in[8192];
+static unsigned tc_inlen;
+static unsigned tc_pos;
+
+ssize_t read(int fd, void *p, size_t n)
+{
+    unsigned char *q = (unsigned char *)p;
+    unsigned i;
+    (void)fd;
+    if (tc_pos >= tc_inlen)
+        return 0;
+    if (n > tc_inlen - tc_pos)
+        n = tc_inlen - tc_pos;
+    if (n > 255)
+        n = 255;
+    for (i = 0; i < n; ++i)
+        q[i] = (unsigned char)tc_in[tc_pos + i];
+    tc_pos += (unsigned)n;
+    return (ssize_t)n;
+}
+
+static void tc_fill(void)
+{
+    unsigned i, k;
+    tc_inlen = 0;
+    for (i = 0; i < 120; ++i) {
+        unsigned len = 10 + (i * 7) % 40;
+        for (k = 0; k < len; ++k)
+            tc_in[tc_inlen++] = (char)('a' + (i + k) % 26);
+        tc_in[tc_inlen++] = 10;
+    }
+}
+
+static void tc_workload(unsigned rounds)
+{
+    unsigned r;
+    tc_fill();
+    for (r = 0; r < rounds; ++r) {
+        tc_pos = 0;
+        tc_ret += (unsigned long)tac_fd(0, "-");
+    }
+}
+""", [])
+
+# --------------------------------------------------------------- top ------
+WORKLOADS['top'] = (r"""
+#include <unistd.h>
+
+static volatile unsigned char tp_out[4096];
+static volatile unsigned long tp_len, tp_writes, tp_ret;
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    const unsigned char *q = (const unsigned char *)p;
+    size_t i;
+    (void)fd;
+    ++tp_writes;
+    for (i = 0; i < n; ++i) {
+        if (tp_len < sizeof tp_out)
+            tp_out[tp_len] = q[i];
+        ++tp_len;
+    }
+    return (ssize_t)n;
+}
+
+#define TP_LIVE 4
+
+int isatty(int fd)
+{
+    (void)fd;
+    return 0;                       /* batch mode */
+}
+
+int maux_kstat_sys(struct maux_kstat_sys *out)
+{
+    static unsigned long t;
+    t += 600;
+    out->ticks = t;
+    out->idle_ticks = t - 200;
+    out->kern_ticks = 50;
+    out->switches = t / 10;
+    out->syscalls = t / 2;
+    out->mli_reads = t / 5;
+    out->mli_writes = t / 7;
+    out->pipe_reads = 10 + t / 11;
+    out->pipe_writes = 5 + t / 13;
+    out->spawns = 3;
+    out->forks = 1;
+    out->banks_total = 8;
+    out->banks_free = 3;
+    out->banks_lazy = 1;
+    out->pool_total = 3;
+    out->pool_free = 1;
+    out->oft_used = 5;
+    out->oft_max = 32;
+    out->pipes_used = 2;
+    out->pipes_max = 8;
+    return 0;
+}
+
+int maux_kstat_mask(struct maux_kstat_mask *out)
+{
+    unsigned i;
+    for (i = 0; i < sizeof out->bits; ++i)
+        out->bits[i] = 0;
+    for (i = 0; i < TP_LIVE; ++i)
+        out->bits[i >> 3] |= (unsigned char)(1u << (i & 7));
+    out->count = TP_LIVE;
+    out->reserved = 0;
+    return 0;
+}
+
+int maux_kstat_proc(unsigned char slot, struct maux_kstat_proc *out)
+{
+    static const char *names[TP_LIVE] = {
+        "init", "getty", "msh", "netd", "crond", "httpd", "inetd", "top"
+    };
+    if (slot >= TP_LIVE)
+        return -1;
+    out->pid = (unsigned char)(1 + slot * 3);
+    out->state = (unsigned char)(slot == 0 ? MAUX_PCB_BLOCKED : MAUX_PCB_RUNNABLE);
+    out->bank = (unsigned char)(slot + 1);
+    out->parent = 1;
+    out->wchan = 0;
+    out->brk_pages = (unsigned char)(slot * 2);
+    out->open_fds = (unsigned char)(slot & 7);
+    out->reserved = 0;
+    out->cpu_ticks = 100UL * (unsigned long)(TP_LIVE - slot);
+    (void)names;
+    return 0;
+}
+
+int maux_getpriority(int pid)
+{
+    (void)pid;
+    return 0;
+}
+
+int maux_pstat_cmd(unsigned char slot, char *buf, unsigned len)
+{
+    static const char *cmds[TP_LIVE] = {
+        "init", "getty -P ttya0", "msh", "netd -t", "crond",
+        "/bin/httpd -v", "inetd", "top -b -n 1"
+    };
+    const char *s;
+    unsigned i = 0;
+    if (slot >= TP_LIVE)
+        return -1;
+    s = cmds[slot];
+    while (s[i] && i + 1 < len) {
+        buf[i] = s[i];
+        ++i;
+    }
+    buf[i] = 0;
+    return 0;
+}
+
+int maux_tick(struct maux_tickinfo *out)
+{
+    (void)out;
+    return -1;
+}
+
+static char tp_a0[] = "top", tp_a1[] = "-b", tp_a2[] = "-n", tp_a3[] = "1";
+static char *tp_argv[] = { tp_a0, tp_a1, tp_a2, tp_a3, 0 };
+
+static void tp_workload(unsigned rounds)
+{
+    unsigned r;
+    for (r = 0; r < rounds; ++r)
+        tp_ret += (unsigned long)top_prod_main(4, tp_argv);
+}
+""", [])
+
+DUMP = {'seq': ['s_len', 's_writes', 's_ret', 's_out'],
+        'hexdump': ['h_len', 'h_writes', 'h_ret', 'h_out'],
+        'stat': ['t_len', 't_writes', 't_out'],
+        'jq': ['j_len', 'j_writes', 'j_ret', 'j_out'],
+        'rgrep': ['r_len', 'r_writes', 'r_ret', 'r_out'],
+        'bc': ['b_len', 'b_writes', 'b_out'],
+        'lsx': ['l_len', 'l_writes', 'l_out'],
+        'mem': ['m_len', 'm_writes', 'm_out'],
+        'df': ['d_len', 'd_writes', 'd_out'],
+        'pgrep': ['p_len', 'p_writes', 'p_ret', 'p_out'],
+        'free': ['f_len', 'f_writes', 'f_ret', 'f_out'],
+        'who': ['w_len', 'w_writes', 'w_ret', 'w_out'],
+        'iostat': ['i_len', 'i_writes', 'i_ret', 'i_out'],
+        'w': ['v_len', 'v_writes', 'v_ret', 'v_out'],
+        'tree': ['t_len', 't_writes', 't_ret', 't_out'],
+        'netstat': ['n_len', 'n_writes', 'n_ret', 'n_out'],
+        'a2dump': ['a_len', 'a_writes', 'a_ret', 'a_out'],
+        'less': ['ls_len', 'ls_writes', 'ls_ret', 'ls_out'],
+        'tar': ['ta_len', 'ta_writes', 'ta_ret', 'ta_out'],
+        'service': ['sv_len', 'sv_writes', 'sv_ret', 'sv_out'],
+        'sysmon': ['sy_len', 'sy_writes', 'sy_ret', 'sy_out'],
+        'tac': ['tc_len', 'tc_writes', 'tc_ret', 'tc_out'],
+        'unzx02': ['u_len', 'u_writes', 'u_ret', 'u_out'],
+        'vmstat': ['m_len', 'm_writes', 'm_ret', 'm_out'],
+        'base64': ['b_len', 'b_writes', 'b_ret', 'b_out'],
+        'awk': ['w_len', 'w_writes', 'w_ret', 'w_out'],
+        'ed': ['e_len', 'e_writes', 'e_ret', 'e_out'],
+        'top': ['tp_len', 'tp_writes', 'tp_ret', 'tp_out']}
+WFN = {'seq': 's', 'hexdump': 'h', 'stat': 't', 'jq': 'j', 'rgrep': 'r', 'bc': 'b',
+       'lsx': 'l', 'mem': 'm', 'df': 'd', 'pgrep': 'p', 'free': 'f', 'who': 'w', 'iostat': 'i', 'w': 'v', 'tree': 't', 'netstat': 'n', 'a2dump': 'a', 'less': 'ls', 'tar': 'ta', 'service': 'sv', 'sysmon': 'sy', 'tac': 'tc', 'top': 'tp', 'unzx02': 'u', 'vmstat': 'm', 'base64': 'b', 'awk': 'w', 'ed': 'e'}
+DUMP_SIZE = {'s_out': OUT, 'h_out': OUT, 't_out': OUT, 'j_out': 8192,
+             'r_out': 4096, 'b_out': 16384, 'l_out': 16384, 'm_out': OUT, 'd_out': OUT,
+             'p_out': 16384, 'f_out': OUT, 'w_out': OUT, 'i_out': 16384,
+             'v_out': OUT, 't_out': OUT, 'n_out': OUT, 'a_out': 16384, 'ls_out': 24576, 'ta_out': 16384, 'sv_out': 8192, 'sy_out': 8192, 'tc_out': 16384, 'tp_out': 4096, 'u_out': 16384, 'm_out': 16384, 'b_out': 8192, 'w_out': 256, 'e_out': 8192}
+
+
+def symbols(elf):
+    text = subprocess.check_output([NM, str(elf)], text=True)
+    return {k: int(v, 16) for v, k in re.findall(r'^(\w+) \w (\w+)$', text, re.M)}
+
+
+# A2-1719: every workload defines its own ssize_t write()/read() capture
+# stub, so the tool's calls get the stub body inlined (that is the measured
+# build).  For --profile only, outline them at their definitions so the
+# emulator's per-PC attribution shows tool functions instead of ~60%
+# inlined stub cycles.  Line-anchored: calls are indented/inside expressions.
+STUB_DEF = re.compile(r'^ssize_t (write|read)\(', re.M)
+
+
+def outline_stubs(text):
+    return STUB_DEF.sub(r'__attribute__((noinline)) ssize_t \1(', text)
+
+
+def lc_build_id(src, bid_flags):
+    """The Makefile's MAUX_LC_BID invocation for one generated TU."""
+    return subprocess.check_output([
+        'python3', 'scripts/lc-build-id.py', '--source', str(src),
+        '--crt0', 'sdk/maux/llvm-mos/crt0-lc.S',
+        '--ldscript', 'sdk/maux/llvm-mos/link-lc.ld',
+        '--lib', f'{ROOT}/build/sdk/maux/libmaux.a',
+        '--compiler', str(LLVM_BIN / 'mos-common-clang'),
+        '--linker', str(LLVM_BIN / 'ld.lld'),
+        '--driver', str(ROOT / CLANG),
+        '--flags', bid_flags], cwd=ROOT, text=True).strip()
+
+
+def make_bench(tool, source_text, tmp, tag, extra=(), profile=False,
+               headers=None):
+    workload, flags = WORKLOADS[tool]
+    if profile:
+        workload = outline_stubs(workload)
+    lc = LC_TOOLS.get(tool)
+    env = None
+    body = (f'/* generated A2-1696 bench for {tool} */\n'
+            f'#define main {tool}_prod_main\n'
+            f'{source_text}\n'
+            f'#undef main\n'
+            f'{workload}\n'
+            f'int main(void)\n{{\n'
+            f'    {WFN[tool]}_workload({ROUNDS});\n'
+            f'    __asm__ volatile("jmp $0780");\n'
+            f'    return 0;\n}}\n')
+    # A2-1722: the generated TU sits in its own directory, so a quoted
+    # #include "tool_core.h" resolves there first -- the base build gets the
+    # base header set, not the working tree's (bc's hot code is in
+    # bc_core.h; without this the base/new pair compiled the same header and
+    # every bc delta measured +0.0%).
+    work = tmp / tag
+    work.mkdir(exist_ok=True)
+    src = work / f'{tag}.c'
+    src.write_text(body)
+    if headers:
+        for name, text in headers.items():
+            (work / name).write_text(text)
+    out = tmp / f'{tag}.bin'
+    if lc:
+        env = dict(os.environ, **lc['env'])
+        extra = list(extra) + lc['cflags']
+        extra.append('-Wl,--defsym=__maux_lc_build_id=0x'
+                     + lc_build_id(src, lc['bid_flags']))
+    args = ([CLANG] + list(flags) + list(extra) +
+            ['-I', str(work), '-I', 'apps/maux',
+             '-Wl,--allow-multiple-definition',
+             '-Oz', '-o', str(out), str(src)])
+    r = subprocess.run(args, cwd=ROOT, capture_output=True, text=True,
+                       env=env)
+    if r.returncode != 0:
+        sys.exit(f'{tool}: build failed\n{r.stdout}\n{r.stderr}')
+    return out
+
+
+def run(binary, tool, tmp):
+    sym = symbols(str(binary) + '.elf')
+    args = []
+    for name in DUMP[tool]:
+        args += ['--dump', f'main:0x{sym[name]:04X}:{DUMP_SIZE.get(name, 4)}']
+    emu = [str(EMU), '--load', f'main:0x800:{binary}', '--pc', '0x800',
+           '--halt-pc', '0x780', '--max-cycles', '2000000000']
+    if tool in LC_TOOLS:
+        emu.append('--lc-ram')
+    out = subprocess.check_output(emu + args, text=True)
+    m = re.search(r'HALT=(?:HALT_PC|BRK) cycles=(\d+)' if tool in BRK_HALT_TOOLS
+                  else r'HALT=HALT_PC cycles=(\d+)', out)
+    if not m:
+        sys.exit(f'{tool}: did not halt\n{out}')
+    vals = []
+    for name in DUMP[tool]:
+        raw = re.search(rf'main:\$%04X: ([0-9a-fA-F ]+)' % sym[name], out)
+        if raw is None:
+            sys.exit(f'{tool}: no dump for {name}\n{out}')
+        vals.append(bytes.fromhex(raw.group(1).replace(' ', '')))
+    return int(m.group(1)), vals
+
+
+def nm_code_symbols(elf):
+    """(sized, named) code symbols sorted by address: sized for containment
+    attribution, named (size-0 locals like __memset) for the fallback."""
+    text = subprocess.check_output([NM, '-S', '--defined-only', str(elf)],
+                                   text=True)
+    sized, named = [], []
+    # t/T locals+globals, w/W weak (compiler helpers like __memset)
+    for m in re.finditer(r'^([0-9a-fA-F]+) ([0-9a-fA-F]+) ([tTwW]) (\S+)$',
+                         text, re.M):
+        addr, size, name = int(m.group(1), 16), int(m.group(2), 16), m.group(4)
+        named.append((addr, name))
+        if size:
+            sized.append((addr, size, name))
+    sized.sort()
+    named.sort()
+    return sized, named
+
+
+def run_profile(binary, tool, tmp):
+    """A2-1719: a2emu65 --profile on the noinline-stub copy, ranked by
+    symbol.  Throwaway: the path is deleted with tmp unless --keep."""
+    prof = tmp / f'{tool}-new.profile.json'
+    emu = [str(EMU), '--load', f'main:0x800:{binary}', '--pc', '0x800',
+           '--halt-pc', '0x780', '--max-cycles', '2000000000',
+           '--profile', str(prof)]
+    if tool in LC_TOOLS:
+        emu.append('--lc-ram')
+    out = subprocess.check_output(emu, text=True)
+    m = re.search(r'HALT=(?:HALT_PC|BRK) cycles=(\d+)' if tool in BRK_HALT_TOOLS
+                  else r'HALT=HALT_PC cycles=(\d+)', out)
+    total = int(m.group(1)) if m else 0
+    data = json.loads(prof.read_text())
+    per_pc = {}
+    for sample in data.get('samples', []):
+        loc = str(sample.get('location', ''))
+        pc = re.search(r'\$([0-9a-fA-F]{2,4})\b', loc)
+        if pc is None:
+            pc = re.search(r'([0-9a-fA-F]{4})$', loc)
+        if pc is not None:
+            key = int(pc.group(1), 16)
+            per_pc[key] = per_pc.get(key, 0) + int(sample.get('cycles', 0))
+    sized, named = nm_code_symbols(str(binary) + '.elf')
+    starts = [s[0] for s in sized]
+    n_starts = [s[0] for s in named]
+    flat = {}
+    unattributed = 0
+    for pc, cyc in per_pc.items():
+        i = bisect.bisect_right(starts, pc) - 1
+        if i >= 0 and pc < sized[i][0] + sized[i][1]:
+            name = sized[i][2]
+        else:
+            # a size-0 local (__memset, ...): nearest preceding code symbol
+            j = bisect.bisect_right(n_starts, pc) - 1
+            name = named[j][1] if j >= 0 and pc - named[j][0] < 0x200 else None
+        if name is None:
+            unattributed += cyc
+        else:
+            flat[name] = flat.get(name, 0) + cyc
+    print(f'        profile (noinline stubs, throwaway): total={total} '
+          f'cycles, {len(per_pc)} PCs, unattributed={unattributed}')
+    for name, cyc in sorted(flat.items(), key=lambda kv: -kv[1])[:12]:
+        print(f'          {cyc:>12d} {100.0 * cyc / total if total else 0:5.1f}%  {name}')
+
+
+def shipped_inventory():
+    """TOOLS + CLASSIC (the shipped /bin set), PORTS_SBASE, Makefile rules."""
+    tools = set()
+    m = re.search(r'^TOOLS="([^"]*)"',
+                  (ROOT / 'scripts/build-playground-card.sh').read_text(), re.M)
+    if m:
+        tools.update(m.group(1).split())
+    classic = set()
+    wtext = (ROOT / 'scripts/build-direct-workstation-image.sh').read_text()
+    m = re.search(r'^CLASSIC="([^"]*)"', wtext, re.M)
+    if m:
+        classic.update(m.group(1).split())
+    for m in re.finditer(r'^CLASSIC="\$CLASSIC ([^"]*)"', wtext, re.M):
+        classic.update(m.group(1).split())
+    mtext = (ROOT / 'Makefile').read_text()
+    m = re.search(r'^PORTS_SBASE\s*:=\s*(.*)$', mtext, re.M)
+    ports = set(m.group(1).split()) if m else set()
+    rules = set(re.findall(r'\$\(BIN\)/maux(?:-llvm)?/([A-Za-z0-9_.+-]+)\.bin:', mtext))
+    return tools, classic, ports, rules
+
+
+def list_shipped(check):
+    tools, classic, ports, rules = shipped_inventory()
+    shipped = tools | classic
+    bench = set(WORKLOADS)
+    print(f'shipped /bin tools: {len(shipped)} '
+          f'(TOOLS {len(tools)}, CLASSIC {len(classic)}, '
+          f'Makefile rules {len(rules)})')
+    print(f'benchable here: {len(bench)}: ' + ' '.join(sorted(bench)))
+    no_bench = sorted(shipped - bench)
+    print(f'shipped without a workload: {len(no_bench)}: '
+          + ' '.join(no_bench))
+    print(f'sbase ports (PORTS_SBASE, not covered): {len(ports)}: '
+          + ' '.join(sorted(ports)))
+    if not check:
+        return 0
+    rc = 0
+    for name in check:
+        if name in bench:
+            state = 'benchable' if name in shipped else 'benchable (not shipped)'
+        elif name in ports:
+            state = 'sbase port -- not covered by this harness'
+        elif name in shipped:
+            state = 'shipped native tool, no workload here'
+        elif name in rules:
+            state = 'Makefile rule, not in the shipped list'
+        else:
+            state = 'not shipped'
+            if 'b' + name in shipped:
+                state += f' (native tool is b{name})'
+            elif 'r' + name in shipped:
+                state += f' (native tool is r{name})'
+        print(f'{name:12s} {state}')
+    return rc
+
+
+def main():
+    tools = ['seq', 'hexdump']
+    if '--tools' in sys.argv:
+        tools = sys.argv[sys.argv.index('--tools') + 1].split(',')
+    base = sys.argv[sys.argv.index('--base') + 1] if '--base' in sys.argv else BASE
+    global ROUNDS
+    if '--rounds' in sys.argv:
+        ROUNDS = int(sys.argv[sys.argv.index('--rounds') + 1])
+    keep = '--keep' in sys.argv
+    profile = '--profile' in sys.argv
+    if '--list-shipped' in sys.argv:
+        check = []
+        if '--check' in sys.argv:
+            check = re.split(r'[,\s]+', sys.argv[sys.argv.index('--check') + 1])
+            check = [c for c in check if c]
+        return list_shipped(check)
+    tmp = ROOT / 'build/a21696-bench'
+    if tmp.exists():
+        shutil.rmtree(tmp)
+    tmp.mkdir(parents=True)
+    # A2-1722: the base build overlays the base revision of every flat
+    # apps/maux header so a header-resident core (bc_core.h, ...) is
+    # compared against its own revision, not the working tree's.
+    base_headers = {}
+    for header in sorted((ROOT / 'apps/maux').glob('*.h')):
+        try:
+            base_headers[header.name] = subprocess.check_output(
+                ['git', 'show', f'{base}:apps/maux/{header.name}'],
+                cwd=ROOT, text=True)
+        except subprocess.CalledProcessError:
+            base_headers[header.name] = header.read_text()
+    rc = 0
+    for tool in tools:
+        src = f'apps/maux/{tool}.c'
+        base_src = subprocess.check_output(['git', 'show', f'{base}:{src}'],
+                                           cwd=ROOT, text=True)
+        new_src = (ROOT / src).read_text()
+        b_bin = make_bench(tool, base_src, tmp, f'{tool}-base',
+                           profile=profile, headers=base_headers)
+        n_bin = make_bench(tool, new_src, tmp, f'{tool}-new', profile=profile)
+        b_cyc, b_v = run(b_bin, tool, tmp)
+        n_cyc, n_v = run(n_bin, tool, tmp)
+        names = DUMP[tool]
+        # the emitted bytes (last dump) and the counters that describe the
+        # stream (length, return values) must match; the call counter may
+        # differ (that is the point of the exercise)
+        br = dict(zip(names, b_v))
+        nr = dict(zip(names, n_v))
+        same = all(br[k] == nr[k] for k in names
+                   if k not in ('s_writes', 'h_writes', 't_writes',
+                                'j_writes', 'r_writes', 'b_writes', 'l_writes', 'm_writes', 'd_writes',
+                                'p_writes', 'f_writes', 'w_writes', 'i_writes', 'v_writes', 't_writes', 'n_writes', 'a_writes', 'ls_writes', 'ta_writes', 'sv_writes', 'sy_writes', 'tc_writes', 'tp_writes', 'u_writes', 'm_writes'))
+        pct = 100.0 * (b_cyc - n_cyc) / b_cyc if b_cyc else 0.0
+        print(f'{tool:7s} base={b_cyc:>12d} new={n_cyc:>12d} '
+              f'delta={n_cyc - b_cyc:>+12d} ({pct:+6.1f}%) '
+              f'output={"same" if same else "DIFFER"}')
+        for k in names:
+            if DUMP_SIZE.get(k):
+                print(f'        {k:8s} {len(br[k])} B, '
+                      f'{"same" if br[k] == nr[k] else "DIFFER"}')
+            else:
+                print(f'        {k:8s} base={int.from_bytes(br[k], "little"):>12d} '
+                      f'new={int.from_bytes(nr[k], "little"):>12d}')
+        if not same:
+            rc = 1
+        if profile:
+            run_profile(n_bin, tool, tmp)
+    if not keep:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return rc
+
+
+if __name__ == '__main__':
+    sys.exit(main())

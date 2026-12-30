@@ -1,0 +1,15 @@
+// coproc_ring9_overlay_pnr_top.cst — A2-4176 integrated coproc+overlay
+// P&R probe pin constraints (NON-DEPLOYABLE-PROBE; same package pins as
+// coproc_pnr_top.v / coproc_raster_pnr_top.v).
+IO_LOC "clk" 4;
+IO_PORT "clk" IO_TYPE=LVCMOS33 PULL_MODE=NONE;
+IO_LOC "reset_n" 88;
+IO_PORT "reset_n" IO_TYPE=LVCMOS33 PULL_MODE=UP;
+IO_LOC "status_out[0]" 87;
+IO_PORT "status_out[0]" IO_TYPE=LVCMOS33 DRIVE=8;
+IO_LOC "status_out[1]" 70;
+IO_PORT "status_out[1]" IO_TYPE=LVCMOS33 DRIVE=8;
+IO_LOC "status_out[2]" 73;
+IO_PORT "status_out[2]" IO_TYPE=LVCMOS33 DRIVE=8;
+IO_LOC "status_out[3]" 31;
+IO_PORT "status_out[3]" IO_TYPE=LVCMOS33 DRIVE=8;

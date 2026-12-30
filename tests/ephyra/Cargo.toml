@@ -1,0 +1,25 @@
+[workspace]
+
+[package]
+name = "a2-ephyra-adapter"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+license = "MIT"
+description = "ROCK-P1a: isolated Ephyra adapter driving deterministic a2emu65 COPYIN/COPYOUT + LSEG2 slices (HOST-only, opt-in)"
+
+[[bin]]
+name = "a2-ephyra"
+path = "src/main.rs"
+
+[dependencies]
+ephyra = { git = "https://github.com/datadog-labs/ephyra", rev = "d39a4cfd46596fa921cd5526084b44ca78187368" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[profile.dev]
+debug = 0
+
+[profile.test]
+opt-level = 1
+debug = 0

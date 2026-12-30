@@ -1,0 +1,44 @@
+# cogs-ab-bench.msh -- A2-1768/A2-1825 A2CoGS offload A/B (source it: . /root/cogs-ab-bench.msh)
+# One source run = @@AB-BEGIN ... @@AB-END with each case offload ON, then OFF
+# (export WOZIX_NO_OFFLOAD=1; msh drops VAR=x cmd prefixes). Each mode first
+# probes the card: "@@ABC <mode> card" + the ping rc (0 = a card answered).
+# Output: @@AB case mode / output / time / @@RC rc.
+# Optional: export AB_HOST=name AB_NTP=host AB_URL=https://...
+echo "@@AB-BEGIN"
+for m in on off; do
+if [ $m = off ]; then export WOZIX_NO_OFFLOAD=1; else unset WOZIX_NO_OFFLOAD; fi
+echo "@@ABC $m card"
+cogsctl ping 2>&1 >/dev/null
+echo "@@RC $?"
+echo "@@AB sha-motd $m"
+time sha256sum /etc/motd 2>&1
+echo "@@RC $?"
+echo "@@AB sha-big $m"
+time sha256sum /bin/msh.real 2>&1
+echo "@@RC $?"
+echo "@@AB rand $m"
+time rand -n 256 2>&1 >/dev/null
+echo "@@RC $?"
+if [ -n "$AB_HOST" ]; then
+echo "@@AB host $m"
+time host $AB_HOST 2>&1
+echo "@@RC $?"
+fi
+if [ -n "$AB_NTP" ]; then
+echo "@@AB timesync $m"
+time timesync --cogs $AB_NTP 2>&1
+echo "@@RC $?"
+fi
+if [ -n "$AB_URL" ]; then
+echo "@@AB https $m"
+time httpget -I $AB_URL 2>&1
+echo "@@RC $?"
+fi
+if [ $m = off ]; then
+echo "@@AB cogsfetch-refuse off"
+cogsfetch http://x/ 2>&1
+echo "@@RC $?"
+fi
+done
+unset WOZIX_NO_OFFLOAD
+echo "@@AB-END"

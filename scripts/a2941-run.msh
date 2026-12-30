@@ -1,0 +1,38 @@
+# A2-941: the soak's tail and the a2xterm session in ONE script, so the
+# console types exactly one command and nothing can race a running script
+# (A2-940 boot 3: the harness typed the xterm command while this script still
+# ran, and the typed echo overwrote CHURN-LEFT's start on the glass).
+# The churn is split with its own markers so a fault, if any, is localized:
+# create/cksum/cmp -> CHURN-CREATE-DONE, then rm -rf -> CHURN-RM-BEGIN/DONE.
+# Staged at /root/a2941-run.msh.  Loops are <=10 iterations in a fresh heap
+# (A2-925) and every count is `ls <dir> | wc -l` (msh caps a command at 24).
+log=/root/a2941-run.log
+echo TAIL-BEGIN
+mkdir /tmp/churn
+i=0; while [ $i -lt 10 ]; do echo "CHUNK-$i" > /tmp/churn/f$i; i=$((i + 1)); done
+echo CHURN-COUNT=$(ls /tmp/churn | wc -l)
+cksum /tmp/churn/f0 /tmp/churn/f5 /tmp/churn/f9
+echo CHURN-CKSUM-DONE
+mv /tmp/churn/f0 /tmp/churn/g0
+cp /tmp/churn/g0 /tmp/churn/h0
+cmp /tmp/churn/g0 /tmp/churn/h0
+echo CMP-RC=$?
+echo CHURN-CREATE-DONE
+echo CHURN-RM-BEGIN
+rm -rf /tmp/churn
+echo CHURN-RM-RC=$?
+echo CHURN-LEFT=$(ls /tmp | wc -l)
+echo CHURN-RM-DONE
+# A2-3700: the stack window starts at $BCE0; $BCD0-$BCDF is the live ABI mailbox.
+mem -b 59 BCE0 800 > /root/a2941-stack.txt
+echo STACK-RC=$?
+echo "== telemetry after the churn" >> $log
+vmstat >> $log
+iostat >> $log
+free >> $log
+echo TELEM-DONE
+msh /root/a2xterm-a2921.msh
+echo XTERM-RC=$?
+echo TAIL-DONE
+sync
+shutdown

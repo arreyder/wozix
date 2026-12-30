@@ -1,0 +1,33 @@
+A2-3637: Bank-59 headroom reclaim, slice 2 (mx_zone_slot_dbl in asm).
+
+The double-indirect block-map tail (blocks 522..) is now implemented in
+65C02 assembly in os/maux/direct/b59asm.s; keep the C reference solely for
+host builds so host pdos_test/asm tests still exercise the same algorithm.
+Behavior, allocation order, validation, re-fetch and error codes are
+unchanged. Measured on the Bank-59 link: mx_zone_slot_dbl shrinks from
+0x592 (1426 B) to 0x266 (614 B); after A2-3638's 27 B .bss alignment
+pad the net Bank-59 headroom gain is +795 B. A2-3646's asm_test_layout.c
+checks the hardcoded fs/inode offsets against the generated VFS headers,
+and test-b59-asm.sh differential-tests the asm against the C reference.
+
+--- a/os/maux/vfs/minix_ro.c
++++ b/os/maux/vfs/minix_ro.c
+@@ -433,6 +433,10 @@
+ /* A2-3624: out-of-line the double-indirect tail (blocks 522..) so the hot
+  * direct/single-indirect walk in mx_zone_slot keeps a smaller frame;
+  * behavior is unchanged. */
++#ifdef __mos__
++extern int mx_zone_slot_dbl(mx_fs_t *fs, mx_inode_t *in,
++                             uint32_t block, int mut, uint8_t **slot_out);
++#else
+ static __attribute__((noinline)) int mx_zone_slot_dbl(mx_fs_t *fs, mx_inode_t *in,
+                                                      uint32_t block, int mut,
+                                                      uint8_t **slot_out)
+@@ -498,6 +502,7 @@
+     *slot_out = p + (block % MX_INDIRECT_PER) * 4u;
+     return MX_OK;
+ }
++#endif
+ 
+ int mx_zone_slot(mx_fs_t *fs, mx_inode_t *in, uint32_t block, int mut,
+                uint8_t **slot_out)

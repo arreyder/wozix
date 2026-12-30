@@ -1,0 +1,88 @@
+A2-1039: keep Bank 59 cache refill off the hit path
+
+--- a/os/maux/vfs/minix_ro.c
++++ b/os/maux/vfs/minix_ro.c
+@@ -136,26 +136,24 @@
+     t->age = fs->lru_tick;
+ }
+ 
+-static int mx_pick_victim(mx_fs_t *fs)
++static mx_cache_slot_t *mx_pick_victim(mx_fs_t *fs)
+ {
+-    int i, victim = -1;
+-    uint8_t lo = 0xFF;
+-    mx_cache_slot_t *s = fs->cache;
+-    for (i = 0; i < (int)MX_CACHE_SLOTS; ++i, ++s)
++    mx_cache_slot_t *victim = fs->cache;
++    uint8_t lo = 0xff;
++    for (uint8_t i = 0; i < MX_CACHE_SLOTS; ++i) {
++        mx_cache_slot_t *s = &fs->cache[i];
+         if (!s->valid)
+-            return i;
+-    s = fs->cache;
+-    for (i = 0; i < (int)MX_CACHE_SLOTS; ++i, ++s)
+-        if (s->age <= lo) { /* <= guarantees a victim even at all-0xFF */
++            return s;
++        if (s->age <= lo) { /* ties choose the later slot */
+             lo = s->age;
+-            victim = i;
++            victim = s;
+         }
++    }
+     return victim;
+ }
+ 
+-static int mx_evict(mx_fs_t *fs, int victim, uint32_t zone)
++static int mx_evict(mx_fs_t *fs, mx_cache_slot_t *s, uint32_t zone)
+ {
+-    mx_cache_slot_t *s = &fs->cache[victim];
+     int e = mx_flush_slot(fs, s);
+     if (e != MX_OK)
+         return e;
+@@ -174,16 +172,28 @@
+     return MX_OK;
+ }
+ 
++/* Keep refill and writeback register pressure off the hit path. */
++static __attribute__((noinline))
++uint8_t *mx_cache_miss(mx_fs_t *fs, uint32_t zone, uint8_t mut)
++{
++    mx_cache_slot_t *v = mx_pick_victim(fs);
++    if (mx_evict(fs, v, zone) != MX_OK)
++        return (uint8_t *)0;
++    if (mut)
++        v->dirty = 1;
++    return v->data;
++}
++
+ /* Shared fetch behind mx_cache_get/_mut (A2-725): identical walk and
+  * eviction; mut additionally marks the slot dirty so mx_flush writes
+  * it back. Returns the 1 KiB slot data or NULL. */
+ uint8_t mx_lookup_dirty;
+ 
+-static uint8_t *mx_cache_fetch(mx_fs_t *fs, uint32_t zone, int mut)
++static uint8_t *mx_cache_fetch(mx_fs_t *fs, uint32_t zone, uint8_t mut)
+ {
+     if (mut)
+         mx_lookup_dirty = 1;
+-    int i;
++    uint8_t i;
+     mx_cache_slot_t *s = fs->cache; /* pointer walk: no i*sizeof indexing */
+     for (i = 0; i < (int)MX_CACHE_SLOTS; ++i, ++s) {
+         if (s->valid && s->zone == zone) {
+@@ -194,14 +204,7 @@
+             return s->data;
+         }
+     }
+-    {
+-        int v = mx_pick_victim(fs);
+-        if (v < 0 || mx_evict(fs, v, zone) != MX_OK)
+-            return (uint8_t *)0;
+-        if (mut)
+-            fs->cache[v].dirty = 1;
+-        return fs->cache[v].data;
+-    }
++    return mx_cache_miss(fs, zone, mut);
+ }
+ 
+ /* Load zone into the cache (or hit); returns the 1 KiB slot data or NULL. */

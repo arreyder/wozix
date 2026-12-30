@@ -1,0 +1,19 @@
+A2-988: latch writable zone access until direct lookup caches are dropped
+
+--- a/os/maux/vfs/minix_ro.c
++++ b/os/maux/vfs/minix_ro.c
+@@ -175,4 +175 @@
+-/* A2-888: counts the writable cache accesses (every change to the volume goes
+- * through one), so a caller that remembers something about its contents can
+- * tell that it may be stale. */
+-uint16_t mx_wgen;
++uint8_t mx_lookup_dirty;
+@@ -183 +180 @@
+-        ++mx_wgen;
++        mx_lookup_dirty = 1;
+--- a/os/maux/vfs/minix_ro.h
++++ b/os/maux/vfs/minix_ro.h
+@@ -128,0 +129,3 @@
++/* Set before handing out writable zone bytes. Cleared by the direct
++ * dispatcher only after dropping all memoized metadata. */
++extern uint8_t mx_lookup_dirty;

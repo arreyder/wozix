@@ -1,0 +1,812 @@
+From 7cf0dd5fe2f21038e1bd0d2afe7ff44dfeb8589d Mon Sep 17 00:00:00 2001
+From: a2-agent-5 <a2-agent-5@ci.invalid>
+Date: Sat, 26 Dec 2026 16:22:59 -0600
+Subject: [PATCH] Direct kernel: P4.10c expanded LC bank 1 island (A2-1090)
+
+Move four safe, non-IRQ A2-1077 T1 clusters into the Apple LC
+bank 1 island ($D000-$DFFF, os/maux/direct/bank1_*.inc):
+
+- procpool.s: the pool code (POOL_INIT, POOL_ADDBANK,
+  POOL_SYSCALL, POOL_CHK/RANGE/RANGES/RD/WR/CP/GO/STATOP,
+  POOL_RELEASE). The data (POOL_N/POOL_BANK/POOL_OWNER/POOL_T/
+  POOL_ST) stays flat; POOL_INIT keeps its address as a
+  register-transparent jmp (cell) stub and writes the flat
+  K_POOL_ADD/REL/SYS cells with the island addresses.
+- procsig2.s: PRC_SIGNAL and PRC_SIGPEND move whole (kdisp
+  points SYS_SIGNAL/SYS_SIGPEND at the island vectors);
+  PRC_SIG_DSP keeps a jmp (cell) stub for PRC_KILL.
+- procsig.s: PRC_SIG_TST/PRC_SIG_ZRO/PRC_SIG_INH move (jmp
+  (cell) stubs keep the A/X/Y ABI); the IRQ-reachable helpers
+  PRC_SIGROW/PRC_SIGBIT/PRC_SIG_RD/PRC_SIGWRB/PRC_SIG_SND stay
+  flat.
+- procfile4.s: PRC_PSTAT moves whole (kdisp SYS_PSTAT vector).
+
+sched.s gains PCB_BANK0 and PCB_ANX_OFF, the flat callees that
+keep the island free of $C073/$C004 operands (PSTAT's annex
+bank select, PRC_SIG_ZRO's write-bracket close). inc/direct.equ
+gains the eight new B1_* vector constants; the island's own
+sources and kbind list live in os/maux/direct.
+---
+ inc/direct.equ         |  13 ++
+ src/kernel/kdisp.s     |  12 +-
+ src/kernel/procfile4.s |  94 +-------------
+ src/kernel/procpool.s  | 281 ++---------------------------------------
+ src/kernel/procsig.s   |  87 +++----------
+ src/kernel/procsig2.s  | 177 ++------------------------
+ src/kernel/sched.s     |  11 ++
+ 7 files changed, 77 insertions(+), 598 deletions(-)
+
+diff --git a/inc/direct.equ b/inc/direct.equ
+index 6a6ee3b..097b36b 100644
+--- a/inc/direct.equ
++++ b/inc/direct.equ
+@@ -12,3 +12,16 @@ COPYIN_LC   equ   $E000     ;A2-909: COPYIN_ENTRY's long copy, in the card
+ B1_DUP2_SET equ   $D000
+ B1_DUP2     equ   $D003
+ B1_FDSTAT   equ   $D006
++*-- A2-1090 (P4.10c): the expanded island vector table. The A2-1085
++*-- three stay at $D000/$D003/$D006; the new vectors follow in the
++*-- order bank1.s declares them. check-bank1-map.py checks the whole
++*-- table and check-banked-kernel-abi.py's bank1() walk covers the
++*-- vectors' bytes.
++B1_PSTAT     equ   $D009
++B1_SIGNAL    equ   $D00C
++B1_SIGPEND   equ   $D00F
++B1_POOL_INIT equ   $D012
++B1_SIG_TST   equ   $D015
++B1_SIG_ZRO   equ   $D018
++B1_SIG_INH   equ   $D01B
++B1_SIG_DSP   equ   $D01E
+diff --git a/src/kernel/kdisp.s b/src/kernel/kdisp.s
+index 144b95d..7297ede 100644
+--- a/src/kernel/kdisp.s
++++ b/src/kernel/kdisp.s
+@@ -71,7 +71,7 @@ K_DISP_LO
+             dfb   <PRC_WAIT
+             dfb   <PRC_PIPE
+             dfb   <PRC_BRK
+-            dfb   <PRC_PSTAT
++            dfb   <B1_PSTAT            ;A2-1090: the LC bank 1 island
+             dfb   <PRC_CLOCK
+             dfb   <PRC_FORK
+             dfb   <B1_DUP2            ;A2-1085: the LC bank 1 island
+@@ -79,8 +79,8 @@ K_DISP_LO
+             dfb   <B1_FDSTAT          ;A2-1085: the LC bank 1 island
+             dfb   <PRC_TTYGEO
+             dfb   <PRC_KILL
+-            dfb   <PRC_SIGNAL
+-            dfb   <PRC_SIGPEND
++            dfb   <B1_SIGNAL            ;A2-1090: the LC bank 1 island
++            dfb   <B1_SIGPEND            ;A2-1090: the LC bank 1 island
+             dfb   <PRC_TTYMODE
+             dfb   <PRC_TCSETFG
+             dfb   <PRC_CONT
+@@ -122,7 +122,7 @@ K_DISP_HI
+             dfb   >PRC_WAIT
+             dfb   >PRC_PIPE
+             dfb   >PRC_BRK
+-            dfb   >PRC_PSTAT
++            dfb   >B1_PSTAT            ;A2-1090: the LC bank 1 island
+             dfb   >PRC_CLOCK
+             dfb   >PRC_FORK
+             dfb   >B1_DUP2            ;A2-1085: the LC bank 1 island
+@@ -130,8 +130,8 @@ K_DISP_HI
+             dfb   >B1_FDSTAT          ;A2-1085: the LC bank 1 island
+             dfb   >PRC_TTYGEO
+             dfb   >PRC_KILL
+-            dfb   >PRC_SIGNAL
+-            dfb   >PRC_SIGPEND
++            dfb   >B1_SIGNAL            ;A2-1090: the LC bank 1 island
++            dfb   >B1_SIGPEND            ;A2-1090: the LC bank 1 island
+             dfb   >PRC_TTYMODE
+             dfb   >PRC_TCSETFG
+             dfb   >PRC_CONT
+diff --git a/src/kernel/procfile4.s b/src/kernel/procfile4.s
+index 429e536..bf01171 100644
+--- a/src/kernel/procfile4.s
++++ b/src/kernel/procfile4.s
+@@ -88,95 +88,11 @@ PRC_GFI
+ 
+ * See K.PROCESS.TXT: "PRC_PSTAT -- read one process-table slot."
+ *
+-* PS-ARGS (docs/PS-ARGS.md, PS-ARGS-NOTES.md). The slot byte is
+-* slot (bits 0-5) + MODE (bits 6-7), and the answer is ALWAYS
+-* copied to the caller's buffer, so a caller that never sets a
+-* mode bit is byte-for-byte the old call:
+-*   mode 0 ($00)  the PSTAT_LEN head record (PID STATE WCHAN
+-*                 BANK PARENT EXITSTAT)
+-*   mode 1 ($40)  PSTAT_BLK raw bytes of that process's own
+-*                 $0200.. (its argv block as spawn staged it)
+-*   mode 2 ($80)  the spawned pathname's tag, LZ_PTH_SIZE bytes
+-*                 (length byte + chars), from the lazy-free slot
+-*                 for that bank; ERR_INVAL if the bank has none
+-* Modes 1 and 2 refuse an unused slot. Only the kernel can read
+-* another bank, so the kernel moves the bytes; what they MEAN
+-* (validate, join, truncate, fall back) is ps's job -- the
+-* flat image has 9 B of ratchet slack, not a validator.
+-PRC_PSTAT
+-            lda   #3              ;slot index + buffer pointer
+-            jsr   PCPI_CALLPARM
+-            bcc   :parmsok
+-            rts
+-:parmsok    lda   PRC_PARM+0
+-            err   PCB_COUNT/$41    ;the mask below needs <= $40
+-            and   #$3F
+-            tax
+-            cmp   #PCB_COUNT
+-            bcs   :bad
+-            lda   PRC_PARM+1      ;stash the buffer first, in
+-            sta   K_BC_DSTADDR    ;  BankCopy's own cell: PCB
+-            lda   PRC_PARM+2      ;  reads flip banks
+-            sta   K_BC_DSTADDR+1
+-
+-            txa
+-            jsr   PCB_PTR_FOR
+-            stz   BANKSEL         ;annex holds the PCB array
+-            lda   #PCB_PID
+-            ldx   #7              ;PID..EXITSTAT, one read
+-            jsr   PCB_RD_FIELDS
+-            lda   K_PCB_SCRATCH+6 ;EXITSTAT closes the
+-            sta   K_PCB_SCRATCH+5 ;  gap SAVEDSP leaves
+-
+-            jsr   PRC_SEL_CRBNK
+-            sta   K_BC_DSTBANK
+-            lda   #BC_KIND_BANK
+-            sta   K_BC_DSTKIND
+-            sta   K_BC_SRCKIND
+-            lda   K_PCB_SCRATCH+3 ;BANK: mode 1's source (and
+-            sta   K_BC_SRCBANK    ;  ignored for a MAIN source)
+-            stz   K_BC_LEN+1
+-            lda   PRC_PARM+0
+-            and   #$C0
+-            bne   :other
+-            lda   #BC_KIND_MAIN
+-            sta   K_BC_SRCKIND
+-            lda   #<K_PCB_SCRATCH
+-            sta   K_BC_SRCADDR
+-            lda   #>K_PCB_SCRATCH
+-            sta   K_BC_SRCADDR+1
+-            lda   #PSTAT_LEN
+-            sta   K_BC_LEN
+-            bra   :go
+-:bad        jmp   PRC_FAILINVAL
+-:other      ldx   K_PCB_SCRATCH+1 ;STATE
+-            beq   :bad            ;unused slot
+-            cmp   #$40
+-            bne   :path
+-            stz   K_BC_SRCADDR
+-            lda   #>PRC_LOWFREE
+-            sta   K_BC_SRCADDR+1
+-            lda   #<PSTAT_BLK
+-            sta   K_BC_LEN
+-            lda   #>PSTAT_BLK
+-            sta   K_BC_LEN+1
+-            bra   :go
+-:path       lda   K_BC_SRCBANK
+-            jsr   LZ_FIND_BNK     ;X = slot
+-            bcs   :bad            ;untagged: ps prints `?`
+-            stz   K_BC_SRCBANK    ;the annex holds the tags
+-            txa
+-            jsr   LZ_ENT_ADDR
+-            lda   LZ_ENTADR
+-            sta   K_BC_SRCADDR
+-            lda   LZ_ENTADR+1
+-            sta   K_BC_SRCADDR+1
+-            lda   #LZ_PTH_SIZE
+-            sta   K_BC_LEN
+-:go         jsr   BankCopy
+-            lda   K_BC_ERR
+-            bne   :bad
+-            jmp   PRC_RET_OK0
++* A2-1090 (P4.10c): PRC_PSTAT moved to the Apple LC bank 1 island
++* (os/maux/direct/bank1_pstat.inc); kdisp.s's SYS_PSTAT entry points
++* straight at the island vector (a user process traps with bank 1
++* selected), so no flat stub is needed. The PS-ARGS modes, the
++* BankCopy framing and the entry/exit plumbing are unchanged.
+ 
+ * -- PRC_DEVLIST MOVED to kdevblk.s (the segment) + procdev.s (a
+ * -- flat KSEG_CALL trampoline of the same name) + procdevs.s (a
+diff --git a/src/kernel/procpool.s b/src/kernel/procpool.s
+index f0734e2..155b1e4 100644
+--- a/src/kernel/procpool.s
++++ b/src/kernel/procpool.s
+@@ -7,278 +7,23 @@
+ * POOL_INIT must run before PRC_INIT (whose bank probe offers
+ * every bank past the free list's cap through K_POOL_ADD).
+ *---------------------------------------------------------------
++*-- A2-1090 (P4.10c): the pool's CODE moved to the Apple LC bank 1
++*-- island (os/maux/direct/bank1_pool.inc). What stays here is the
++*-- state the island reaches absolutely -- POOL_N/POOL_BANK/
++*-- POOL_OWNER (the lent-bank table) and POOL_T/POOL_ST (the
++*-- scratch and the status word) -- plus a register-transparent
++*-- `jmp (cell)` stub at POOL_INIT's old address (the boot call
++*-- site is unchanged; bank 1 is the steady state). The island's
++*-- POOL_INIT writes the flat K_POOL_ADD/REL/SYS cells with the
++*-- island addresses of POOL_ADDBANK/POOL_RELEASE/POOL_SYSCALL.
+ POOL_MAX    equ   80        ;PBP_MAX - 2 - PBP_FLCAP
++POOL_XMAX   equ   $0400     ;BankCopy request cap (island reads it)
+ POOL_N      ds    1
+ POOL_BANK   ds    POOL_MAX
+ POOL_OWNER  ds    POOL_MAX
+-
+-POOL_INIT   stz   POOL_N
+-            lda   #<POOL_ADDBANK
+-            sta   K_POOL_ADD
+-            lda   #>POOL_ADDBANK
+-            sta   K_POOL_ADD+1
+-            lda   #<POOL_RELEASE
+-            sta   K_POOL_REL
+-            lda   #>POOL_RELEASE
+-            sta   K_POOL_REL+1
+-            lda   #<POOL_SYSCALL
+-            sta   K_POOL_SYS
+-            lda   #>POOL_SYSCALL
+-            sta   K_POOL_SYS+1
+-            rts
+-
+-* POOL_ADDBANK: A = a distinct bank past the free list (from
+-* PRC_BANKPROBE). Kept while there is room. Preserves X.
+-POOL_ADDBANK
+-            ldy   POOL_N
+-            cpy   #POOL_MAX
+-            bcs   :full
+-            sta   POOL_BANK,y
+-            lda   #0
+-            sta   POOL_OWNER,y
+-            inc   POOL_N
+-:full       rts
+-
+-*---------------------------------------------------------------
+-* POOL_SYSCALL -- SYS_POOL (27), apple2-lab local (0004): the
+-* data pool. Banks the boot probe found beyond the process free
+-* list (process.s POOL_*), lent WHOLE to processes. The usable
+-* window of a pool bank is $0200-$BFFF (what BankCopy's RAMRD/
+-* RAMWRT path reaches; BankCopy checks only each chunk's start
+-* page, so the WHOLE range is checked here). Copies run inside
+-* the syscall, interrupt-masked like every BankCopy caller's
+-* (~39 cyc/B bank to bank): callers keep requests small (the
+-* SDK uses 1 KiB) to bound tick latency.
+-*
+-* Ownership is a software check (POOL_OWNER == K_CURPID), not
+-* protection: any native code can write $C073 itself.
+-*---------------------------------------------------------------
+ POOL_T      ds    1
+ POOL_ST     ds    4
+ 
+-POOL_SYSCALL
+-            lda   #9
+-            jsr   PCPI_CALLPARM
+-            bcc   :parmok
+-            rts
+-:parmok     lda   PRC_PARM
+-            beq   :alloc
+-            cmp   #POOL_FREE
+-            beq   :free
+-            cmp   #POOL_READ
+-            bne   :n2
+-            jmp   POOL_RD
+-:n2         cmp   #POOL_WRITE
+-            bne   :n3
+-            jmp   POOL_WR
+-:n3         cmp   #POOL_COPY
+-            bne   :n4
+-            jmp   POOL_CP
+-:n4         cmp   #POOL_STAT
+-            bne   :inval
+-            jmp   POOL_STATOP
+-:inval      jmp   PRC_FAILINVAL
+-:alloc      ldx   #0
+-:al         cpx   POOL_N
+-            bcs   :nomem
+-            lda   POOL_OWNER,x
+-            beq   :take
+-            inx
+-            bra   :al
+-:take       lda   K_CURPID
+-            sta   POOL_OWNER,x
+-            txa
+-            jmp   PRC_RET_OK_A
+-:nomem      lda   #ERR_NOMEM
+-            jmp   PRC_FAIL_A
+-:free       lda   PRC_PARM+1
+-            jsr   POOL_CHK
+-            bcs   :inval
+-            stz   POOL_OWNER,x
+-            jmp   PRC_RET_OK0
+-
+-* POOL_CHK: A = handle -> X = handle, carry clear if the caller
+-* owns it.
+-POOL_CHK    cmp   POOL_N
+-            bcs   :bad
+-            tax
+-            lda   POOL_OWNER,x
+-            cmp   K_CURPID
+-            bne   :bad
+-            clc
+-            rts
+-:bad        sec
+-            rts
+-
+-* POOL_RANGE: X = PRC_PARM offset of a 16-bit address; carry
+-* clear if addr >= $0200 and addr + len (PRC_PARM+6) <= $C000.
+-POOL_RANGE  lda   PRC_PARM+1,x
+-            cmp   #$02
+-            bcc   :bad
+-            clc
+-            lda   PRC_PARM,x
+-            adc   PRC_PARM+6
+-            sta   POOL_T
+-            lda   PRC_PARM+1,x
+-            adc   PRC_PARM+7
+-            bcs   :bad
+-            cmp   #$C0
+-            bcc   :ok
+-            bne   :bad
+-            lda   POOL_T
+-            bne   :bad
+-:ok         clc
+-            rts
+-:bad        sec
+-            rts
+-
+-* both ranges of a READ/WRITE/COPY: pool side at +2, other
+-* at +4.
+-* Also caps the length at POOL_XMAX: BankCopy runs with I set
+-* (~39 cycles/byte bank to bank), so an uncapped 48 KB request
+-* would hold off every tick and device poll for ~1.9 s.
+-POOL_XMAX   equ   $0400
+-POOL_RANGES lda   PRC_PARM+7
+-            cmp   #>POOL_XMAX
+-            bcc   :lenok
+-            bne   :big
+-            lda   PRC_PARM+6
+-            bne   :big
+-:lenok      ldx   #2
+-            jsr   POOL_RANGE
+-            bcs   :r
+-            ldx   #4
+-            jsr   POOL_RANGE
+-:r          rts
+-:big        sec
+-            rts
+-
+-* (ranges first: POOL_RANGES clobbers X, POOL_CHK returns the
+-* handle in X for the POOL_BANK lookup that follows)
+-POOL_RD     jsr   POOL_RANGES
+-            bcs   POOL_INV
+-            lda   PRC_PARM+1
+-            jsr   POOL_CHK
+-            bcs   POOL_INV
+-            lda   POOL_BANK,x
+-            sta   K_BC_SRCBANK
+-            lda   K_CURBANK
+-            sta   K_BC_DSTBANK
+-            bra   POOL_GO
+-
+-POOL_WR     jsr   POOL_RANGES
+-            bcs   POOL_INV
+-            lda   PRC_PARM+1
+-            jsr   POOL_CHK
+-            bcs   POOL_INV
+-            lda   POOL_BANK,x
+-            sta   K_BC_DSTBANK
+-            lda   K_CURBANK
+-            sta   K_BC_SRCBANK
+-            ldx   #4                ;caller buf is the SOURCE
+-            ldy   #2
+-            bra   POOL_GO2
+-
+-POOL_CP     jsr   POOL_RANGES
+-            bcs   POOL_INV
+-            lda   PRC_PARM+8
+-            jsr   POOL_CHK
+-            bcs   POOL_INV
+-            lda   POOL_BANK,x
+-            sta   K_BC_DSTBANK
+-            lda   PRC_PARM+1
+-            jsr   POOL_CHK
+-            bcs   POOL_INV
+-            lda   POOL_BANK,x
+-            sta   K_BC_SRCBANK
+-            bra   POOL_GO
+-
+-POOL_INV    jmp   PRC_FAILINVAL
+-
+-* bank to bank: source address at PRC_PARM+X, dest at +Y
+-POOL_GO     ldx   #2
+-            ldy   #4
+-POOL_GO2    lda   PRC_PARM,x
+-            sta   K_BC_SRCADDR
+-            lda   PRC_PARM+1,x
+-            sta   K_BC_SRCADDR+1
+-            lda   PRC_PARM,y
+-            sta   K_BC_DSTADDR
+-            lda   PRC_PARM+1,y
+-            sta   K_BC_DSTADDR+1
+-            lda   #BC_KIND_BANK
+-            sta   K_BC_SRCKIND
+-            sta   K_BC_DSTKIND
+-            lda   PRC_PARM+6
+-            sta   K_BC_LEN
+-            lda   PRC_PARM+7
+-            sta   K_BC_LEN+1
+-            jsr   BankCopy
+-            lda   K_BC_ERR
+-            beq   :bcok
+-            jmp   POOL_INV
+-:bcok       jmp   PRC_RET_OK0
+-
+-POOL_STATOP lda   #4
+-            sta   PRC_PARM+6
+-            stz   PRC_PARM+7
+-            ldx   #4
+-            jsr   POOL_RANGE
+-            bcc   :rok
+-            jmp   POOL_INV
+-:rok        lda   POOL_N
+-            sta   POOL_ST
+-            stz   POOL_ST+1
+-            stz   POOL_ST+2
+-            lda   #$BE              ;pages per bank: $02-$BF
+-            sta   POOL_ST+3
+-            ldx   POOL_N
+-            beq   :out
+-:lp         dex
+-            lda   POOL_OWNER,x
+-            bne   :used
+-            inc   POOL_ST+1
+-            bra   :nx
+-:used       cmp   K_CURPID
+-            bne   :nx
+-            inc   POOL_ST+2
+-:nx         cpx   #0
+-            bne   :lp
+-:out        lda   #BC_KIND_MAIN
+-            sta   K_BC_SRCKIND
+-            lda   #<POOL_ST
+-            sta   K_BC_SRCADDR
+-            lda   #>POOL_ST
+-            sta   K_BC_SRCADDR+1
+-            lda   #BC_KIND_BANK
+-            sta   K_BC_DSTKIND
+-            lda   K_CURBANK
+-            sta   K_BC_DSTBANK
+-            lda   PRC_PARM+4
+-            sta   K_BC_DSTADDR
+-            lda   PRC_PARM+5
+-            sta   K_BC_DSTADDR+1
+-            lda   #4
+-            jsr   BC_LENZ
+-            jsr   BankCopy
+-            lda   K_BC_ERR
+-            beq   :bcok
+-            jmp   POOL_INV
+-:bcok       jmp   PRC_RET_OK0
+-
+-* POOL_RELEASE: A = a dead pid (= its bank, from PRC_FREE_BANK):
+-* return every pool bank it holds. Preserves A.
+-POOL_RELEASE
+-            pha
+-            sta   POOL_T
+-            ldx   POOL_N
+-            beq   :done
+-:lp         dex
+-            lda   POOL_OWNER,x
+-            cmp   POOL_T
+-            bne   :nx
+-            stz   POOL_OWNER,x
+-:nx         cpx   #0
+-            bne   :lp
+-:done       pla
+-            rts
++POOL_INIT   jmp   (B1_POOL_INIT_P)
++B1_POOL_INIT_P
++            da    B1_POOL_INIT
+diff --git a/src/kernel/procsig.s b/src/kernel/procsig.s
+index f1a03bb..91bf290 100644
+--- a/src/kernel/procsig.s
++++ b/src/kernel/procsig.s
+@@ -126,74 +126,25 @@ PRC_SIG_SND sta   PSG_PID
+             rts
+ 
+ *---------------------------------------------------------------
+-* PRC_SIG_TST -- carry SET iff the CURRENT process holds a
+-* pending CAUGHT signal. The whole ERR_INTR decision
+-* (docs/SIGNALS.md "the one delivery point"); called by
+-* PRC_BLCK_RTRY before it sleeps. A pending bit whose
+-* disposition has since left CATCH does not fire -- IGN never
+-* pends and DFL kills at the sender, so the mask pair is the
+-* truth.
+-*---------------------------------------------------------------
+-PRC_SIG_TST lda   K_CURPID
+-            jsr   PRC_SIG_RD
+-            lda   K_PCB_SCRATCH+0
+-            and   K_PCB_SCRATCH+4
+-            bne   :yes
+-            lda   K_PCB_SCRATCH+1
+-            and   K_PCB_SCRATCH+5
+-            bne   :yes
+-            clc
+-            rts
+-:yes        sec
+-            rts
+-
+-*---------------------------------------------------------------
+-* PRC_SIG_ZRO -- A = pid: zero the whole SIG row. SCH_CREATE's
+-* hook, so a reused pid can never inherit a dead process's
+-* traps (the same reason SCH_CREATE zeroes PCB_BRK).
+-*---------------------------------------------------------------
+-PRC_SIG_ZRO jsr   PRC_SIGROW
+-            jsr   PCB_ANX_ON
+-            ldy   #SIG_ENT_SIZE-1
+-            lda   #0
+-:loop       sta   (K_PCB_PTR),y
+-            dey
+-            bpl   :loop
+-            sta   RAMWRTMAIN
+-            rts
+-
+-*---------------------------------------------------------------
+-* PRC_SIG_INH -- A = parent pid, X = child pid: V7 inheritance.
+-* Y=0 on entry selects spawn's rule (exec semantics: IGN copied,
+-* CATCH reset to DFL); Y=1 selects fork's (CATCH+IGN both).
+-* Pending starts empty in every child either way (SCH_CREATE
+-* zeroed the row; this only ORs the inherited masks in).
+-*---------------------------------------------------------------
+-PRC_SIG_INH sta   PSG_PID              ;parent, briefly
+-            stx   PSG_TGT
+-            sty   PSG_MODE
+-            lda   PSG_PID
+-            jsr   PRC_SIG_RD           ;parent row -> scratch
+-            lda   PSG_TGT
+-            jsr   PRC_SIGROW           ;K_PCB_PTR = child row
+-            lda   K_PCB_SCRATCH+2      ;IGN, both modes
+-            ldy   #2
+-            jsr   PRC_SIGWRB
+-            lda   K_PCB_SCRATCH+3
+-            ldy   #3
+-            jsr   PRC_SIGWRB
+-            lda   K_PCB_SCRATCH+6      ;A2-896: the session, both
+-            ldy   #6                   ;modes (row byte 6 was spare)
+-            jsr   PRC_SIGWRB
+-            lda   PSG_MODE
+-            beq   :out                 ;spawn: CATCH stays DFL
+-            lda   K_PCB_SCRATCH+0      ;fork: CATCH copies too
+-            ldy   #0
+-            jsr   PRC_SIGWRB
+-            lda   K_PCB_SCRATCH+1
+-            ldy   #1
+-            jsr   PRC_SIGWRB
+-:out        rts
++* A2-1090 (P4.10c): PRC_SIG_TST, PRC_SIG_ZRO and PRC_SIG_INH moved
++* to the Apple LC bank 1 island (os/maux/direct/bank1_sig.inc).
++* Their old addresses stay register-transparent `jmp (cell)` stubs
++* so every flat caller (PRC_BLCK_RTRY, SCH_CREATE, the spawn/fork
++* inheritance paths) is unchanged and A/X/Y keep their argument
++* roles; bank 1 is the steady state at all of those call sites.
++* The shared helpers above (PRC_SIGROW/PRC_SIGBIT/PRC_SIG_RD/
++* PRC_SIGWRB/PRC_SIG_SND) stay flat: they are IRQ-reachable
++* through PRC_INTR_SWP -> PRC_SIG_SND (the ^C/^Z tick sweeps).
++*---------------------------------------------------------------
++PRC_SIG_TST jmp   (B1_SIG_TST_P)
++B1_SIG_TST_P
++            da    B1_SIG_TST
++PRC_SIG_ZRO jmp   (B1_SIG_ZRO_P)
++B1_SIG_ZRO_P
++            da    B1_SIG_ZRO
++PRC_SIG_INH jmp   (B1_SIG_INH_P)
++B1_SIG_INH_P
++            da    B1_SIG_INH
+ 
+ PSG_PID     ds    1
+ PSG_TGT     ds    1
+diff --git a/src/kernel/procsig2.s b/src/kernel/procsig2.s
+index a743b05..2f4e8f1 100644
+--- a/src/kernel/procsig2.s
++++ b/src/kernel/procsig2.s
+@@ -7,170 +7,13 @@
+ * the primitives in procsig.s use only PCB_*/RUNQ_* and stand
+ * alone. One assembly stream, put immediately after procsig.s.
+ *---------------------------------------------------------------
+-
+-*---------------------------------------------------------------
+-* PRC_SIGNAL -- SYS_SIGNAL(signo, action), syscall context.
+-* Returns the previous action (docs/SIGNALS.md sec 2). Setting
+-* any action other than CATCH also clears the signal's pending
+-* bit -- an ignored-away signal must not fire a stale trap the
+-* moment CATCH comes back.
+-*---------------------------------------------------------------
+-PRC_SIGNAL  lda   #2
+-            jsr   PCPI_CALLPARM
+-            bcc   :parmsok
+-            rts
+-:parmsok    lda   PRC_PARM+0
+-            beq   :badsig              ;signo 0
+-            cmp   #9
+-            beq   :badsig              ;SIGKILL: never
+-            cmp   #16
+-            bcs   :badsig
+-            lda   PRC_PARM+1
+-            cmp   #SIGA_CATCH+1
+-            bcc   :argsok              ;incl. handler addresses:
+-                                       ;refused, not stored --
+-                                       ;see the header
+-:badsig     jmp   :inval               ;body outgrew the beq's
+-:argsok
+-            lda   PRC_PARM+0
+-            jsr   PRC_SIGBIT
+-            lda   K_CURPID
+-            jsr   PRC_SIG_RD
+-            ;-- previous action, from which mask holds the bit
+-            lda   #SIGA_CATCH
+-            sta   PSG_OLD
+-            lda   K_PCB_SCRATCH+0
+-            and   K_SIGB_LO
+-            bne   :haveold
+-            lda   K_PCB_SCRATCH+1
+-            and   K_SIGB_HI
+-            bne   :haveold
+-            lda   #SIGA_IGN
+-            sta   PSG_OLD
+-            lda   K_PCB_SCRATCH+2
+-            and   K_SIGB_LO
+-            bne   :haveold
+-            lda   K_PCB_SCRATCH+3
+-            and   K_SIGB_HI
+-            bne   :haveold
+-            lda   #SIGA_DFL
+-            sta   PSG_OLD
+-:haveold    ;-- the complement masks, for clearing
+-            lda   K_SIGB_LO
+-            eor   #$FF
+-            sta   PSG_NLO
+-            lda   K_SIGB_HI
+-            eor   #$FF
+-            sta   PSG_NHI
+-            ;-- CATCH bytes: clear, then set iff action=CATCH
+-            lda   K_PCB_SCRATCH+0
+-            and   PSG_NLO
+-            ldx   PRC_PARM+1
+-            cpx   #SIGA_CATCH
+-            bne   :nc0
+-            ora   K_SIGB_LO
+-:nc0        ldy   #0
+-            jsr   PRC_SIGWRB
+-            lda   K_PCB_SCRATCH+1
+-            and   PSG_NHI
+-            cpx   #SIGA_CATCH
+-            bne   :nc1
+-            ora   K_SIGB_HI
+-:nc1        ldy   #1
+-            jsr   PRC_SIGWRB
+-            ;-- IGN bytes: clear, then set iff action=IGN
+-            lda   K_PCB_SCRATCH+2
+-            and   PSG_NLO
+-            cpx   #SIGA_IGN
+-            bne   :ni0
+-            ora   K_SIGB_LO
+-:ni0        ldy   #2
+-            jsr   PRC_SIGWRB
+-            lda   K_PCB_SCRATCH+3
+-            and   PSG_NHI
+-            cpx   #SIGA_IGN
+-            bne   :ni1
+-            ora   K_SIGB_HI
+-:ni1        ldy   #3
+-            jsr   PRC_SIGWRB
+-            ;-- PEND bytes: leaving CATCH discards what was held
+-            cpx   #SIGA_CATCH
+-            beq   :pendok
+-            lda   K_PCB_SCRATCH+4
+-            and   PSG_NLO
+-            ldy   #4
+-            jsr   PRC_SIGWRB
+-            lda   K_PCB_SCRATCH+5
+-            and   PSG_NHI
+-            ldy   #5
+-            jsr   PRC_SIGWRB
+-:pendok     lda   PSG_OLD
+-            jmp   PRC_RET_OK_A
+-:inval      jmp   PRC_FAILINVAL
+-
+-*---------------------------------------------------------------
+-* PRC_SIGPEND -- SYS_SIGPEND(), syscall context. Pop the lowest
+-* pending signo (fetch-and-clear one bit); 0 = none. No
+-* parameter block -- the register-carried parms pointer is
+-* ignored, SYS_FORK's own precedent.
+-*---------------------------------------------------------------
+-PRC_SIGPEND lda   K_CURPID
+-            jsr   PRC_SIG_RD
+-            ldx   #1
+-:scan       cpx   #16
+-            beq   :none
+-            txa
+-            jsr   PRC_SIGBIT
+-            lda   K_SIGB_LO
+-            and   K_PCB_SCRATCH+4
+-            bne   :hit
+-            lda   K_SIGB_HI
+-            and   K_PCB_SCRATCH+5
+-            bne   :hit
+-            inx
+-            bra   :scan
+-:none       jmp   PRC_RET_OK0
+-:hit        lda   K_SIGB_LO
+-            eor   #$FF
+-            and   K_PCB_SCRATCH+4
+-            ldy   #4
+-            jsr   PRC_SIGWRB
+-            lda   K_SIGB_HI
+-            eor   #$FF
+-            and   K_PCB_SCRATCH+5
+-            ldy   #5
+-            jsr   PRC_SIGWRB
+-            txa
+-            jmp   PRC_RET_OK_A
+-
+-
+-*---------------------------------------------------------------
+-* PRC_SIG_DSP -- A = target pid (parm signo already in
+-* PRC_PARM+1): the SENDER's disposition question, for PRC_KILL.
+-* OUT: A = SIGA_DFL/SIGA_IGN/SIGA_CATCH for that target+signo.
+-* Clobbers K_PCB_PTR (the caller re-derives its PCB pointer).
+-*---------------------------------------------------------------
+-PRC_SIG_DSP sta   PSG_TGT
+-            lda   PRC_PARM+1
+-            jsr   PRC_SIGBIT
+-            lda   PSG_TGT
+-            jsr   PRC_SIG_RD
+-            lda   K_PCB_SCRATCH+2
+-            and   K_SIGB_LO
+-            bne   :ign
+-            lda   K_PCB_SCRATCH+3
+-            and   K_SIGB_HI
+-            bne   :ign
+-            lda   K_PCB_SCRATCH+0
+-            and   K_SIGB_LO
+-            bne   :catch
+-            lda   K_PCB_SCRATCH+1
+-            and   K_SIGB_HI
+-            bne   :catch
+-            lda   #SIGA_DFL
+-            rts
+-:ign        lda   #SIGA_IGN
+-            rts
+-:catch      lda   #SIGA_CATCH
+-            rts
+-
++*-- A2-1090 (P4.10c): PRC_SIGNAL and PRC_SIGPEND moved to the Apple
++*-- LC bank 1 island (os/maux/direct/bank1_sig.inc); kdisp.s points
++*-- SYS_SIGNAL/SYS_SIGPEND straight at their island vectors (a user
++*-- process traps with bank 1 selected). PRC_SIG_DSP keeps its old
++*-- address as a register-transparent `jmp (cell)` stub: PRC_KILL
++*-- carries the target pid in A and the island entry is reached with
++*-- the steady-state bank 1 still selected.
++PRC_SIG_DSP jmp   (B1_SIG_DSP_P)
++B1_SIG_DSP_P
++            da    B1_SIG_DSP
+diff --git a/src/kernel/sched.s b/src/kernel/sched.s
+index 74a3a05..4296654 100644
+--- a/src/kernel/sched.s
++++ b/src/kernel/sched.s
+@@ -357,6 +357,17 @@ PCB_ANX_ON  stz   BANKSEL
+             stz   RAMWRTAUX
+             rts
+ 
++* PCB_BANK0 -- A2-1090: the lone $C073 write PSTAT needs (the annex
++* PCB array lives in bank 0), as a flat callee so the Apple LC bank 1
++* island carries no I/O operand. Flags exactly as the inline stz.
++PCB_BANK0   stz   BANKSEL
++            rts
++
++* PCB_ANX_OFF -- A2-1090: the write bracket's close (RAMWRT main),
++* the flat pair to PCB_ANX_ON for the same reason.
++PCB_ANX_OFF sta   RAMWRTMAIN
++            rts
++
+ * See K.SCHED.TXT: "PCB_RD_FIELDS -- A = field offset (within"
+ *---------------------------------------------------------------
+ * CWD_PTR_FOR -- A = pid, K_CWD_PTR = that entry in the annex
+-- 
+2.53.0
+

@@ -1,0 +1,66 @@
+From aef00bfdae8e62d5624225b1712f29c20d5e5b95 Mon Sep 17 00:00:00 2001
+From: Agent 3 <agent-3@wozix.invalid>
+Date: Sun, 20 Dec 2026 06:32:20 -0600
+Subject: [PATCH] A2-2465: GET_FILE_INFO passes the caller's 10 or 11 to the
+ direct VFS
+
+An 11 caller gets the file's EOF in place of the create date/time
+(pdos.c), so the SDK's stat() needs no OPEN + GET_EOF + CLOSE.
+PRC_GFI pays for the four bytes it adds: the result address is a
+constant (PML_GFI_RES), BC_KIND_MAIN is a stz, the bank is stored
+once, and the success exit is a tail call (flat stays at 512 free).
+---
+ src/kernel/process.s   |  1 +
+ src/kernel/procfile4.s | 25 ++++++++++++-------------
+ 2 files changed, 13 insertions(+), 13 deletions(-)
+
+diff --git a/src/kernel/process.s b/src/kernel/process.s
+index 4199369..c348ca2 100644
+--- a/src/kernel/process.s
++++ b/src/kernel/process.s
+@@ -459,6 +459,7 @@ PML_SEOF_PARM
+ PML_GFI_PARMS
+             dfb   10
+             da    0
++PML_GFI_RES                       ;A2-2465: +MLI_GFI_ACC, the results
+             dfb   0
+             dfb   0
+             da    0
+diff --git a/src/kernel/procfile4.s b/src/kernel/procfile4.s
+index bf01171..ce61227 100644
+--- a/src/kernel/procfile4.s
++++ b/src/kernel/procfile4.s
+@@ -60,7 +60,11 @@ PRC_GFI
+ :novfs      jsr   VR_XLATE_P
+             bcc   :real
+             rts
+-:real       lda   #<PRC_PATHBUF
++:real       lda   PRC_PARM          ;A2-2465: the caller's count,
++            and   #1                ;10 or 11 (odd): 11 asks the
++            ora   #10               ;direct VFS for the EOF in the
++            sta   PML_GFI_PARMS     ;create date/time (pdos.c)
++            lda   #<PRC_PATHBUF
+             sta   PML_GFI_PARMS+MLI_PATHLO
+             lda   #>PRC_PATHBUF
+             sta   PML_GFI_PARMS+MLI_PATHHI
+@@ -76,15 +80,10 @@ PRC_GFI
+             sta   PRC_USER_PTR+1
+             lda   #MLI_GFI_RLEN
+             jsr   BC_LENZ
+-            clc
+-            lda   #<PML_GFI_PARMS
+-            adc   #MLI_GFI_ACC
+-            tax
+-            lda   #>PML_GFI_PARMS
+-            adc   #0
++            lda   #>PML_GFI_RES
++            ldx   #<PML_GFI_RES
+             jsr   PRC_BC_OUT
+-            jsr   PRC_RET_OK0
+-            rts
++            jmp   PRC_RET_OK0
+ 
+ * See K.PROCESS.TXT: "PRC_PSTAT -- read one process-table slot."
+ *
+-- 
+2.53.0

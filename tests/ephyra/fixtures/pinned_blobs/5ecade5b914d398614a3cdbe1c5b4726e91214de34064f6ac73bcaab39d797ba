@@ -1,0 +1,718 @@
+#!/usr/bin/env python3
+"""A2-1759 differential correctness for the cmp/strings/comm ports.
+
+Host:   the production source compiled by cc, run as a real process against
+        real fixture files.
+Guest:  the base (454b9d29) and new sources compiled with the maux driver and
+        run under a2emu65 with raw-I/O stubs serving the same fixtures.
+Both must match the Python reference (documented sbase semantics) byte for
+byte on stdout, errno-normalized stderr and exit code, for every case.
+
+  python3 -I -B scripts/test-a21759-stream-tools.py [--rounds 2] [--keep]
+"""
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+EMU = Path('~/wozix/tools/a2emu65')
+NM = ROOT / 'toolchains/.install/llvm-mos-repaired/bin/llvm-nm'
+CLANG = 'sdk/maux/bin/mos-maux-clang'
+BASE = 'ca5ee7c7'
+MAXC = 40
+
+
+# ---- A2-1782: maux text on disk (shell `cmd > file`: `| 0x80`, LF -> 0x8D)
+# The three tools decode every read (mask bit 7, CR/0x8D -> LF) exactly as
+# sdk/maux/llvm-mos/rw.c does for fds 0-2, so the reference models a decoded
+# fixture and a maux-encoded fixture identically.  The pre-fix base build
+# does not decode, so its leg is skipped on non-decode-stable cases.
+
+def mxdec(data):
+    """Canonical maux text decode: mask bit 7, CR (0x0D/0x8D) -> LF."""
+    return bytes(0x0A if (c & 0x7F) == 0x0D else (c & 0x7F) for c in data)
+
+
+def mxenc(data):
+    """How the shell stores text: every byte `| 0x80`, LF stored as 0x0D."""
+    return bytes((0x0D if c == 0x0A else c) | 0x80 for c in data)
+
+
+def decode_files(files):
+    """The bytes the reference sees: what the fixed tool decodes them to."""
+    return {k: (mxdec(v) if v is not None else None) for k, v in files.items()}
+
+
+def base_stable(files):
+    """True when decoding is the identity, so the pre-fix base also matches."""
+    return all(v is None or mxdec(v) == v for v in files.values())
+
+
+# ------------------------------------------------------------------ refs ----
+
+def split_lines(x):
+    out, start = [], 0
+    for k, ch in enumerate(x):
+        if ch == 10:
+            out.append(x[start:k + 1])
+            start = k + 1
+    if start < len(x):
+        out.append(x[start:])
+    return out
+
+
+def parse_opts(args, flagset, valset):
+    """sbase-style option parse: returns (flags, values, operands)."""
+    flags, vals, operands = set(), {}, []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a.startswith('-') and a != '-':
+            j = 1
+            while j < len(a):
+                ch = a[j]
+                if ch in flagset:
+                    flags.add(ch)
+                    j += 1
+                    continue
+                if ch in valset:
+                    if j + 1 < len(a):
+                        v = a[j + 1:]
+                    else:
+                        i += 1
+                        v = args[i] if i < len(args) else None
+                    vals[ch] = v
+                    break
+                raise AssertionError(a)
+            i += 1
+            continue
+        operands.append(a)
+        i += 1
+    return flags, vals, operands
+
+
+def read_file(files, name):
+    if name == '-':
+        return files.get('-', b''), None
+    if name in files and files[name] is not None:
+        return files[name], None
+    return None, b'' + name.encode()
+
+
+def ref_expand(files, args):
+    flags, vals, operands = parse_opts(args, set('i'), set('t'))
+    tl = vals.get('t')
+    tablist = [int(x) for x in (tl or '8').replace(',', ' ').split()]
+    out, err, ret = bytearray(), b'', 0
+    if not operands:
+        operands = ['-']
+    for name in operands:
+        data, bad = read_file(files, name)
+        if bad is not None:
+            err += b'expand: fopen ' + bad + b': <ENOENT>\n'
+            ret = 1
+            continue
+        bol, col = 1, 0
+        for c in data:
+            if c == 9:
+                if len(tablist) == 1:
+                    idx = 0
+                else:
+                    idx = 0
+                    while idx < len(tablist) and col >= tablist[idx]:
+                        idx += 1
+                stop = tablist[idx] if idx < len(tablist) else 1
+                if bol or 'i' not in flags:
+                    while True:
+                        col += 1
+                        out.append(32)
+                        if col % stop == 0:
+                            break
+                else:
+                    out.append(9)
+                    col = stop
+            elif c == 8:
+                bol = 0
+                if col:
+                    col -= 1
+                out.append(8)
+            elif c == 10:
+                bol = 1
+                col = 0
+                out.append(10)
+            else:
+                col += 1
+                if c != 32:
+                    bol = 0
+                out.append(c)
+    return bytes(out), err, ret
+
+
+def ref_unexpand(files, args):
+    flags, vals, operands = parse_opts(args, set('a'), set('t'))
+    aflag = 'a' in flags or 't' in vals
+    tl = vals.get('t')
+    tablist = [int(x) for x in (tl or '8').replace(',', ' ').split()]
+    out, err, ret = bytearray(), b'', 0
+
+    def span(last, col):
+        if len(tablist) == 1:
+            stop = tablist[0]
+            off = last % stop
+            if (col - last) + off >= stop and last < col:
+                last -= off
+            while last + stop <= col:
+                out.append(9)
+                last += stop
+            while last < col:
+                out.append(32)
+                last += 1
+        else:
+            i2 = 0
+            while i2 < len(tablist) and col >= tablist[i2]:
+                i2 += 1
+            j = 0
+            while j < len(tablist) and last >= tablist[j]:
+                j += 1
+            while j < i2:
+                out.append(9)
+                last = tablist[j]
+                j += 1
+            while last < col:
+                out.append(32)
+                last += 1
+
+    if not operands:
+        operands = ['-']
+    for name in operands:
+        data, bad = read_file(files, name)
+        if bad is not None:
+            err += b'unexpand: fopen ' + bad + b': <ENOENT>\n'
+            ret = 1
+            continue
+        last, col, bol = 0, 0, 1
+        for c in data:
+            if c == 32:
+                if not bol and not aflag:
+                    last += 1
+                col += 1
+            elif c == 9:
+                if len(tablist) == 1:
+                    stop = tablist[0]
+                    if not bol and not aflag:
+                        last += stop - col % stop
+                    col += stop - col % stop
+                else:
+                    i2 = 0
+                    while i2 < len(tablist) and col >= tablist[i2]:
+                        i2 += 1
+                    stop = tablist[i2] if i2 < len(tablist) else 1
+                    if not bol and not aflag:
+                        last = stop
+                    col = stop
+            elif c == 8:
+                if bol or aflag:
+                    span(last, col)
+                if col:
+                    col -= 1
+                last = col
+                bol = 0
+            elif c == 10:
+                if bol or aflag:
+                    span(last, col)
+                last = col = 0
+                bol = 1
+            else:
+                if bol or aflag:
+                    span(last, col)
+                col += 1
+                last = col
+                bol = 0
+            if (c != 32 and c != 9) or (not aflag and not bol):
+                out.append(c)
+        if last < col and (bol or aflag):
+            span(last, col)
+    return bytes(out), err, ret
+
+
+def ref_nl(files, args):
+    operands = []
+    startnum, incr, blines, width = 1, 1, 1, 6
+    pflag, nfmt = False, 'rn'
+    types = [ord('n'), ord('t'), ord('n')]
+    delim, sep = b'\\:', b'\t'
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a.startswith('-') and a != '-':
+            j = 1
+            while j < len(a):
+                ch = a[j]
+                if ch == 'p':
+                    pflag = True
+                    j += 1
+                    continue
+                if j + 1 < len(a):
+                    v = a[j + 1:]
+                else:
+                    i += 1
+                    v = args[i] if i < len(args) else None
+                if ch == 'd':
+                    d = v.encode()
+                    delim = d + b':' if len(d) == 1 else d
+                elif ch == 'f':
+                    types[0] = ord(v[0])
+                elif ch == 'h':
+                    types[2] = ord(v[0])
+                elif ch == 'b':
+                    types[1] = ord(v[0])
+                elif ch == 'i':
+                    incr = int(v)
+                elif ch == 'l':
+                    blines = int(v)
+                elif ch == 'n':
+                    nfmt = v
+                elif ch == 's':
+                    sep = v.encode()
+                elif ch == 'v':
+                    startnum = int(v)
+                elif ch == 'w':
+                    width = int(v)
+                else:
+                    raise AssertionError(a)
+                break
+            i += 1
+            continue
+        operands.append(a)
+        i += 1
+    name = operands[0] if operands else '-'
+    data, bad = read_file(files, name)
+    if bad is not None:
+        return b'', b'nl: fopen ' + bad + b': <ENOENT>\n', 1
+    out = bytearray()
+    number, bl, section = startnum, 1, 1
+    delimlen = len(delim)
+    for ln in split_lines(data):
+        donumber = False
+        oldsection = section
+        pos = 0
+        sectionchanged = False
+        newsection = section
+        while len(ln) - pos >= delimlen and ln[pos:pos + delimlen] == delim:
+            if not sectionchanged:
+                sectionchanged = True
+                newsection = 0
+            else:
+                newsection = (newsection + 1) % 3
+            pos += delimlen
+        if (len(ln) - pos) == 0 or ln[pos] == 10:
+            section = newsection
+        else:
+            sectionchanged = False
+        if sectionchanged:
+            if section >= oldsection and not pflag:
+                number = startnum
+            continue
+        t = types[section]
+        if t == ord('t'):
+            if ln[0] != 10:
+                donumber = True
+        elif t == ord('a'):
+            if ln[0] == 10 and bl < blines:
+                bl += 1
+            else:
+                donumber = True
+                bl = 1
+        if donumber:
+            if nfmt == 'ln':
+                num = ('%-*d' % (width, number)).encode()
+            elif nfmt == 'rz':
+                num = ('%0*d' % (width, number)).encode()
+            else:
+                num = ('%*d' % (width, number)).encode()
+            out += num + sep
+            number += incr
+        out += ln
+    return bytes(out), b'', 0
+
+
+# ----------------------------------------------------------------- cases ----
+
+TS = b'the quick brown fox jumps over the lazy dog. '
+
+
+def nl_cases():
+    return [
+        ({'f1': b'a\n\nb\n'}, ['nl', 'f1']),
+        ({'f1': b'a\n\nb\n'}, ['nl', '-ba', '-w4', 'f1']),
+        ({'f1': b'x\ny\nz\n'}, ['nl', '-nrz', '-v10', '-i5', '-s', ',', 'f1']),
+        ({'f1': b'x\ny\nz\n'}, ['nl', '-nln', '-w2', 'f1']),
+        ({'f1': b'a\n\n\n\nb\n'}, ['nl', '-ba', '-l2', 'f1']),
+        ({'f1': b'a\nb'}, ['nl', 'f1']),
+        ({'f1': b''}, ['nl', 'f1']),
+        ({'f1': b'a\n\\:\nb\n'}, ['nl', 'f1']),
+        ({'f1': b'a\n@@\nb\n@@@@\nc\n'}, ['nl', '-d', '@@', 'f1']),
+        ({'-': b'p\nq\n'}, ['nl', '-']),
+        ({'f1': b'a\nb\n'}, ['nl', 'missing']),
+        ({'f1': TS * 90}, ['nl', '-ba', 'f1']),
+        ({'f1': b'a\n\\:\n\\:\nb\n'}, ['nl', '-p', 'f1']),
+        ({'f1': b'\x80\n\x81\n'}, ['nl', 'f1']),
+        ({'f1': b'a\n\\:\nhdr\nb\n'}, ['nl', '-h', 'a', '-f', 'a', 'f1']),
+        ({'f1': b'a\nb\n'}, ['nl', 'missing']),
+        # A2-1782: maux text on disk (shell `cmd > file`) and literal CR.
+        ({'f1': mxenc(b'a\n\nb\n')}, ['nl', 'f1']),
+        ({'f1': mxenc(b'x\ny\nz\n')},
+         ['nl', '-nrz', '-v10', '-i5', '-s', ',', 'f1']),
+        ({'f1': mxenc(b'a\n\\:\nhdr\nb\n')},
+         ['nl', '-h', 'a', '-f', 'a', 'f1']),
+        ({'f1': b'a\rb\n'}, ['nl', 'f1']),
+    ]
+
+
+def expand_cases():
+    return [
+        ({'f1': b'a\tb\n'}, ['expand', 'f1']),
+        ({'f1': b'\tx\ty\n'}, ['expand', '-i', 'f1']),
+        ({'f1': b'a\tb\tc\n'}, ['expand', '-t', '4', 'f1']),
+        ({'f1': b'ab\tcd\tef\n'}, ['expand', '-t', '4,8,16', 'f1']),
+        ({'f1': b'a\tb\n'}, ['expand', '-t4,8', 'f1']),
+        ({'f1': b''}, ['expand', 'f1']),
+        ({'f1': b'a\tb'}, ['expand', 'f1']),
+        ({'f1': b'a\bb\tc\n'}, ['expand', 'f1']),
+        ({'f1': b'\x80\t\x81\n'}, ['expand', 'f1']),
+        ({'f1': b'a\tb\n', 'f2': b'c\td\n'}, ['expand', 'f1', 'f2']),
+        ({'-': b'x\ty\n'}, ['expand', '-']),
+        ({'f1': b'a\tb\n'}, ['expand', 'missing', 'f1']),
+        ({'f1': b'ab cd ef gh\n' * 400}, ['expand', '-t', '4', 'f1']),
+        ({'f1': b'a\tb\n'}, ['expand', '-t', '1', 'f1']),
+        ({'f1': b'12345678\tab\n'}, ['expand', 'f1']),
+        ({'f1': (b'a\tb\n') * 1000}, ['expand', 'f1']),
+        # A2-1782: maux text on disk and a literal CR line ending.
+        ({'f1': mxenc(b'a\tb\n')}, ['expand', 'f1']),
+        ({'f1': mxenc(b'ab\tcd\tef\n')}, ['expand', '-t', '4,8,16', 'f1']),
+        ({'f1': mxenc(b'\tx\ty\n')}, ['expand', '-i', 'f1']),
+        ({'f1': b'x\ry\n'}, ['expand', '-t', '4', 'f1']),
+    ]
+
+
+def unexpand_cases():
+    return [
+        ({'f1': b'        x\n'}, ['unexpand', 'f1']),
+        ({'f1': b'a        b\n'}, ['unexpand', 'f1']),
+        ({'f1': b'a        b\n'}, ['unexpand', '-a', 'f1']),
+        ({'f1': b'        x\n'}, ['unexpand', '-t', '4', 'f1']),
+        ({'f1': b'    a        b\n'}, ['unexpand', '-t', '4,8', 'f1']),
+        ({'f1': b'\t\tx\ny\n'}, ['unexpand', 'f1']),
+        ({'f1': b'abc\b    x\n'}, ['unexpand', '-a', 'f1']),
+        ({'f1': b''}, ['unexpand', 'f1']),
+        ({'f1': b'        tail'}, ['unexpand', 'f1']),
+        ({'-': b'    s\n'}, ['unexpand', '-']),
+        ({'f1': b'    a\n', 'f2': b'        b\n'}, ['unexpand', 'f1', 'f2']),
+        ({'f1': b'    a\n'}, ['unexpand', 'missing', 'f1']),
+        ({'f1': b'    word   more    text\n' * 150}, ['unexpand', '-a', 'f1']),
+        ({'f1': b'\x80    x\n'}, ['unexpand', '-a', 'f1']),
+        ({'f1': b'a  \n'}, ['unexpand', 'f1']),
+        ({'f1': b'        \n'}, ['unexpand', '-a', 'f1']),
+        ({'f1': (b'   x        y\n') * 300}, ['unexpand', 'f1']),
+        # A2-1782: maux text on disk (the A2-1772 round-trip fixtures).
+        ({'f1': mxenc(b'        x\nplain\n')}, ['unexpand', 'f1']),
+        ({'f1': mxenc(b'a        b\n')}, ['unexpand', '-a', 'f1']),
+        ({'f1': mxenc(b'    a        b\n')}, ['unexpand', '-t', '4,8', 'f1']),
+    ]
+
+
+TOOLS = {
+    'nl': (nl_cases, ref_nl),
+    'expand': (expand_cases, ref_expand),
+    'unexpand': (unexpand_cases, ref_unexpand),
+}
+
+def norm(b):
+    return b.replace(b'No such file or directory', b'<ENOENT>')
+
+
+# ----------------------------------------------------------------- guest ----
+
+
+def symbols(elf):
+    text = subprocess.check_output([NM, str(elf)], text=True)
+    return {k: int(v, 16) for v, k in re.findall(r'^(\w+) \w (\w+)$', text,
+                                                 re.M)}
+
+
+def c_array(name, data):
+    body = ','.join(str(x) for x in data)
+    return f'static const unsigned char {name}[] = {{{body}}};\n'
+
+
+def build_guest(tool, source_text, cases, tmp, tag, o1, o2):
+    nc = len(cases)
+    decls, bind = [], []
+    for ci, (files, argv) in enumerate(cases):
+        for slot, name in enumerate(('f1', 'f2', '-')):
+            if name in files and files[name] is not None:
+                var = f'g_fx{ci}_{slot}'
+                decls.append(c_array(var, files[name]))
+                bind.append(f'    g_tab[{ci}][{slot}] = {var}; '
+                            f'g_tlen[{ci}][{slot}] = sizeof {var};')
+            else:
+                bind.append(f'    g_tab[{ci}][{slot}] = 0; '
+                            f'g_tlen[{ci}][{slot}] = 0;')
+    args_init = []
+    for ci, (files, argv) in enumerate(cases):
+        args_init.append(f'    g_argc[{ci}] = {len(argv)};')
+        for ai, a in enumerate(argv):
+            args_init.append(f'    g_argv[{ci}][{ai}] = (char *)"{a}";')
+        args_init.append(f'    g_argv[{ci}][{len(argv)}] = 0;')
+    body = f'''/* generated A2-1759 differential driver for {tool} */
+#define main {tool}_prod_main
+{source_text}
+#undef main
+#include <errno.h>
+#include <string.h>
+#include <unistd.h>
+
+#define NC {nc}
+typedef struct {{ const unsigned char *p; unsigned n; }} FX;
+static FX g_fx[3];
+static const unsigned char *g_tab[NC][3];
+static unsigned g_tlen[NC][3];
+static unsigned g_off[3];
+static unsigned char g_out1[{o1}], g_out2[{o2}];
+static unsigned long g_l1, g_l2;
+static volatile unsigned short g_cl1[NC], g_cl2[NC], g_cret[NC];
+static char *g_argv[NC][7];
+static int g_argc[NC];
+
+{''.join(decls)}
+static void g_init_fx(void)
+{{
+{chr(10).join(bind)}
+}}
+
+static void g_init_args(void)
+{{
+{chr(10).join(args_init)}
+}}
+
+ssize_t read(int fd, void *p, size_t n)
+{{
+    int idx = (fd == 0) ? 2 : (fd == 3) ? 0 : (fd == 4) ? 1 : -1;
+    unsigned char *q = (unsigned char *)p;
+    unsigned i;
+
+    if (idx < 0 || !g_fx[idx].p)
+        return 0;
+    if (g_off[idx] >= g_fx[idx].n)
+        return 0;
+    if (n > g_fx[idx].n - g_off[idx])
+        n = g_fx[idx].n - g_off[idx];
+    for (i = 0; i < n; ++i)
+        q[i] = g_fx[idx].p[g_off[idx] + i];
+    g_off[idx] += n;
+    return (ssize_t)n;
+}}
+
+ssize_t write(int fd, const void *p, size_t n)
+{{
+    const unsigned char *q = (const unsigned char *)p;
+    unsigned char *dst = (fd == 1) ? g_out1 : g_out2;
+    unsigned long *len = (fd == 1) ? &g_l1 : &g_l2;
+    size_t i;
+
+    for (i = 0; i < n; ++i) {{
+        if (*len < ((fd == 1) ? sizeof g_out1 : sizeof g_out2))
+            dst[*len] = q[i];
+        ++*len;
+    }}
+    return (ssize_t)n;
+}}
+
+int open(const char *path, int flags, ...)
+{{
+    (void)flags;
+    if (!strcmp(path, "missing")) {{
+        errno = ENOENT;
+        return -1;
+    }}
+    if (path[1] == '2')
+        return 4;
+    return 3;
+}}
+
+int close(int fd) {{ (void)fd; return 0; }}
+
+int main(void)
+{{
+    unsigned c;
+
+    g_init_fx();
+    g_init_args();
+    for (c = 0; c < NC; ++c) {{
+        unsigned long s1 = g_l1, s2 = g_l2;
+        int rc;
+
+        g_off[0] = g_off[1] = g_off[2] = 0;
+        g_fx[0].p = g_tab[c][0];
+        g_fx[0].n = g_tlen[c][0];
+        g_fx[1].p = g_tab[c][1];
+        g_fx[1].n = g_tlen[c][1];
+        g_fx[2].p = g_tab[c][2];
+        g_fx[2].n = g_tlen[c][2];
+        rc = {tool}_prod_main(g_argc[c], g_argv[c]);
+        g_cl1[c] = (unsigned short)(g_l1 - s1);
+        g_cl2[c] = (unsigned short)(g_l2 - s2);
+        g_cret[c] = (unsigned short)rc;
+    }}
+    __asm__ volatile("jmp $0780");
+    return 0;
+}}
+'''
+    src = tmp / f'{tag}.c'
+    src.write_text(body)
+    out = tmp / f'{tag}.bin'
+    r = subprocess.run([CLANG, '-Oz', '-I', 'apps/maux',
+                        '-Wl,--allow-multiple-definition',
+                        '-o', str(out), str(src)],
+                       cwd=ROOT, capture_output=True, text=True)
+    if r.returncode != 0:
+        sys.exit(f'{tag}: build failed\n{r.stdout}\n{r.stderr}')
+    return out
+
+
+def run_guest(binary, sizes):
+    sym = symbols(str(binary) + '.elf')
+    args = []
+    for name in ('g_out1', 'g_out2', 'g_cl1', 'g_cl2', 'g_cret'):
+        args += ['--dump', f'main:0x{sym[name]:04X}:{sizes[name]}']
+    out = subprocess.check_output([str(EMU), '--load', f'main:0x800:{binary}',
+                                   '--pc', '0x800', '--halt-pc', '0x780',
+                                   '--max-cycles', '200000000'] + args,
+                                  text=True)
+    m = re.search(r'HALT=HALT_PC cycles=(\d+)', out)
+    if not m:
+        sys.exit(f'did not halt\n{out}')
+    vals = []
+    for name in ('g_out1', 'g_out2', 'g_cl1', 'g_cl2', 'g_cret'):
+        raw = re.search(rf'main:\$%04X: ([0-9a-fA-F ]+)' % sym[name], out)
+        vals.append(bytes.fromhex(raw.group(1).replace(' ', '')))
+    return vals
+
+
+def check(fail, label, got, want):
+    if got != want:
+        fail.append(f'{label}: got {got[:120]!r} want {want[:120]!r}')
+
+
+def main():
+    rounds = 2
+    if '--rounds' in sys.argv:
+        rounds = int(sys.argv[sys.argv.index('--rounds') + 1])
+    keep = '--keep' in sys.argv
+    tmp = ROOT / 'build/a21764-diff'
+    if tmp.exists():
+        shutil.rmtree(tmp)
+    tmp.mkdir(parents=True)
+    failures = []
+    checks = 0
+    for rnd in range(rounds):
+        for tool, (case_fn, ref) in TOOLS.items():
+            cases = case_fn()
+            refs = [ref(decode_files(files), argv[1:])
+                    for files, argv in cases]
+            # --- host: production source as a real process ---
+            exe = tmp / f'{tool}-host'
+            subprocess.check_call(['cc', '-std=c99', '-O2', '-Wall', '-Wextra',
+                                   '-o', str(exe), f'apps/maux/{tool}.c'],
+                                  cwd=ROOT)
+            for ci, (files, argv) in enumerate(cases):
+                d = tmp / f'host-{tool}-{ci}'
+                d.mkdir(exist_ok=True)
+                for name, data in files.items():
+                    if name != '-' and data is not None:
+                        (d / name).write_bytes(data)
+                p = subprocess.run([str(exe)] + argv[1:], cwd=d,
+                                   input=files.get('-', b''),
+                                   capture_output=True)
+                eo, ee, erc = refs[ci]
+                checks += 1
+                check(failures, f'r{rnd} {tool} host case {ci} out',
+                      norm(p.stdout), norm(eo))
+                check(failures, f'r{rnd} {tool} host case {ci} err',
+                      norm(p.stderr), norm(ee))
+                if p.returncode != erc:
+                    failures.append(f'r{rnd} {tool} host case {ci}: rc '
+                                    f'{p.returncode} != {erc}')
+            # --- guest: base and new sources under a2emu65 ---
+            # A2-1782: the driver accumulates a run's stdout in g_out1 while
+            # the tool's own buffers share the same small heap, so chunk the
+            # cases and keep every driver's output buffer under ~8 KiB (a
+            # ~10 KiB buffer starved comm's realloc mid-run).
+            chunks, cur, cur_sum = [], [], 0
+            for ci in range(len(cases)):
+                sz = len(refs[ci][0])
+                if cur and cur_sum + sz > 8192:
+                    chunks.append(cur)
+                    cur, cur_sum = [], 0
+                cur.append(ci)
+                cur_sum += sz
+            if cur:
+                chunks.append(cur)
+            for chunk in chunks:
+                ccases = [cases[ci] for ci in chunk]
+                cref = [refs[ci] for ci in chunk]
+                o1 = min(32768, max(4096,
+                                    sum(len(eo) for eo, _, _ in cref) + 512))
+                o2 = min(4096, max(256,
+                                   max(len(ee) for _, ee, _ in cref) + 64))
+                for variant in ('base', 'new'):
+                    if variant == 'base':
+                        src_text = subprocess.check_output(
+                            ['git', 'show', f'{BASE}:apps/maux/{tool}.c'],
+                            cwd=ROOT, text=True)
+                    else:
+                        src_text = (ROOT / f'apps/maux/{tool}.c').read_text()
+                    gbin = build_guest(tool, src_text, ccases, tmp,
+                                       f'{tool}-{variant}-c{chunk[0]}', o1, o2)
+                    vals = run_guest(gbin, {'g_out1': o1, 'g_out2': o2,
+                                            'g_cl1': MAXC * 2,
+                                            'g_cl2': MAXC * 2,
+                                            'g_cret': MAXC * 2})
+                    go1, go2, cl1, cl2, cret = vals
+                    s1 = s2 = 0
+                    for k, ci in enumerate(chunk):
+                        files, argv = cases[ci]
+                        eo, ee, erc = cref[k]
+                        l1 = int.from_bytes(cl1[2 * k:2 * k + 2], 'little')
+                        l2 = int.from_bytes(cl2[2 * k:2 * k + 2], 'little')
+                        rc = int.from_bytes(cret[2 * k:2 * k + 2], 'little')
+                        g1 = go1[s1:s1 + l1]
+                        g2 = go2[s2:s2 + l2]
+                        s1 += l1
+                        s2 += l2
+                        if variant == 'base' and not base_stable(files):
+                            continue  # pre-fix base does not decode maux
+                        checks += 1
+                        check(failures,
+                              f'r{rnd} {tool} {variant} case {ci} out',
+                              norm(g1), norm(eo))
+                        check(failures,
+                              f'r{rnd} {tool} {variant} case {ci} err',
+                              norm(g2), norm(ee))
+                        if rc != erc:
+                            failures.append(
+                                f'r{rnd} {tool} {variant} case {ci}: '
+                                f'rc {rc} != {erc}')
+    if not keep:
+        shutil.rmtree(tmp, ignore_errors=True)
+    print(f'test-a21764-text-tools: {checks} checks, '
+          f'{len(failures)} failures (rounds={rounds})')
+    for f in failures[:12]:
+        print('  FAIL', f)
+    return 1 if failures else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

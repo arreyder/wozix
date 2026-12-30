@@ -1,0 +1,132 @@
+From 8ce576506b07500c36eee2b181c4f7b052325b8a Mon Sep 17 00:00:00 2001
+From: apple2-lab <apple2-lab@wozix.invalid>
+Date: Tue, 15 Dec 2026 16:51:27 -0600
+Subject: [PATCH] A2-1198 P2.3 per-pid FD bitmap for PRC_FND_FR_FD
+
+K_FD_BMAP (49B flat, bit fd per pid): maintained only by
+PRC_SET_FDOBJ (single runtime FDOBJ writer) with an 8-entry mask
+table, zeroed by SCH_CREATE beside the FD_COLS zeroing.
+PRC_FND_FR_FD reads bits 3..7 instead of probing PRC_GET_FDOBJ
+per slot (~92 cyc/probe): 121.8/305.8/489.8/526.8 ->
+66.8/112.8/158.8/194.8 cyc/call in a2emu65 on the real binary.
+ERR_INVAL none-free tail preserved.
+---
+ src/kernel/procfd.s | 52 +++++++++++++++++++++++++++++++++++++--------
+ src/kernel/sched.s  | 14 ++++++++++++
+ 2 files changed, 57 insertions(+), 9 deletions(-)
+
+diff --git a/src/kernel/procfd.s b/src/kernel/procfd.s
+index d40a82a..5462b4c 100644
+--- a/src/kernel/procfd.s
++++ b/src/kernel/procfd.s
+@@ -423,6 +423,8 @@ PRC_GET_FDOBJ
+             lda   K_PCB_SCRATCH
+             rts
+ 
++K_FD_MASK   DB    1,2,4,8,16,32,64,128         ;A2-1198
++
+ PRC_SET_FDOBJ
+             phx
+             jsr   FD_COL_INDEX
+@@ -433,6 +435,28 @@ PRC_SET_FDOBJ
+             bra   :done
+ :lo         sta   FD_COLS,x
+ :done       sta   RAMWRTMAIN
++            lda   P_FD
++            cmp   #8
++            bcs   :bmdone
++            tay
++            lda   K_FD_MASK,y
++            ldy   P_TMP2
++            beq   :bmclr
++            pha
++            lda   P_PID
++            tax
++            pla
++            ora   K_FD_BMAP,x
++            sta   K_FD_BMAP,x
++            bra   :bmdone
++:bmclr      eor   #$FF
++            pha
++            lda   P_PID
++            tax
++            pla
++            and   K_FD_BMAP,x
++            sta   K_FD_BMAP,x
++:bmdone     lda   P_TMP2
+             plx
+             ora   #0
+             clc
+@@ -454,18 +478,28 @@ PRC_CUR_FDOBJ
+             jmp   PRC_FAIL_S
+ 
+ PRC_FND_FR_FD
+-            lda   #3
+-            sta   P_FD
+-:loop       lda   P_FD
+-            cmp   #8
+-            beq   :none
+             lda   K_CURPID
+             sta   P_PID
+-            jsr   PRC_GET_FDOBJ
+-            beq   :found
++            tax
++            lda   K_FD_BMAP,x
++            lsr   a
++            lsr   a
++            lsr   a
++            pha
++            lda   #3
++            sta   P_FD
++:loop       pla
++            lsr   a
++            pha
++            bcc   :found
+             inc   P_FD
+-            bra   :loop
+-:found      lda   P_FD
++            lda   P_FD
++            cmp   #8
++            bne   :loop
++            pla
++            bra   :none
++:found      pla
++            lda   P_FD
+             clc
+             rts
+ :none       lda   #ERR_INVAL
+diff --git a/src/kernel/sched.s b/src/kernel/sched.s
+index c0c2f2b..63a9e93 100644
+--- a/src/kernel/sched.s
++++ b/src/kernel/sched.s
+@@ -120,6 +120,19 @@ K_PAR_NCHILD ds PCB_COUNT+1 ;A2-1184 P2.3: per pid, a saturating
+                              ;reparent, pid reuse) only costs the
+                              ;scan that recounts it to exact.
+                              ;Zeroed by SCH_INIT.
++K_FD_BMAP   ds PCB_COUNT+1  ;A2-1198 P2.3: per pid, bit fd (0-7) =
++                             ;FDOBJ slot occupied. Main RAM, FLAT,
++                             ;straight-indexed by pid. Maintained
++                             ;ONLY by PRC_SET_FDOBJ (the single
++                             ;runtime FDOBJ writer: open/close/
++                             ;dup/fork-dup/spawn-defaults all
++                             ;funnel through it) and zeroed by
++                             ;SCH_CREATE beside the FD_COLS zeroing
++                             ;(pid birth, incl. reuse). PRC_FND_FR_FD
++                             ;reads it instead of probing each
++                             ;slot through PRC_GET_FDOBJ (~92 cyc
++                             ;per probe). Invariant: bit set iff
++                             ;FDOBJ[pid][fd] != 0 for fd < 8.
+ K_STATE_SHD ds PCB_COUNT+1   ;A2-1059 P3.2: per pid, the last
+                              ;PCB_STATE written for it. The
+                              ;SCH_SWITCH pop filter reads THIS
+@@ -582,6 +595,7 @@ SCH_CREATE
+             sta   FD_COLS+$1C0,x
+             sta   RAMWRTMAIN                   ;A=0 here,
+                                                ;irrelevant
++            stz   K_FD_BMAP,x                     ;A2-1198: no fds
+ *-- zero the pid's SIG_TBL row (SIGNALS.md). After PCB writes.
+             lda   K_SW_INPID
+             jsr   PRC_SIG_ZRO
+-- 
+2.53.0
+

@@ -1,0 +1,12 @@
+# Target machine + Super Serial Card whose RS-232 port is a null modem on a
+# TCP socket: MAME connects to 127.0.0.1:@PORT@ (start the host listener,
+# e.g. `a2mon -listen 127.0.0.1:PORT`, first). Run with emu-run.sh -N host.
+# SSC card ROM is the zero placeholder from build/romtest until 341-0065-a is
+# dumped; A2MON drives the 6551 directly and never uses the card firmware.
+-aux rw3
+-sl2 ssc
+-sl2:ssc:rs232 null_modem
+-bitb socket.127.0.0.1:@PORT@
+-sl4 mockingboard
+-sl6 ""
+-sl7 a2sd

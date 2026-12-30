@@ -1,0 +1,100 @@
+/* lsblk -- what volumes the maux block devices carry (A2-648).
+ *
+ *   lsblk            probe /dev/sNdM for N=1..7, M=1..2
+ *   lsblk <path>     classify one file or device
+ *
+ * SYS_DEVLIST enumerates the kernel's synthetic devices. Probing reads the
+ * first three blocks through the regular /dev/sNdM interface. */
+#include <errno.h>
+#include <fcntl.h>
+#include <kstat.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+
+#include "tinyfmt.h"
+
+#include "lsblk_core.h"
+
+#define PROBE_MAX (3 * 512)
+
+static void report(const char *what, const uint8_t *b, int n)
+{
+    struct lsblk_info info;
+    char size[24];
+
+    if (n < 1026) {
+        tf_lstr(1, what, 14);
+        tf_puts(1, " unreadable (");
+        tf_puts(1, n < 0 ? strerror(errno) : "short read");
+        tf_puts(1, ")");
+        tf_nl(1);
+        return;
+    }
+    if (!lsblk_classify(b, (unsigned)n, &info)) {
+        tf_lstr(1, what, 14);
+        tf_puts(1, " unknown format (");
+        tf_i32(1, n);
+        tf_puts(1, " bytes readable)");
+        tf_nl(1);
+        return;
+    }
+    lsblk_size(size, sizeof size, info.blocks);
+    tf_lstr(1, what, 14);
+    tf_putc(1, ' ');
+    tf_puts(1, info.kind == LSBK_MINIX ? "Minix v2" : "ProDOS");
+    tf_puts(1, "  ");
+    tf_puts(1, info.name[0] ? info.name : "(no label)");
+    tf_puts(1, "  ");
+    tf_puts(1, size);
+    tf_puts(1, "  ");
+    tf_u32(1, info.blocks);
+    tf_puts(1, " blocks (512 B)");
+    tf_nl(1);
+}
+
+static int probe_one(const char *path)
+{
+    uint8_t b[PROBE_MAX];
+    int fd = open(path, O_RDONLY), n = -1;
+
+    if (fd >= 0) {
+        int saved;
+        n = (int)read(fd, b, sizeof b);
+        saved = errno;
+        close(fd);
+        errno = saved;
+    }
+    report(path, b, n);
+    return fd >= 0 && n > 0;
+}
+
+int main(int argc, char *argv[])
+{
+    int found = 0;
+
+    if (argc == 2)
+        return probe_one(argv[1]) ? 0 : 1;
+    if (argc > 2) {
+        tf_puts(2, "usage: lsblk [path]\n");
+        return 2;
+    }
+    {
+        unsigned char units[16];
+        int i, n = maux_devlist(units, sizeof units);
+        if (n < 0) {
+            tf_puts(2, "lsblk: "); tf_puts(2, strerror(errno)); tf_nl(2);
+            return 1;
+        }
+        for (i = 0; i < n; ++i) {
+            char path[] = "/dev/s0d1";
+            if (!(units[i] & 0x70))
+                continue;
+            path[6] += (units[i] >> 4) & 7;
+            path[8] += units[i] >> 7;
+            if (probe_one(path))
+                ++found;
+        }
+    }
+    return found > 0 ? 0 : 1;
+}

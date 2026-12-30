@@ -1,0 +1,71 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wozix-maintainer <maintainer@wozix.invalid>
+Date: Fri, 11 Dec 2026 12:05:32 -0600
+Subject: [PATCH] A2-885: direct boot: a killed process closes its pipes at
+ once
+
+A process ended by ^C or kill left its pipe ends open until its parent reaped
+it, but a parent reading the pipe waits for EOF before it waits for the child:
+a shell running x=$(sleep 99) hung on ^C. The pipe ends close with the
+death now (voluntary exits already close every fd); files wait for the reap,
+as closing one is an MLI call.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ src/kernel/procspawn2.s | 36 ++++++++++++++++++++++++++++++++++++
+ 1 file changed, 36 insertions(+)
+
+diff --git a/src/kernel/procspawn2.s b/src/kernel/procspawn2.s
+index 58a6848..f00d04b 100644
+--- a/src/kernel/procspawn2.s
++++ b/src/kernel/procspawn2.s
+@@ -486,6 +486,9 @@ PRC_DIE
+             jsr   PRC_ZOMB
+             pla
+             pha
++            jsr   PRC_PIPES_SHUT         ;A2-885
++            pla
++            pha
+             jsr   PRC_TMD_RST
+             pla
+             jmp   PRC_ALT_RST
+@@ -518,6 +521,39 @@ PRC_DIE
+ * refused: init respawns it. (PRC_KILL refused it from
+ * 2026-09-14, before init existed; RULINGS-1 lifted that.)
+ *---------------------------------------------------------------
++*---------------------------------------------------------------
++* PRC_PIPES_SHUT -- A = pid: close the pipe ends of a process
++* that was KILLED, now rather than at its reap (A2-885). A
++* parent reading a pipe waits for EOF before it ever waits for
++* the child, so a killed writer's open end hung it for good (a
++* shell's $(sleep 99) on ^C). A voluntary exit already closes
++* every fd (PRC_EXIT -> PCLS_ALL_FDS). Files stay open until the
++* reap: closing one is an MLI call, which a tick may not make.
++* Clobbers A, X, Y, P_PID, P_FD, P_OBJ, P_TMP2, K_PCB_*.
++*---------------------------------------------------------------
++PRC_PIPES_SHUT
++            sta   P_PID
++            stz   P_FD
++:fd         jsr   PRC_GET_FDOBJ
++            beq   :nx                    ;closed
++            cmp   #FD_DEV_BASE
++            bcs   :nx                    ;a device: no object
++            sta   P_OBJ
++            tax
++            lda   OFT_TYPE,x
++            cmp   #OFT_PIPE_R
++            beq   :pipe
++            cmp   #OFT_PIPE_W
++            bne   :nx
++:pipe       jsr   PRC_DEC_OBJ
++            stz   P_TMP2
++            jsr   PRC_SET_FDOBJ
++:nx         inc   P_FD
++            lda   P_FD
++            cmp   #8
++            bne   :fd
++            rts
++
+ PRC_BRK_TRAP
+             lda   K_CURPID
+             sta   P_PID

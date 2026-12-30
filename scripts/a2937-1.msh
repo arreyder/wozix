@@ -1,0 +1,45 @@
+# A2-937 part 1: the unified Direct Minix workstation card, core smoke.
+# Staged at /root/a2937-1.msh and run as `msh /root/a2937-1.msh`.
+# Kept well under 2 KiB: msh slurps the whole script into its ~9.8 KiB heap,
+# so a bigger file dies with `msh: oom` before its first echo (A2-925: 2874 B).
+# Every marker is an `echo` of its own line, so it can never match the typed
+# command text (an unanchored marker once stopped a run on the echo, A2-905).
+echo A2937-BOOT-OK
+echo S01
+uname -a
+echo S02
+lsslot
+echo S03
+lsblk
+echo S04
+free
+echo S05
+df /
+echo S06
+vmstat
+echo S07
+iostat
+echo S08
+uptime
+echo S09
+echo BIN=$(lsx -l /bin | wc -l)
+echo S10
+dmesg | grep Driver
+echo S11
+echo PIPE=$(echo alpha beta gamma | tr ' ' '\n' | wc -l)
+echo S12
+echo ARITH=$((6 * 7))
+echo S13
+date
+echo S14
+settime 2026-12-12 20:00:00
+date
+echo S15
+date > /root/a2937-clock
+ls -l /root/a2937-clock
+echo S16
+echo A2937-TMP-OK > /tmp/a2937.txt
+cat /tmp/a2937.txt
+rm /tmp/a2937.txt
+echo TMPLEFT=$(ls /tmp | wc -l)
+echo A2937-PART1-DONE

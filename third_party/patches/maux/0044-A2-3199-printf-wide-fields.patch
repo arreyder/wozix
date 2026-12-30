@@ -1,0 +1,583 @@
+From 9452a36e4325ddd712d1eb57777913ae11c91c81 Mon Sep 17 00:00:00 2001
+From: apple2-lab <apple2-lab@wozix.invalid>
+Date: Mon, 21 Dec 2026 19:12:39 -0600
+Subject: [PATCH] A2-3199: printf 16-bit width/precision and %s length
+
+Native maux printf stored PF_WIDTH, PF_PREC and PF_SLEN in one-byte
+cells, so %300s, %.300s, %300d and any %s argument over 255 bytes
+silently wrapped mod 256 (a 256-byte %s printed as empty, 600 bytes
+printed 88).  Widen width/precision/%s length to 16-bit, add a
+16-bit PF_EMITW repeat emitter, and saturate huge width/precision
+parses at 65535 instead of wrapping.  The <=255-byte %s path keeps
+the original indexed loop; measured cycle delta on normal fields is
+under 6% (worst 5.6% on %d-%04x-%o, 1.9% on %s\n, 0.1% on literal).
+
+Also reset the upper bytes in PF_DOCONV's per-directive stz sweep.
+---
+ src/bin/printf.s    |  20 ++++---
+ src/bin/printfcnv.s |  82 ++++++++++++++++++++++-----
+ src/bin/printffmt.s |  85 +++++++++++++++++++++-------
+ src/bin/printfnum.s | 133 +++++++++++++++++++++++++++++++++++---------
+ 4 files changed, 253 insertions(+), 67 deletions(-)
+
+diff --git a/src/bin/printf.s b/src/bin/printf.s
+index be29be0..402d991 100644
+--- a/src/bin/printf.s
++++ b/src/bin/printf.s
+@@ -341,8 +341,8 @@ PF_MAG      ds    2
+ PF_HEXUP    ds    1
+ PF_CCHAR    ds    1
+ PF_CLEN     ds    1
+-PF_SLEN     ds    1
+-PF_ECNT     ds    1
++PF_SLEN     ds    2              ;16-bit %s length (A2-3199)
++PF_ECNT     ds    2              ;16-bit PF_EMITW count
+ PF_ECHAR    ds    1
+ PF_BADP     ds    2
+ PF_B0       ds    1
+@@ -365,9 +365,9 @@ PF_FLPLUS   ds    1
+ PF_FLSPC    ds    1
+ PF_FLHASH   ds    1
+ PF_FLZERO   ds    1
+-PF_WIDTH    ds    1
++PF_WIDTH    ds    2              ;16-bit width (A2-3199)
+ PF_HASPREC  ds    1
+-PF_PREC     ds    1
++PF_PREC     ds    2              ;16-bit precision (A2-3199)
+ PF_CONVCH   ds    1
+ 
+ PF_NUMVAL   ds    2
+@@ -380,11 +380,15 @@ PF_SIGNCH   ds    1
+ PF_PFXLEN   ds    1
+ PF_PFXBUF   ds    2
+ PF_DIGLEN   ds    1
+-PF_ZCOUNT   ds    1
+-PF_INNERLEN ds    1
+-PF_WPADZ    ds    1
+-PF_WPADS    ds    1
++PF_ZCOUNT   ds    2              ;16-bit zero-fill count
++PF_INNERLEN ds    2              ;16-bit inner field length
++PF_WPADZ    ds    2              ;16-bit zero-fill pad
++PF_WPADS    ds    2              ;16-bit space pad
+ PF_TMP2     ds    1
++PF_WCNT     ds    2              ;16-bit emit/pad count
++PF_SCNT     ds    2              ;16-bit %s byte counter
++PF_WT0      ds    2              ;16-bit width/prec parse temp
++PF_WT1      ds    2              ;16-bit width/prec parse temp
+ 
+ DIGBUF      ds    7              ;up to 6 octal digits + NUL
+ 
+diff --git a/src/bin/printfcnv.s b/src/bin/printfcnv.s
+index b41ca0a..ec62a04 100644
+--- a/src/bin/printfcnv.s
++++ b/src/bin/printfcnv.s
+@@ -119,76 +119,130 @@ PF_DO_C     jsr   CONSUME_ARG
+             sta   PF_CLEN
+             bra   :cwd
+ :cem        stz   PF_CLEN
+-:cwd        stz   PF_TMP2
++:cwd        stz   PF_WCNT
++            stz   PF_WCNT+1
++            lda   PF_WIDTH+1
++            bne   :cset
+             lda   PF_WIDTH
+             cmp   PF_CLEN
+             bcc   :cwn
+             beq   :cwn
+-            sec
++:cset       sec
+             lda   PF_WIDTH
+             sbc   PF_CLEN
+-            sta   PF_TMP2
++            sta   PF_WCNT
++            lda   PF_WIDTH+1
++            sbc   #0
++            sta   PF_WCNT+1
+ :cwn        lda   PF_FLNEG
+             bne   :csl
+-            ldx   PF_TMP2
++            lda   PF_WCNT
++            ora   PF_WCNT+1
+             beq   :csl
+             lda   #$A0
+-            jsr   PF_EMITN
++            jsr   PF_EMITW
+ :csl        lda   PF_CLEN
+             beq   :csc
+             lda   PF_CCHAR
+             jsr   PF_EMIT1
+ :csc        lda   PF_FLNEG
+             beq   :cdn
+-            ldx   PF_TMP2
++            lda   PF_WCNT
++            ora   PF_WCNT+1
+             beq   :cdn
+             lda   #$A0
+-            jsr   PF_EMITN
++            jsr   PF_EMITW
+ :cdn        rts
+ 
+ *---------------------------------------------------------------
+ * PF_DO_S -- %s: the argument string, truncated to PRECISION
+ * characters if given, width-padded. A counted byte-by-byte
+ * PUTC (not PUTS -- precision may cut it short of the NUL).
++* Length/width/precision are 16-bit (A2-3199): a >255-byte %s
++* argument or a >255 width/precision no longer wraps mod 256.
++* The <=255-byte path keeps the original indexed loop.
+ *---------------------------------------------------------------
+ PF_DO_S     jsr   CONSUME_ARG
+             jsr   STRLEN
+             sta   PF_SLEN
++            stx   PF_SLEN+1
+             lda   PF_HASPREC
+             beq   :sng
++            lda   PF_PREC+1
++            cmp   PF_SLEN+1
++            bcc   :strunc
++            bne   :sng
+             lda   PF_PREC
+             cmp   PF_SLEN
+             bcs   :sng
++:strunc     lda   PF_PREC
+             sta   PF_SLEN
+-:sng        stz   PF_TMP2
++            lda   PF_PREC+1
++            sta   PF_SLEN+1
++:sng        stz   PF_WCNT
++            stz   PF_WCNT+1
++            lda   PF_WIDTH+1
++            cmp   PF_SLEN+1
++            bcc   :swd
++            bne   :swcalc
+             lda   PF_WIDTH
+             cmp   PF_SLEN
+             bcc   :swd
+             beq   :swd
+-            sec
++:swcalc     sec
+             lda   PF_WIDTH
+             sbc   PF_SLEN
+-            sta   PF_TMP2
++            sta   PF_WCNT
++            lda   PF_WIDTH+1
++            sbc   PF_SLEN+1
++            sta   PF_WCNT+1
+ :swd        lda   PF_FLNEG
+             bne   :ssl
+-            ldx   PF_TMP2
++            lda   PF_WCNT
++            ora   PF_WCNT+1
+             beq   :ssl
+             lda   #$A0
+-            jsr   PF_EMITN
++            jsr   PF_EMITW
+ :ssl        lda   PF_SLEN
++            ora   PF_SLEN+1
+             beq   :ssn
++            lda   PF_SLEN+1
++            bne   :slong
+             ldy   #0
+ :slp        lda   (PTR0),y
+             jsr   PF_EMIT1
+             iny
+             cpy   PF_SLEN
+             bne   :slp
++            bra   :ssn
++:slong      lda   PTR0
++            sta   PTR1
++            lda   PTR0+1
++            sta   PTR1+1
++            lda   PF_SLEN
++            sta   PF_SCNT
++            lda   PF_SLEN+1
++            sta   PF_SCNT+1
++:slp2       ldy   #0
++            lda   (PTR1),y
++            jsr   PF_EMIT1
++            inc   PTR1
++            bne   :sinc
++            inc   PTR1+1
++:sinc       lda   PF_SCNT
++            bne   :sdecl
++            dec   PF_SCNT+1
++:sdecl      dec   PF_SCNT
++            lda   PF_SCNT
++            ora   PF_SCNT+1
++            bne   :slp2
+ :ssn        lda   PF_FLNEG
+             beq   :sdn
+-            ldx   PF_TMP2
++            lda   PF_WCNT
++            ora   PF_WCNT+1
+             beq   :sdn
+             lda   #$A0
+-            jsr   PF_EMITN
++            jsr   PF_EMITW
+ :sdn        rts
+ 
+ *---------------------------------------------------------------
+diff --git a/src/bin/printffmt.s b/src/bin/printffmt.s
+index cba0381..8a01e25 100644
+--- a/src/bin/printffmt.s
++++ b/src/bin/printffmt.s
+@@ -55,15 +55,62 @@ CONSUME_ARG lda   ARGIDX
+             rts
+ 
+ *---------------------------------------------------------------
+-* PF_MUL10B -- A := A*10 (8-bit, truncated -- width/precision
+-* values this small never need more). CLOBBERS: A.
++* PF_ACC10W -- 16-bit width/precision accumulator (A2-3199).
++* IN: PTR1 -> 16-bit accumulator, A = decimal digit 0..9.
++* OUT: (PTR1) := (PTR1)*10 + A, saturating at $FFFF instead of
++* wrapping (no silent truncation of huge widths/precisions).
++* CLOBBERS: A, Y, PF_TMP, PF_WT0, PF_WT1.
+ *---------------------------------------------------------------
+-PF_MUL10B   asl   a
+-            sta   PF_T3
++PF_ACC10W   sta   PF_TMP
++            ldy   #0
++            lda   (PTR1),y
++            sta   PF_WT0
++            iny
++            lda   (PTR1),y
++            sta   PF_WT0+1        ;WT0 = old
++            lda   PF_WT0
+             asl   a
++            sta   PF_WT1
++            lda   PF_WT0+1
++            rol   a
++            bcs   :sat
++            sta   PF_WT1+1        ;WT1 = old*2
++            lda   PF_WT1
+             asl   a
++            sta   PF_WT0
++            lda   PF_WT1+1
++            rol   a
++            bcs   :sat
++            sta   PF_WT0+1        ;WT0 = old*4
++            asl   PF_WT0
++            rol   PF_WT0+1
++            bcs   :sat            ;WT0 = old*8
++            clc
++            lda   PF_WT0
++            adc   PF_WT1
++            sta   PF_WT0
++            lda   PF_WT0+1
++            adc   PF_WT1+1
++            bcs   :sat
++            sta   PF_WT0+1        ;WT0 = old*10
+             clc
+-            adc   PF_T3
++            lda   PF_WT0
++            adc   PF_TMP
++            sta   PF_WT0
++            lda   PF_WT0+1
++            adc   #0
++            bcs   :sat
++            sta   PF_WT0+1
++            bra   :store
++:sat        lda   #$FF
++            sta   PF_WT0
++            sta   PF_WT0+1
++:store      ldy   #0
++            lda   PF_WT0
++            sta   (PTR1),y
++            iny
++            lda   PF_WT0+1
++            sta   (PTR1),y
+             rts
+ 
+ *---------------------------------------------------------------
+@@ -168,8 +215,10 @@ PF_DOCONV   stz   PF_FLNEG
+             stz   PF_FLHASH
+             stz   PF_FLZERO
+             stz   PF_WIDTH
++            stz   PF_WIDTH+1
+             stz   PF_HASPREC
+             stz   PF_PREC
++            stz   PF_PREC+1
+ :dflg       ldy   #0
+             lda   (PF_FMT),y
+             cmp   #$AD
+@@ -202,21 +251,20 @@ PF_DOCONV   stz   PF_FLNEG
+             sta   PF_FLZERO
+             jsr   PF_ADVFMT
+             bra   :dflg
+-:dfd        ldy   #0
++:dfd        lda   #<PF_WIDTH
++            sta   PTR1
++            lda   #>PF_WIDTH
++            sta   PTR1+1
++:dfl        ldy   #0
+             lda   (PF_FMT),y
+             cmp   #$B0
+             bcc   :dwd
+             cmp   #$BA
+             bcs   :dwd
+             and   #$0F
+-            sta   PF_TMP
+-            lda   PF_WIDTH
+-            jsr   PF_MUL10B
+-            clc
+-            adc   PF_TMP
+-            sta   PF_WIDTH
++            jsr   PF_ACC10W
+             jsr   PF_ADVFMT
+-            bra   :dfd
++            bra   :dfl
+ :dwd        ldy   #0
+             lda   (PF_FMT),y
+             cmp   #$AE
+@@ -224,6 +272,10 @@ PF_DOCONV   stz   PF_FLNEG
+             jsr   PF_ADVFMT
+             lda   #1
+             sta   PF_HASPREC
++            lda   #<PF_PREC
++            sta   PTR1
++            lda   #>PF_PREC
++            sta   PTR1+1
+ :dpl        ldy   #0
+             lda   (PF_FMT),y
+             cmp   #$B0
+@@ -231,12 +283,7 @@ PF_DOCONV   stz   PF_FLNEG
+             cmp   #$BA
+             bcs   :dpd
+             and   #$0F
+-            sta   PF_TMP
+-            lda   PF_PREC
+-            jsr   PF_MUL10B
+-            clc
+-            adc   PF_TMP
+-            sta   PF_PREC
++            jsr   PF_ACC10W
+             jsr   PF_ADVFMT
+             bra   :dpl
+ :dpd        ldy   #0
+diff --git a/src/bin/printfnum.s b/src/bin/printfnum.s
+index 14e49d4..f42bdff 100644
+--- a/src/bin/printfnum.s
++++ b/src/bin/printfnum.s
+@@ -181,6 +181,32 @@ PF_EMITN    stx   PF_ECNT
+             bne   :en1
+ :en0        rts
+ 
++*---------------------------------------------------------------
++* PF_EMITW -- 16-bit repeat: IN A = byte, PF_WCNT = count
++* (0..65535); writes it PF_WCNT times, leaving PF_WCNT intact
++* (A2-3199: fields wider than 255 bytes cannot use PF_EMITN's
++* single-byte count).
++* CLOBBERS: A, X, Y, PF_ECHAR, PF_ECNT.
++*---------------------------------------------------------------
++PF_EMITW    sta   PF_ECHAR
++            lda   PF_WCNT
++            sta   PF_ECNT
++            lda   PF_WCNT+1
++            sta   PF_ECNT+1
++            lda   PF_ECNT
++            ora   PF_ECNT+1
++            beq   :ew0
++:ew1        lda   PF_ECHAR
++            jsr   PF_EMIT1
++            lda   PF_ECNT
++            bne   :ewl
++            dec   PF_ECNT+1
++:ewl        dec   PF_ECNT
++            lda   PF_ECNT
++            ora   PF_ECNT+1
++            bne   :ew1
++:ew0        rts
++
+ *---------------------------------------------------------------
+ * PF_EMITNUM -- assembles and prints one numeric field from the
+ * plain digit string in DIGBUF (already built by PF_DEC/PF_OCT/
+@@ -199,23 +225,30 @@ PF_EMITNUM  lda   #<DIGBUF
+             sta   PTR0+1
+             jsr   STRLEN
+             sta   PF_DIGLEN
++            stz   PF_ZCOUNT
++            stz   PF_ZCOUNT+1
+             lda   PF_HASPREC
+-            beq   :en2
+-            lda   PF_DIGZERO
+-            beq   :en2
++            beq   :en3
+             lda   PF_PREC
+-            bne   :en2
++            ora   PF_PREC+1
++            bne   :en2b
++            lda   PF_DIGZERO
++            beq   :en3
+             stz   PF_DIGLEN
+-:en2        stz   PF_ZCOUNT
+-            lda   PF_HASPREC
++            bra   :en3
++:en2b       lda   PF_PREC+1
++            bne   :en2c
++            lda   PF_PREC
++            cmp   PF_DIGLEN
++            bcc   :en3
+             beq   :en3
+-            lda   PF_DIGLEN
+-            cmp   PF_PREC
+-            bcs   :en3
+-            sec
++:en2c       sec
+             lda   PF_PREC
+             sbc   PF_DIGLEN
+             sta   PF_ZCOUNT
++            lda   PF_PREC+1
++            sbc   #0
++            sta   PF_ZCOUNT+1
+ :en3        stz   PF_SIGNCH
+             lda   PF_SIGNOK
+             beq   :en5
+@@ -240,6 +273,7 @@ PF_EMITNUM  lda   #<DIGBUF
+             lda   PF_FLHASH
+             beq   :en7
+             lda   PF_ZCOUNT
++            ora   PF_ZCOUNT+1
+             bne   :en7
+             lda   PF_DIGLEN
+             beq   :en6z
+@@ -258,50 +292,82 @@ PF_EMITNUM  lda   #<DIGBUF
+             bne   :en8
+             lda   #$B0
+             sta   PF_PFXBUF
+             lda   PF_PFXCH2
+             sta   PF_PFXBUF+1
+             lda   #2
+             sta   PF_PFXLEN
+-:en8        ldx   PF_SIGNCH
+-            beq   :en9z
++:en8        stz   PF_INNERLEN
++            stz   PF_INNERLEN+1
++            lda   PF_SIGNCH
++            beq   :en9
+             lda   #1
+-            bra   :en9
+-:en9z       lda   #0
++            sta   PF_INNERLEN
+ :en9        clc
++            lda   PF_INNERLEN
+             adc   PF_PFXLEN
++            sta   PF_INNERLEN
++            lda   PF_INNERLEN+1
++            adc   #0
++            sta   PF_INNERLEN+1
+             clc
++            lda   PF_INNERLEN
+             adc   PF_ZCOUNT
++            sta   PF_INNERLEN
++            lda   PF_INNERLEN+1
++            adc   PF_ZCOUNT+1
++            sta   PF_INNERLEN+1
+             clc
++            lda   PF_INNERLEN
+             adc   PF_DIGLEN
+             sta   PF_INNERLEN
++            lda   PF_INNERLEN+1
++            adc   #0
++            sta   PF_INNERLEN+1
+             stz   PF_WPADZ
++            stz   PF_WPADZ+1
+             stz   PF_WPADS
++            stz   PF_WPADS+1
++            lda   PF_WIDTH+1
++            cmp   PF_INNERLEN+1
++            bcc   :en11
++            bne   :enpad
+             lda   PF_WIDTH
+             cmp   PF_INNERLEN
+             bcc   :en11
+             beq   :en11
+-            sec
++:enpad      sec
+             lda   PF_WIDTH
+             sbc   PF_INNERLEN
+-            sta   PF_TMP2
++            sta   PF_WCNT
++            lda   PF_WIDTH+1
++            sbc   PF_INNERLEN+1
++            sta   PF_WCNT+1
+             lda   PF_FLNEG
+             bne   :en10
+             lda   PF_FLZERO
+             beq   :en10
+             lda   PF_HASPREC
+             bne   :en10
+-            lda   PF_TMP2
++            lda   PF_WCNT
+             sta   PF_WPADZ
++            lda   PF_WCNT+1
++            sta   PF_WPADZ+1
+             bra   :en11
+-:en10       lda   PF_TMP2
++:en10       lda   PF_WCNT
+             sta   PF_WPADS
++            lda   PF_WCNT+1
++            sta   PF_WPADS+1
+ :en11       lda   PF_FLNEG
+             bne   :en12
+             lda   PF_WPADS
++            ora   PF_WPADS+1
+             beq   :en12
+-            ldx   PF_WPADS
++            lda   PF_WPADS
++            sta   PF_WCNT
++            lda   PF_WPADS+1
++            sta   PF_WCNT+1
+             lda   #$A0
+-            jsr   PF_EMITN
++            jsr   PF_EMITW
+ :en12       lda   PF_SIGNCH
+             beq   :en13
+             jsr   PF_EMIT1
+@@ -311,14 +378,24 @@ PF_EMITNUM  lda   #<DIGBUF
+             jsr   PF_EMIT1
+             lda   PF_PFXBUF+1
+             jsr   PF_EMIT1
+-:en14       ldx   PF_WPADZ
++:en14       lda   PF_WPADZ
++            ora   PF_WPADZ+1
+             beq   :en15
++            lda   PF_WPADZ
++            sta   PF_WCNT
++            lda   PF_WPADZ+1
++            sta   PF_WCNT+1
+             lda   #$B0
+-            jsr   PF_EMITN
+-:en15       ldx   PF_ZCOUNT
++            jsr   PF_EMITW
++:en15       lda   PF_ZCOUNT
++            ora   PF_ZCOUNT+1
+             beq   :en16
++            lda   PF_ZCOUNT
++            sta   PF_WCNT
++            lda   PF_ZCOUNT+1
++            sta   PF_WCNT+1
+             lda   #$B0
+-            jsr   PF_EMITN
++            jsr   PF_EMITW
+ :en16       lda   PF_DIGLEN
+             beq   :en17
+             lda   #<DIGBUF
+@@ -330,10 +407,14 @@ PF_EMITNUM  lda   #<DIGBUF
+ :en17       lda   PF_FLNEG
+             beq   :en18
+             lda   PF_WPADS
++            ora   PF_WPADS+1
+             beq   :en18
+-            ldx   PF_WPADS
++            lda   PF_WPADS
++            sta   PF_WCNT
++            lda   PF_WPADS+1
++            sta   PF_WCNT+1
+             lda   #$A0
+-            jsr   PF_EMITN
++            jsr   PF_EMITW
+ :en18       rts
+ 
+ *---------------------------------------------------------------
+-- 
+2.53.0
+

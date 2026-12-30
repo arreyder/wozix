@@ -1,0 +1,29 @@
+A2-885: copy between banks 128 bytes at a time
+
+Every chunk opens an interrupt gap, so 32-byte chunks spent much of a file
+call entering and leaving the gap. 128 bytes keeps the masked window near
+2,000 cycles (the VFS bounds are 5,500); the direct kernel raises the serial
+port's RTS around file calls anyway.
+
+--- a/os/maux/vfs/vfsp1.inc
++++ b/os/maux/vfs/vfsp1.inc
+@@ -51,7 +51,7 @@
+ K_CPY_ERR     = $FC     ; 0 ok, 1 I/O page, 2 LC page
+ 
+ RW_VFS_BANK   = 59      ; A2-543 carve
+-RW_CHUNK      = 32      ; bytes per masked window
++RW_CHUNK      = 128     ; bytes per masked window (A2-885)
+ 
+ ; Bank-59 fixed ABI (bank59_abi.inc, A2-561) plus the A2-568 addition
+ BANK59_ENTRY  = $0200
+--- a/os/maux/vfs/b59stub.s
++++ b/os/maux/vfs/b59stub.s
+@@ -50,7 +50,7 @@
+         .set P1X_COPYOUT, 2     ; Main -> aux
+         .set P1X_SPREAD, 4
+         .set P1X_SPWRITE, 6
+-        .set RW_CHUNK, 32
++        .set RW_CHUNK, 128
+         .ifndef SP_BOUNCE
+         .set SP_BOUNCE, 0x0800  ; 512 B Main bounce buffer (vfsp1.inc)
+         .endif

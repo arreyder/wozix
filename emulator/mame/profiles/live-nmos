@@ -1,0 +1,9 @@
+# Stock NMOS IIe, SSC in slot 3. The synthetic ROM supplies no firmware;
+# the BASIC prompt uses the emulated keyboard and the monitor drives ACIA.
+-sl2 ""
+-sl3 ssc
+-sl3:ssc:rs232 null_modem
+-bitb socket.127.0.0.1:@PORT@
+-sl4 ""
+-sl6 ""
+-sl7 ""

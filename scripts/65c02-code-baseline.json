@@ -1,0 +1,321 @@
+[
+  {
+    "name": "direct kernel",
+    "format": "merlin",
+    "listing": "build/direct/maux/build/MAUXPLAY.SYSTEM_Output.txt",
+    "binaries": [
+      [
+        "Main",
+        "build/direct/maux/build/MAUXPLAY.SYSTEM",
+        "0x2000"
+      ],
+      [
+        "LSEG",
+        "build/direct/maux/build/MAUXPLAY_LSEG",
+        "0x1300"
+      ],
+      [
+        "LSEG2",
+        "build/direct/maux/build/MAUXPLAY_LSEG2",
+        "0xd000"
+      ],
+      [
+        "KSEG",
+        "build/direct/maux/build/MAUXPLAY_KSEG",
+        "0xd400"
+      ],
+      [
+        "CSEG",
+        "build/direct/maux/build/MAUXPLAY_CSEG",
+        "0xe000"
+      ]
+    ],
+    "ld65_extensions": [
+      {
+        "name": "LC bulk I/O",
+        "format": "ld65",
+        "binary": "build/direct/obj/bulkio.lc",
+        "debug": "build/direct/obj/bulkio.dbg"
+      }
+    ],
+    "hot": [
+      "BC_LOOP"
+    ],
+    "irq": [
+      "bulk_irq_entry",
+      "KRN_IRQ_ENTRY",
+      "MAIN_IRQ_SHIM",
+      "NET_ISR",
+      "FFP_IRQ_ENTRY",
+      "FFP_EXIT_TAIL"
+    ],
+    "resident": [
+      "Main",
+      "LSEG",
+      "LSEG2",
+      "KSEG",
+      "LC bulk I/O"
+    ],
+    "banked_ranges": [
+      [
+        "0xe200",
+        "0xff00"
+      ]
+    ],
+    "vectors": {
+      "K_SERIRQ_V": [
+        "K_SERIRQ_NO",
+        "NET_ISR"
+      ],
+      "K_IRQ_HOOK": [
+        "TIMER_ISR",
+        "TIMER_ISR_MB",
+        "TIMER_ISR_NOP"
+      ]
+    },
+    "irq_external": {
+      "0xff22": "per-process EXIT_TAIL copied from the FF-page template",
+      "0x0100": "installed page-one copy trampoline"
+    }
+  },
+  {
+    "name": "ProDOS-hosted kernel",
+    "format": "merlin",
+    "listing": "third_party/src/maux-patched/build/MAUXPLAY.SYSTEM_Output.txt",
+    "binaries": [
+      [
+        "Main",
+        "third_party/src/maux-patched/build/MAUXPLAY.SYSTEM",
+        "0x2000"
+      ],
+      [
+        "LSEG",
+        "third_party/src/maux-patched/build/MAUXPLAY_LSEG",
+        "0x1300"
+      ],
+      [
+        "KSEG",
+        "third_party/src/maux-patched/build/MAUXPLAY_KSEG",
+        "0xd400"
+      ],
+      [
+        "CSEG",
+        "third_party/src/maux-patched/build/MAUXPLAY_CSEG",
+        "0xe000"
+      ]
+    ],
+    "hot": [
+      "BC_LOOP"
+    ],
+    "irq": [
+      "KRN_IRQ_ENTRY",
+      "MAIN_IRQ_SHIM",
+      "NET_ISR",
+      "FFP_IRQ_ENTRY",
+      "FFP_EXIT_TAIL"
+    ],
+    "resident": [
+      "Main",
+      "LSEG",
+      "LSEG2",
+      "KSEG"
+    ],
+    "banked_ranges": [
+      [
+        "0xe300",
+        "0xff00"
+      ]
+    ],
+    "vectors": {
+      "K_SERIRQ_V": [
+        "K_SERIRQ_NO",
+        "NET_ISR"
+      ],
+      "K_IRQ_HOOK": [
+        "TIMER_ISR",
+        "TIMER_ISR_MB",
+        "TIMER_ISR_NOP"
+      ]
+    },
+    "irq_external": {
+      "0xff22": "per-process EXIT_TAIL copied from the FF-page template",
+      "0x0100": "installed page-one copy trampoline"
+    }
+  },
+  {
+    "name": "Bank 59",
+    "format": "elf",
+    "origin": "0x0200",
+    "binary": "build/direct/obj/b59.bin",
+    "elf": "build/direct/obj/b59.bin.elf",
+    "data_ranges": [
+      [
+        "ztbl",
+        "mx_dirfind"
+      ]
+    ],
+    "expected_helpers": [
+      "__udivsi3",
+      "_start"
+    ],
+    "copied_code": {
+      ".bank59_p1tpl": "0x0148"
+    }
+  },
+  {
+    "name": "cogs.drv",
+    "format": "ld65",
+    "binary": "build/65c02-code/drivers/cogs.drv",
+    "debug": "build/65c02-code/drivers/cogs.dbg",
+    "hot": [
+      "tx_loop",
+      "rx_loop"
+    ],
+    "keep": [
+      "mb_caps",
+      "mb_proto"
+    ],
+    "data_ranges": [
+      [
+        "drv_base",
+        "get_data"
+      ],
+      [
+        "msg_ok",
+        "drv_end"
+      ]
+    ]
+  },
+  {
+    "name": "nsc.drv",
+    "format": "ld65",
+    "binary": "build/65c02-code/drivers/nsc.drv",
+    "debug": "build/65c02-code/drivers/nsc.dbg",
+    "data_ranges": [
+      [
+        "drv_base",
+        "init"
+      ],
+      [
+        "pattern",
+        "drv_end"
+      ]
+    ],
+    "index_objects": [
+      "pattern",
+      "mdays",
+      "cum",
+      "m_clock",
+      "reg",
+      "text"
+    ]
+  },
+  {
+    "name": "w5100.drv",
+    "format": "ld65",
+    "binary": "build/65c02-code/drivers/w5100.drv",
+    "debug": "build/65c02-code/drivers/w5100.dbg",
+    "hot_ranges": [
+      [
+        "tx_copy",
+        "sendable"
+      ]
+    ],
+    "index_objects": [
+      "sk_used",
+      "ls_live",
+      "ls_sock",
+      "ls_hi",
+      "ls_lo",
+      "sk_flags",
+      "sk_proto",
+      "remote",
+      "peer"
+    ],
+    "data_ranges": [
+      [
+        "drv_base",
+        "get_mr"
+      ],
+      [
+        "found",
+        "drv_end"
+      ]
+    ]
+  },
+  {
+    "name": "cc65 cbank",
+    "format": "ld65",
+    "binary": "build/bin/maux/cbank.bin",
+    "debug": "build/bin/maux/cbank.dbg",
+    "map": "build/bin/maux/cbank.map",
+    "expected_helpers": [
+      "_malloc",
+      "_printf",
+      "mul32",
+      "tosmuleax",
+      "tosudiveax",
+      "tosumuleax",
+      "udiv32"
+    ],
+    "index_objects": [
+      "bitmask",
+      "nbbit"
+    ]
+  },
+  {
+    "name": "LLVM-MOS cbank",
+    "format": "elf",
+    "origin": "0x0800",
+    "binary": "build/bin/maux-llvm/cbank.bin",
+    "elf": "build/bin/maux-llvm/cbank.bin.elf",
+    "expected_helpers": [
+      "__mulsi3",
+      "__udivsi3",
+      "_start",
+      "malloc",
+      "printf"
+    ],
+    "index_objects": [
+      "buf",
+      "back",
+      "tab",
+      "tbuf",
+      "stash",
+      "parm",
+      "out_buf"
+    ]
+  },
+  {
+    "name": "cc65 chello",
+    "binary": "build/bin/maux/chello.bin",
+    "format": "ld65",
+    "map": "build/bin/maux/chello.map",
+    "debug": "build/bin/maux/chello.dbg",
+    "expected_helpers": [
+      "_printf"
+    ]
+  },
+  {
+    "name": "LLVM-MOS chello",
+    "binary": "build/bin/maux-llvm/chello.bin",
+    "format": "elf",
+    "origin": "0x0800",
+    "elf": "build/bin/maux-llvm/chello.bin.elf",
+    "expected_helpers": [
+      "_start",
+      "printf"
+    ]
+  },
+  {
+    "name": "LLVM-MOS msh",
+    "binary": "build/bin/maux-llvm/msh.bin",
+    "format": "elf",
+    "origin": "0x0800",
+    "elf": "build/bin/maux-llvm/msh.bin.elf",
+    "expected_helpers": [
+      "_start",
+      "malloc"
+    ]
+  }
+]

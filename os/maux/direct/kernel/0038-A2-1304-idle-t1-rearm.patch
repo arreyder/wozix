@@ -1,0 +1,57 @@
+From 9198bce65120be20727d352f746ef61b507c8339 Mon Sep 17 00:00:00 2001
+From: apple2-lab <apple2-lab@wozix.invalid>
+Date: Wed, 16 Dec 2026 11:01:54 -0600
+Subject: [PATCH] A2-1304: idle process re-arms the 6522 T1 after MAME's a2bus
+ drops it
+
+MAME's a2bus set_irq_line forwards the last slot-IRQ transition to the
+CPU instead of the OR of m_slot_irq_mask, so a 6551 STATUS read that
+clears the SSC's IRQ drops a still-pending 6522 T1 request; the 6522's
+output_irq only fires on an INT_ANY transition, so IFR6 stays set and
+the tick never returns (A2-1304 boot-2: viaier=C0, viaifr=C0, pc=IDLE_PROC,
+vbl frozen at 10307).  The idle process now re-arms T1 when its flag is
+pending -- the next underflow re-raises the line.  Self-targeting: with
+the line up the hardware IRQ is taken before this code runs.
+---
+ src/test/playtestb.s | 24 ++++++++++++++++++++++++
+ 1 file changed, 24 insertions(+)
+
+diff --git a/src/test/playtestb.s b/src/test/playtestb.s
+index 66ce35c..5842279 100644
+--- a/src/test/playtestb.s
++++ b/src/test/playtestb.s
+@@ -305,7 +305,31 @@ ENTRY       sei
+ * The index is over 16 bits: the sequence is now well past 256
+ * bytes.
+ *---------------------------------------------------------------
++* -- A2-1304: the timer's IRQ is level-triggered on the real bus, but
++* -- MAME's a2bus forwards only the LAST slot-IRQ transition (a2bus.cpp
++* -- set_irq_line), so a 6551 STATUS read that clears the SSC's IRQ can
++* -- drop a still-pending 6522 T1 request; the 6522 never re-asserts
++* -- (its output_irq only fires on an INT_ANY transition), and the tick
++* -- dies while IFR6 stays set.  The idle process is the one context that
++* -- still runs then: if T1 is pending but no IRQ is taken, reloading the
++* -- T1 latch clears IFR6 and restarts the counter, and the next
++* -- underflow re-raises the line (A2-1304 boot-2: viaier=C0, viaifr=C0,
++* -- pc=IDLE_PROC, vbl frozen).  Self-targeting: while the line is up the
++* -- hardware IRQ is taken before this code runs, so it is a no-op there.
+ IDLE_PROC
++            sta   RAMRDMAIN        ;MAIN's kernel cells, not the bank's
++            lda   K_TIMER_MODE
++            cmp   #TIMER_MODE_MB
++            bne   :idle            ;no 6522 tier: nothing to re-arm
++            lda   $C40D             ;MB_IFR: slot 4 VIA IFR (timer.s has no equ)
++            and   #$40             ;T1 pending?
++            beq   :idle
++            lda   #MB_T1_LO
++            sta   MB_T1CL          ;reload the latch low
++            lda   #MB_T1_HI
++            sta   MB_T1CH          ;load + restart: IFR6 clears, next
++                                   ;underflow re-asserts the slot IRQ
++:idle       sta   RAMRDAUX
+             bra   IDLE_PROC
+ IDLE_PROC_LEN equ   *-IDLE_PROC
+ PARENT_PROC bra   PT_EQHOP
+-- 
+2.53.0
+

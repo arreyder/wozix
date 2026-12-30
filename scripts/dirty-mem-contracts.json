@@ -1,0 +1,35 @@
+{
+  "schema": "a2-dirty-mem-contracts-v1",
+  "task": "A2-2202",
+  "base_task": "A2-2120",
+  "poison_fills": ["0x00", "0xAA", "0x55"],
+  "fill_bytes": {
+    "0x00": "00",
+    "0xAA": "AA",
+    "0x55": "55"
+  },
+  "recycled_bank": {
+    "fixture": "/dp",
+    "marker_bytes": ["0xAA", "0x55"],
+    "noinit_bytes": 256,
+    "bss_bytes": 512,
+    "sequence": ["expect_boot", "fill_marker", "expect_prev_marker", "repeat_expect"],
+    "bss_cleared_each_exec": true,
+    "same_bank_reuse_required": true
+  },
+  "cross_process_isolation": {
+    "parent_mode": "/dp iso2",
+    "workers": 2,
+    "worker_markers": ["0xAA", "0x55"],
+    "validate_loops": 128,
+    "parent_marker_preserved": true,
+    "bss_and_noinit_isolated": true
+  },
+  "repeated_exec_green": {
+    "programs": ["/bin/ls", "/bin/lsx"],
+    "commands": ["-al /", "/bin"],
+    "repetitions": 4,
+    "outputs_identical": true
+  },
+  "skip_policy": "SKIP never counts as PASS; missing prerequisites fail nonzero unless A2_ALLOW_SKIP=1 for diagnostic runs"
+}

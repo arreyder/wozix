@@ -1,0 +1,22 @@
+# A2-1874: one-boot smoke of /bin/a2proactive on the stock Enhanced //e.
+#
+# Staged at /root/a21874.msh and typed as one command (`msh /root/a21874.msh`),
+# with sync + shutdown inside it.  Every check appends its exit code and its
+# output to /root/a21874.log, so the HOST reads the result off the booted
+# volume (a2minix cat /root/a21874.log) without scraping the screen.
+#
+# With no A2FPGA card the SDK must probe the engine absent and every path
+# must take the identical 65C02 software fallback (via_hw=0); the env run
+# proves WOZIX_NO_OFFLOAD=1 is accepted on the guest too.
+echo A21874-START > /root/a21874.log
+a2proactive --help >> /root/a21874.log 2>&1
+echo A21874-HELP-RC=$? >> /root/a21874.log
+a2proactive --self-test >> /root/a21874.log 2>&1
+echo A21874-SELFTEST-RC=$? >> /root/a21874.log
+a2proactive --bench 8 >> /root/a21874.log 2>&1
+echo A21874-BENCH-RC=$? >> /root/a21874.log
+WOZIX_NO_OFFLOAD=1 a2proactive --self-test >> /root/a21874.log 2>&1
+echo A21874-ENV-RC=$? >> /root/a21874.log
+echo A21874-DONE >> /root/a21874.log
+sync
+shutdown

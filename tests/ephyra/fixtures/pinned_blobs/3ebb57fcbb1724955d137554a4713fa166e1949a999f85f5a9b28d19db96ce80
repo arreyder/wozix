@@ -1,0 +1,217 @@
+#!/usr/bin/env python3
+"""A2-1749: msh script-size ceiling and diagnostics (HOST only).
+
+A2-1744 found `msh /root/script.msh` dying with "msh: oom" and no output
+once the script passed ~2 KiB: the whole file was slurped through a
+grow-as-you-read buffer, and every growth step advanced the guarded
+heap's bump frontier (an N-byte script asked for 161+322+...+N bytes,
+~20 KB of a ~10 KB window).  A2-1749 reads a script into one buffer
+allocated up front (SCR_MAX) and reports `msh: <file>: script too large`
+plus a non-zero exit when it cannot fit.
+
+Two builds are exercised:
+
+  * the plain host build (glibc) -- behaviour, error reporting, and the
+    raw maux text model (high-bit bytes, CR line ends);
+  * a capped-heap build: msh.c compiled with its own guarded allocator
+    (extracted verbatim from the source, so it is the real allocator) in
+    the guest's heap window (0xBF00 - __heap_start from the guest map).
+    The host's 8-byte pointers make the parse tree several times the
+    guest's, so anything that passes here passes on the //e with room to
+    spare -- and it fails on the pre-A2-1749 slurp.
+"""
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SRC = ROOT / "apps/maux/msh.c"
+MAP = ROOT / "build/bin/maux-llvm/msh.map"
+DEFAULT_WINDOW = 9859          # 0xBF00 - 0x987D, the A2-1749 guest window
+SCR_MAX = 4096                 # keep in step with msh.c
+
+
+def alloc_text():
+    """The guarded allocator, verbatim, between the census markers."""
+    text = SRC.read_text()
+    m = re.search(r"/\* MSH-ALLOC-BEGIN \*/(.*?)/\* MSH-ALLOC-END \*/",
+                  text, re.S)
+    if not m:
+        sys.exit("msh.c: no MSH-ALLOC-BEGIN/END block")
+    body = m.group(1)
+    body = re.sub(r"^extern unsigned char __heap_start\[\];\n", "", body,
+                  flags=re.M)
+    body = re.sub(r"^extern unsigned char __stack\[\];\n", "", body,
+                  flags=re.M)
+    return body
+
+
+def guest_window():
+    if MAP.exists():
+        t = MAP.read_text()
+        for line in t.splitlines():
+            if "__heap_start = ABSOLUTE" in line:
+                try:
+                    return 0xBF00 - int(line.split()[0], 16)
+                except ValueError:
+                    break
+    return DEFAULT_WINDOW
+
+
+def build(work):
+    msh = work / "msh-host"
+    subprocess.run(["gcc", "-std=gnu99", "-O1", "-g", "-w", "-DMSH_HOST",
+                    "-I", str(ROOT / "apps/maux"), "-o", str(msh),
+                    str(SRC)], check=True)
+    window = guest_window()
+    alloc = work / "msh_alloc.c"
+    alloc.write_text(
+        "#define MSH_ZP\n#define MSH_ZPD\n"
+        "#include <string.h>\n#include <stdlib.h>\n#include <stddef.h>\n"
+        "static unsigned char pool[%d + 0x100 + 64];\n"
+        "#define __heap_start pool\n"
+        "#define __stack (pool + %d + 0x100)\n" % (window, window)
+        + alloc_text())
+    capped = work / "msh-capped"
+    subprocess.run(["gcc", "-std=gnu99", "-O1", "-g", "-w", "-DMSH_HOST",
+                    "-Dmalloc=msh_gmalloc", "-Dfree=msh_gfree",
+                    "-Drealloc=msh_grealloc", "-Dcalloc=msh_gcalloc",
+                    "-I", str(ROOT / "apps/maux"), "-o", str(capped),
+                    str(SRC), str(alloc)], check=True)
+    return msh, capped, window
+
+
+def script_3k(n=42):
+    """>3 KiB of mixed commands, multi-line compounds included."""
+    out = []
+    for i in range(n):
+        out.append("echo line%03d-abcdefghijklmnopqrstuvwxyz0123456789" % i)
+        out.append("if true; then echo yes%03d; fi" % i)
+        if i % 8 == 0:
+            out.append("for j in a b; do\necho loop%03d$j\ndone" % i)
+    out.append("echo A2-1749-END")
+    return "\n".join(out) + "\n"
+
+
+def main():
+    fails = []
+    total = 0
+
+    def check(name, got, want, extra=""):
+        nonlocal total
+        total += 1
+        if got != want:
+            fails.append((name, want, got, extra))
+        else:
+            print("ok %s" % name)
+
+    with tempfile.TemporaryDirectory() as td:
+        work = Path(td)
+        msh, capped, window = build(work)
+        print("window: %d B (guest %s); capped build %s"
+              % (window, "map" if MAP.exists() else "default",
+                 "built" if capped.exists() else "MISSING"))
+
+        # A minimal environment: the guest boots with a handful of variables,
+        # while a host test shell inherits dozens -- each one costs a Var and
+        # a copy, which would make the capped build look tighter than the //e.
+        env = {"PATH": "/bin:/usr/bin"}
+
+        def run(binary, path, cwd):
+            r = subprocess.run([str(binary), str(path)], capture_output=True,
+                               text=True, timeout=120, cwd=str(cwd), env=env)
+            return r.returncode, r.stdout, r.stderr
+
+        big = script_3k()
+        (work / "big.msh").write_text(big)
+        assert 3072 < len(big) < SCR_MAX, len(big)
+        (work / "big8k.msh").write_text(script_3k(160))
+        (work / "eof.msh").write_text("echo one\necho two")      # no trailing NL
+        # 250 chars is under the shell's long-standing 254-char word cap;
+        # a multi-word line past 300 chars is fine (the cap is per word).
+        (work / "long.msh").write_text("echo " + "L" * 250 + "\n")
+        (work / "longline.msh").write_text(
+            "echo " + " ".join(["a" * 100, "b" * 100, "c" * 100]) + "\n")
+        (work / "multi.msh").write_text(
+            "if true; then\necho A\nelse\necho B\nfi\n"
+            "i=0\nwhile test $i -lt 3; do\necho W$i\ni=$((i+1))\ndone\n"
+            "case abc in\nabc) echo C ;; \n*) echo D ;;\nesac\n")
+
+        # (a) >3 KiB multi-command script on the guest-sized heap
+        expect = []
+        for i in range(42):
+            expect.append("line%03d-abcdefghijklmnopqrstuvwxyz0123456789" % i)
+            expect.append("yes%03d" % i)
+            if i % 8 == 0:
+                expect += ["loop%03da" % i, "loop%03db" % i]
+        expect.append("A2-1749-END")
+        want_out = "\n".join(expect) + "\n"
+        rc, out, err = run(capped, work / "big.msh", work)
+        check("3.5 KiB script on the capped heap: rc", rc, 0, err[:200])
+        check("3.5 KiB script output", out, want_out)
+        check("3.5 KiB script: no oom", "msh: oom" not in err, True,
+              err[:120])
+
+        # the same bytes with the guest text model: high bit set, CR ends
+        raw = big.encode()
+        (work / "big-hi.msh").write_bytes(
+            bytes((b | 0x80) for b in raw).replace(b"\n", b"\r"))
+        rc, out, err = run(capped, work / "big-hi.msh", work)
+        check("high-bit/CR script on the capped heap: rc", rc, 0, err[:200])
+        check("high-bit/CR script output", out, want_out)
+
+        # (b) 8 KiB: too large for SCR_MAX -> named diagnostic, rc 1
+        rc, out, err = run(capped, work / "big8k.msh", work)
+        check("8 KiB script: rc 1", rc, 1, err[:200])
+        check("8 KiB script: names the file",
+              "big8k.msh: script too large" in err, True, err[:200])
+        check("8 KiB script: no bare oom", "msh: oom" not in err, True,
+              err[:200])
+
+        # (b) EOF without a trailing newline, long line
+        rc, out, err = run(msh, work / "eof.msh", work)
+        check("EOF without trailing newline", (rc, out), (0, "one\ntwo\n"), err)
+        rc, out, err = run(capped, work / "eof.msh", work)
+        check("EOF without newline (capped)", (rc, out), (0, "one\ntwo\n"), err)
+        rc, out, err = run(msh, work / "long.msh", work)
+        check("250-char word", (rc, out), (0, "L" * 250 + "\n"), err)
+        rc, out, err = run(msh, work / "longline.msh", work)
+        check("302-char multi-word line", (rc, out),
+              (0, " ".join(["a" * 100, "b" * 100, "c" * 100]) + "\n"), err)
+        rc, out, err = run(msh, work / "multi.msh", work)
+        check("multi-line compounds", (rc, out),
+              (0, "A\nW0\nW1\nW2\nC\n"), err)
+
+        # (c) missing and unreadable scripts
+        rc, out, err = run(msh, work / "nope.msh", work)
+        check("missing script: rc 127", rc, 127, err[:120])
+        check("missing script: cannot open",
+              "cannot open" in err and "nope.msh" in err, True, err[:120])
+        if os.geteuid() != 0:
+            noperm = work / "noperm.msh"
+            noperm.write_text("echo x\n")
+            noperm.chmod(0)
+            rc, out, err = run(msh, noperm, work)
+            noperm.chmod(stat.S_IRUSR | stat.S_IWUSR)
+            check("unreadable script: rc 127", rc, 127, err[:120])
+            check("unreadable script: cannot open",
+                  "cannot open" in err and "noperm.msh" in err, True, err[:120])
+
+        # a small script still runs on the capped heap (no regression)
+        (work / "small.msh").write_text("x=1; echo small$x\n")
+        rc, out, err = run(capped, work / "small.msh", work)
+        check("small script (capped)", (rc, out), (0, "small1\n"), err)
+
+    print("msh-bigscript: %d/%d passed" % (total - len(fails), total))
+    for name, want, got, extra in fails:
+        print("FAIL %s: want %r got %r %s" % (name, want, got, extra))
+    return 1 if fails else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

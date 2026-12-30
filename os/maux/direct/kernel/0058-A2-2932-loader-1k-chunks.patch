@@ -1,0 +1,91 @@
+From e63a20919fe5dc9c0bbd1729505b3bd05e88f46e Mon Sep 17 00:00:00 2001
+From: apple2-lab <apple2-lab@wozix.invalid>
+Date: Sun, 20 Dec 2026 21:34:33 -0600
+Subject: [PATCH] A2-2932: loader reads 1 KB VFS chunks into its own io_buffer;
+ zero a new bank's $FF
+
+---
+ src/kernel/procspawn3.s | 38 ++++++++++++++++++++++----------------
+ 1 file changed, 22 insertions(+), 16 deletions(-)
+
+diff --git a/src/kernel/procspawn3.s b/src/kernel/procspawn3.s
+index 36ebfc4..b606e34 100644
+--- a/src/kernel/procspawn3.s
++++ b/src/kernel/procspawn3.s
+@@ -188,8 +188,8 @@ PRC_LD_FL_IMG
+ *-- the other two refusals this loader decides by inspection,
+ *-- a wrong file type and an empty file: ERR_NOEXEC, found but
+ *-- not executable, $? 126, which is what POSIX asks for too.
+-            lda   #ERR_NOEXEC
+-            bra   :readerr
++:noexrd     lda   #ERR_NOEXEC         ;A2-2932: one far jump
++            jmp   :readerr
+ *-- A2-721: VFS open lands here -- REMAIN/LEN and the empty
+ *-- and too-big refusals already ran at the GFI fork (size was
+ *-- in VREQ+6..8 there), so join past :small at :sized.
+@@ -211,8 +211,7 @@ PRC_LD_FL_IMG
+             sta   PRC_IMAGE_LEN+1
+             ora   PRC_REMAIN
+             bne   :sized
+-            lda   #ERR_NOEXEC
+-            bra   :readerr
++            bra   :noexrd
+ :sized      lda   PRC_LOADADR
+             sta   PRC_USER_PTR
+             lda   PRC_LOADADR+1
+@@ -236,16 +235,17 @@ PRC_LD_FL_IMG
+             bne   :more
+             jmp   :done
+ :more
+-            jsr   PRC_PCK_CHUNK
+-            lda   #<PMLI_XFER_BUF
+-            sta   PMLI_RD_PARMS+MLI_BUFLO
+-            lda   #>PMLI_XFER_BUF
++*-- A2-2932: 1 KB a READ into the loader's own io_buffer, not
++*-- 512 B into XFER_BUF: half the bank-59 calls. The direct MLI
++*-- (dv_mli -> the VFS bank) keeps nothing in an io_buffer, and
++*-- this one is page-aligned and the loader's until :done. Always
++*-- 1 KB: READ stops at EOF (TRANS), the buffer holds a zone.
++            lda   PRC_IOBUF_ID        ;1 KB a READ (A2-2932)
++            jsr   PRC_IBF_HI_A
+             sta   PMLI_RD_PARMS+MLI_BUFHI
+-* -- K1: PRC_CHUNK is now 2 bytes (max 512, was 1 byte/128) --
+-* -- REQHI comes from PRC_CHUNK+1, not a hardcoded stz.
+-            lda   PRC_CHUNK
+-            sta   PMLI_RD_PARMS+MLI_REQLO
+-            lda   PRC_CHUNK+1
++            stz   PMLI_RD_PARMS+MLI_BUFLO
++            stz   PMLI_RD_PARMS+MLI_REQLO
++            lda   #4
+             sta   PMLI_RD_PARMS+MLI_REQHI
+             stz   PMLI_RD_PARMS+MLI_TRANSLO
+             stz   PMLI_RD_PARMS+MLI_TRANSHI
+@@ -287,9 +287,8 @@ PRC_LD_FL_IMG
+ :hasbytes
+             lda   #BC_KIND_MAIN
+             sta   K_BC_SRCKIND
+-            lda   #<PMLI_XFER_BUF
+-            sta   K_BC_SRCADDR
+-            lda   #>PMLI_XFER_BUF
++            stz   K_BC_SRCADDR         ;the read's own buffer
++            lda   PMLI_RD_PARMS+MLI_BUFHI
+             jsr   BC_SRCHZ
+             lda   #BC_KIND_BANK
+             sta   K_BC_DSTKIND
+@@ -449,6 +448,13 @@ PRC_STMP_BANK
+             bne   :cp
+             txa
+             sta   BANK_ID
++*-- A2-2932: the child's $FF, its saved LC bank for KRN_EXIT's
++*-- switch path (entry.s :lcselx), starts at 0 ($C08B, the
++*-- kernel's). Until the process makes its first syscall (whose
++*-- entry does the same stz) a dispatch read the bank's stale
++*-- byte: bit 7 set ran user code, and then a KSEG syscall, in
++*-- the other bank (an $AA/$80/$FF aux fill lost /etc/rc).
++            stz   $FF
+             sta   ALTZPMAIN
+             rts
+ 
+-- 
+2.53.0
+

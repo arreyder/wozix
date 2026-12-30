@@ -1,0 +1,111 @@
+A2-3699: Bank-59 headroom reclaim, slice 4 (cache stats and 2-slot LRU).
+
+- minix_ro.h/minix_ro.c: compile the host-only cache_hits/cache_misses
+  telemetry counters out on __mos__ (8 B .bss plus the hit/miss increment
+  sequences); host tests keep both fields and assertions unchanged.
+- minix_ro.c: specialize mx_touch and mx_pick_victim for the direct build's
+  MX_CACHE_SLOTS==2 (same LRU tie-break, no rank array), retaining the
+  generic implementation for host/3-slot builds.
+
+--- a/os/maux/vfs/minix_ro.c
++++ b/os/maux/vfs/minix_ro.c
+@@ -114,6 +114,23 @@
+  * double-indirect file (dbl, sub, data, inode zones all live) thrashed the
+  * 4-slot cache, re-reading index zones on almost every call. Renumber the
+  * slots by age order (1..N, LRU first) when the tick would wrap. */
++#if MX_CACHE_SLOTS == 2
++/* A2-3699: the direct bank-59 build has exactly two cache slots. On wrap
++ * the other slot becomes oldest (1) and the touched slot newest (2), which
++ * is what the generic rank loop below computes; the two-slot form removes
++ * the rank array and its loops from Bank 59 (host tests keep 3 slots). */
++static void mx_touch(mx_fs_t *fs, mx_cache_slot_t *t)
++{
++    if (++fs->lru_tick == 0) {
++        if (t == &fs->cache[0])
++            fs->cache[1].age = 1;
++        else
++            fs->cache[0].age = 1;
++        fs->lru_tick = 2;
++    }
++    t->age = fs->lru_tick;
++}
++#else
+ static void mx_touch(mx_fs_t *fs, mx_cache_slot_t *t)
+ {
+     if (++fs->lru_tick == 0) {
+@@ -135,7 +152,20 @@
+     }
+     t->age = fs->lru_tick;
+ }
++#endif
+ 
++#if MX_CACHE_SLOTS == 2
++static mx_cache_slot_t *mx_pick_victim(mx_fs_t *fs)
++{
++    if (!fs->cache[0].valid)
++        return &fs->cache[0];
++    if (!fs->cache[1].valid)
++        return &fs->cache[1];
++    /* least recently used; ties choose the later slot, as in the generic loop */
++    return fs->cache[0].age < fs->cache[1].age
++               ? &fs->cache[0] : &fs->cache[1];
++}
++#else
+ static mx_cache_slot_t *mx_pick_victim(mx_fs_t *fs)
+ {
+     mx_cache_slot_t *victim = fs->cache;
+@@ -151,6 +181,7 @@
+     }
+     return victim;
+ }
++#endif
+ 
+ static int mx_evict(mx_fs_t *fs, mx_cache_slot_t *s, uint32_t zone)
+ {
+@@ -168,7 +199,9 @@
+     s->valid = 1;
+     s->dirty = 0;
+     mx_touch(fs, s);
++#ifndef __mos__
+     fs->cache_misses++;
++#endif
+     return MX_OK;
+ }
+ 
+@@ -213,7 +246,9 @@
+             mx_touch(fs, s);
+             if (mut)
+                 s->dirty = 1;
++#ifndef __mos__
+             fs->cache_hits++;
++#endif
+             return s->data;
+         }
+     }
+@@ -248,8 +283,10 @@
+         fs->cache[i].dirty = 0;
+     }
+     fs->lru_tick = 0;
++#ifndef __mos__
+     fs->cache_hits = 0;
+     fs->cache_misses = 0;
++#endif
+ 
+     sb = mx_cache_get(fs, (uint32_t)1); /* zone 1 holds the superblock */
+     if (!sb)
+--- a/os/maux/vfs/minix_ro.h
++++ b/os/maux/vfs/minix_ro.h
+@@ -101,8 +101,13 @@
+ 
+     mx_cache_slot_t cache[MX_CACHE_SLOTS];
+     uint8_t  lru_tick;
++#ifndef __mos__
++    /* A2-3699: the bank-59 target has no telemetry reader; the counters cost
++     * 8 B of .bss and a 32-bit increment on every cache hit/miss. Host tests
++     * keep them. */
+     uint32_t cache_hits;
+     uint32_t cache_misses;
++#endif
+ } mx_fs_t;
+ 
+ /* Mount: read + validate the superblock. dev_blocks is the device size in

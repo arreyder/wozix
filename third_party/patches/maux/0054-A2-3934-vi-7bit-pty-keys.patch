@@ -1,0 +1,116 @@
+From: a2-agent-6 <agent-6@wozix.invalid>
+Subject: [PATCH] A2-3934: /bin/vi normalizes 7-bit PTY keys to high-ASCII (gh#73)
+
+Stock assembly /bin/vi compared every SC_READ key byte against Apple II
+high-ASCII constants ($9B ESC, $BA ':', $DA 'Z', $8D CR, $88 BS, ...), so a
+7-bit ASCII stream from the inetd telnet PTY ($1B, $3A, $71, $5A, $0D/$0A,
+ESC [ A..D, $08, $7F) was silently ignored and ESC/:/ZZ/editing did not work.
+
+VI_RAWKEY is the single key-read choke point used by command mode, insert,
+colon/search prompts, replace, f-char motion, prompter and dot-repeat.  After
+a successful SC_READ it now canonicalizes every byte of VI_RDBUF in place:
+NUL stays NUL; CR $0D, LF $0A (and high-bit LF $8A) become CR $8D; every other
+byte gets bit 7 set.  This makes 7-bit PTY and 8-bit keyboard streams identical
+before framed-arrow detection and all command compares.  EOF/ERR_INTR handling
+(above the read) and the framed 3-byte ESC [ final arrow path are untouched;
+unframed arrows from telnet already use the existing CSI fallback once bytes
+are high-ASCII.
+
+Also treat high-ASCII BS $88 as erase alongside VI_KLEFT ($04), DEL $FF in the
+three line-editor prompts (VI_COLON, VI_READPAT, viinsert's insert loop), so a
+7-bit ^H that normalizes to $88 works there too.  No kernel, VFS, liba or
+system-call bytes change; only the vi userland assembly adds 47 bytes.
+---
+ src/bin/viinsert.s |  2 ++
+ src/bin/visearch.s |  2 ++
+ src/bin/vicmd.s    | 33 +++++++++++++++++++++++++++++++++++++--
+ 3 files changed, 35 insertions(+), 2 deletions(-)
+
+diff --git a/src/bin/vicmd.s b/src/bin/vicmd.s
+index fbced41..07d5c0a 100644
+--- a/src/bin/vicmd.s
++++ b/src/bin/vicmd.s
+@@ -167,6 +167,17 @@ EX_ONSPAWNED
+ * copies VI_DOTBUF's own bytes back. OUT/CLOBBERS unchanged from
+ * before: A = key, carry clear = ok / carry set = ^C-or-error;
+ * clobbers A, X.
++*-- 7-BIT INPUT NORMALIZATION (A2-3934): telnet PTY slaves
++*-- deliver 7-bit ASCII ($1B,$3A,$71,$5A,$0D/$0A, ESC [ A..D)
++*-- console sends Apple II high-ASCII ($9B, $BA, $F1,
++*-- $DA, $8D, $9B $DB $C1..$C4). Every read byte is lifted
++*-- to high-ASCII in VI_RDBUF before any compare -- framed
++*-- arrows, command dispatch, insert, prompts, repeat --
++*-- so both streams are byte-identical from this choke point on.
++*-- CR/LF -> CR $8D; NUL stays NUL; ERR_INTR/EOF above
++*-- is untouched. (Byte-0 NUL stays NUL so a literal NUL
++*-- never becomes $80 and string terminators stay
++*-- intact.)
+ *-- ARROWS ARRIVE FRAMED (2026-09-10): the kernel commits an
+ *-- arrow as ONE 3-byte line (tty7.s TTY_COOK_RAW), so this
+ *-- asks for 3 bytes: 3 back that are ESC [ final = an arrow,
+@@ -210,6 +221,22 @@ VI_RAWKEY   lda   VI_UNGET
+ :rk_ok      lda   VI_RDPARM_TRN
+             sta   VI_RDLEN
+             stz   VI_RDPOS
++            ldx   #0
++:rk_norm    cpx   VI_RDLEN
++            bcs   :rk_normed
++            lda   VI_RDBUF,x
++            beq   :rk_normst            ;NUL stays NUL
++            cmp   #$8A                 ;high-bit LF -> CR too
++            beq   :rk_normcr
++            cmp   #$0A                  ;7-bit LF -> CR $8D
++            beq   :rk_normcr
++            ora   #$80                  ;7-bit -> high-ASCII
++            bra   :rk_normst
++:rk_normcr  lda   #$8D
++:rk_normst  sta   VI_RDBUF,x
++            inx
++            bra   :rk_norm
++:rk_normed  lda   VI_RDLEN
+             cmp   #3
+             bne   :rk_kbd              ;1 (or 2): plain bytes
+             lda   VI_RDBUF
+@@ -695,10 +722,12 @@ VI_COLON    jsr   VI_ERRARM             ;see VI_ERRARM below
+             cmp   #$9B                   ;ESC also aborts
+             beq   :vc_abort
+             cmp   #VI_KLEFT              ;left-arrow (^H) and
+-            beq   :vc_erase              ;DEL erase the last
++            beq   :vc_erase              ;DEL/BS erase the last
+             cmp   #$FF                   ;typed char; the other
+             beq   :vc_erase              ;framed arrows are
+-            cmp   #$80                   ;ignored here
++            cmp   #$88                   ;BS (^H high-ASCII)
++            beq   :vc_erase              ;ignored here
++            cmp   #$80
+             bcc   :rd
+             ldy   VI_INSLEN
+             cpy   #VI_LBUFLEN-1
+diff --git a/src/bin/viinsert.s b/src/bin/viinsert.s
+index 57c62d5..1f47fec 100644
+--- a/src/bin/viinsert.s
++++ b/src/bin/viinsert.s
+@@ -394,6 +394,8 @@ VI_INS_SHOWN
+ *-- mode to read as the motion.
+             cmp   #$FF                   ;DEL
+             beq   :derase
++            cmp   #$88                   ;BS (^H high-ASCII)
++            beq   :derase
+             cmp   #VI_KLEFT
+             beq   :derase
+             bcc   :doarrow               ;VI_KUP/DOWN/RIGHT
+diff --git a/src/bin/visearch.s b/src/bin/visearch.s
+index e79ccef..7d595f5 100644
+--- a/src/bin/visearch.s
++++ b/src/bin/visearch.s
+@@ -161,6 +161,8 @@ VI_READPAT  sta   VI_SCOL                  ;delimiter -- parked
+             beq   :erase                 ;erase (vicmd.s
+             cmp   #$FF                   ;VI_LNERASE); other
+             beq   :erase                 ;framed arrows ignored
++            cmp   #$88                   ;BS (^H high-ASCII)
++            beq   :erase
+             cmp   #$80
+             bcc   :rd
+             ldy   VI_INSLEN
+-- 
+2.53.0

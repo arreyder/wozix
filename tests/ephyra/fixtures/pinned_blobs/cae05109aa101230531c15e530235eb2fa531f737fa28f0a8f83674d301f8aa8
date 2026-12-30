@@ -1,0 +1,98 @@
+# maux rescue image (`maux-rescue.hdv`, SmartPort Drive 7)
+
+An offline, slim, standalone recovery volume: boot it as Drive 7, get an
+immediate root `sh`, fix the sick disk with `mount`/`umount`/`dd`/`cp`,
+and leave — no network daemons, no compiler, no demo/sample payload.
+**0 kernel bytes changed** (`os/` untouched); this is image composition
+only, reusing the shipping play-image recipe.
+
+## Correction to the originating brief (read first)
+
+The A2-1563 brief assumed a "direct-boot Minix v2 image pipeline"
+(`build-direct-workstation-image.sh` / `a2minix`, a "frozen 16 MB LKG
+workstation copy", a Minix v2 superblock for `fsck` to check). None of
+that exists at base `a74d8213`: no such scripts, and zero `minix` hits in
+the lab build pipeline (the `minix-v2-*.md` docs here are port design
+notes, not a filesystem in use). The pipeline that actually ships is
+`os/maux/build.sh patched` → maux-patched `make play-image`
+(`scripts/build_play_image.py`): a **ProDOS-hosted** maux volume
+(512-byte blocks; `.hdv` and `.po` are the same on-disk shape). The
+rescue image is therefore a slim variant of *that* pipeline, and HOST
+filesystem validity means: carrier boot blocks spliced in, volume
+mounts and walks clean under a2til, all ProDOS dates normalized — not a
+Minix-v2 `fsck`. If/when a Minix v2 root lands, this manifest's toolset
+and `/etc` layout carry over; the container format is the only change.
+
+## Layout
+
+| Item | Value |
+|---|---|
+| File | `build/disks/maux-rescue.hdv` (override with `--out`) |
+| Size | 2 MiB exactly (4096 blocks × 512 B) |
+| Volume name | `RESCUE` |
+| Boot | ProDOS carrier boot blocks (blocks 0–1) + `PRODOS` + `MAUX.SYSTEM`, `BYERES`/`KSEG`/`LSEG` staged exactly as `build_play_image.py` stages them |
+| Directories | `BIN/`, `USR/`, `ETC/`, `TMP/` (virtual-root maps, same as play) |
+| Timestamps | Fixed 2000-01-01 (`prodos_dates.py`); `SOURCE_DATE_EPOCH=1767225600` exported by the builder |
+
+## Rescue toolset (staged in `/BIN`, type $06 aux $0800)
+
+Present (from the maux UTILS roster): `sh` (the brief's `msh` — maux's
+shell is `sh`, spawned by absolute `/bin/sh` path), `echo`, `pwd`,
+`cat`, `ls`, `cp`, `rm`, `mv`, `mkdir`, `mount`, `umount`, `dd`, `df`,
+`ps`, `kill`, `bye`, `uname`, `ed`, `vi`. `echo`/`pwd` are shell-support
+extras. `vi` fits, so both editors ship.
+
+Absent from the tree at `a74d8213` (named in the brief, **not**
+fabricated as placeholders): `fsck`, `stat`, `sync`, `free`, `spflash`.
+`scripts/build-rescue-image.sh --dry-run` prints this manifest with
+per-input SHA-256s. When any of these gains a UTILS binary, it joins
+`RESCUE_TOOLS` in the builder and the HOST test's required list in the
+same commit.
+
+## `/etc` (rescue posture: no daemons)
+
+- `ETC/ISSUE` — boot splash printed by pid 1 (≤255 B, maux text):
+  "maux rescue image (offline, drive 7) / root shell ready …".
+- `ETC/MOTD` — same banner plus the tool list and the absent-tools note.
+- `ETC/RC` — comment-only no-op. pid 1 runs `/etc/rc` once if present
+  (a whole extra `sh` spawn the play image deliberately avoids); on the
+  rescue image that cost buys an explicit, documented "no network
+  startup" hook, then the root shell. No `httpd`, `inetd`, `cron`, or
+  any other daemon is staged — verified by the HOST test over the whole
+  volume tree.
+
+## Trade-off vs the full workstation images
+
+| Image | Size | Contents |
+|---|---|---|
+| `maux-rescue.hdv` (this) | 2 MiB | boot kernel + 19 rescue tools + `/etc` banner/rc |
+| play image (`play.po`) | 4 MiB | full UTILS roster minus exclusions, MAN pages, DEMO samples |
+| full image (`full.po`) | 32 MiB (65535 blocks) | everything: toolchain, `/usr/src`, LIBA, demos |
+
+2 MiB is the smallest volume that holds the play kernel segments with
+the rescue roster and leaves working headroom on the target disk for
+recovery scratch files; it copies fast to Drive 7 media and carries no
+payload that could confuse a recovery (`as`/`ld`/`nas`/`make`/`plasma`
+toolchain, network daemons, and demo data all stay on the workstation
+images). The cost is real: no `fsck`-style checker and no
+memory/process extras (`free`) exist in-tree to stage — recovery here
+is manual (`df`, `ps`, `dd`, `mount`) by design.
+
+## Build & verify
+
+```sh
+# in a fresh worktree: seed inputs first (symlink toolchains/.install and
+# third_party/src/maux-patched from a built tree, or run
+# os/maux/build.sh patched to build them from this branch)
+scripts/build-rescue-image.sh --dry-run          # manifest + input hashes
+scripts/build-rescue-image.sh                    # -> build/disks/maux-rescue.hdv
+scripts/test-rescue-image-host.sh                # HOST suite (rebuilds x2, compares SHA-256)
+```
+
+The HOST suite asserts: boot blocks byte-equal to the carrier's;
+volume mounts/walks clean; every required tool present; every excluded
+daemon/heavy tool absent; SHA-256 identical across two fresh builds;
+size exactly 2 MiB. An optional one-boot headless MAME `-nothrottle`
+self-smoke of the committed build is allowed by the brief (container
+`a2-1563-smoke`, no `/dev/ttyUSB0`); independent MAME qualification
+stays with Agent 6.

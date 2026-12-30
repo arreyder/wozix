@@ -1,0 +1,124 @@
+From: apple2-lab (local port patch, not upstream)
+Subject: [PATCH] sha256sum: full one-shot CoGS HASH frame + WOZIX_OFFLOAD_TRACE
+
+A2-1832 (GitHub #14): `sha256sum /bin/msh.real` (46 KiB) took 211.81 s
+on a real A2CoGS fw 1.51 card and nothing said the card was unused.
+HASH ($30) is one-shot -- data_len must equal the frame's payload, the
+host-to-card limit is 2,048 bytes and the card exposes no SHA-256
+midstate -- so a 46 KiB input is 65C02 software by protocol, and the
+0008 offer was capped lower again at the owned service's 1,037-byte
+staging frame.
+
+This reads each input straight into one whole HASH frame buffer
+(COGS_HASH_HDR + COGS_HASH_MAX + 1 probe byte) and offers it through
+cogs_sha256_offer() / cogs_aq_hash_frame() (sdk/maux cogs_sha.c), so
+every input up to the card's 2,045-byte limit goes to the card with no
+second copy, and streams longer files through the same buffer in
+2 KiB reads. WOZIX_OFFLOAD_TRACE=1 prints, per input, on stderr:
+  sha256sum: <file>: backend=cogs
+  sha256sum: <file>: backend=sw reason=<offload_disabled|too_large|
+                                         no_card|busy|card_error>
+WOZIX_NO_OFFLOAD=1 / WOZIX_OFFLOAD=0 still force software with no card
+I/O. Digest bytes and stdout are unchanged.
+---
+--- a/sha256sum.c
++++ b/sha256sum.c
+@@ -9,6 +9,7 @@
+ 
+ #include <cogs.h>
+ #include <cogs_port.h>
++#include <cogs_sha.h>
+ #include <wpu.h>
+ #include <kstat.h>
+ #include <maux.h>
+@@ -40,7 +41,18 @@
+  * whole, a larger one feeds the slurped prefix into the software state and
+  * streams the rest, exactly as cryptsum did. */
+ 
+-static unsigned char cogssha_buf[COGS_HASH_AQ_MAX + 1];
++/* A2-1832 (GitHub #14): the buffer is one whole HASH frame -- the 6-byte
++ * header gap, then COGS_HASH_MAX data bytes, then one probe byte that tells
++ * a 2,045-byte file from a longer one -- so the card gets its full one-shot
++ * frame with no second copy (cogs_aq_hash_frame), and the software path
++ * streams the rest of a large file through the same 2 KiB buffer instead of
++ * a BUFSIZ soft-stack array (fewer, larger reads; file I/O is most of this
++ * tool's cost).  Inputs over COGS_HASH_MAX are software by protocol: HASH on
++ * fw 1.51 is one-shot with no continuation.  WOZIX_OFFLOAD_TRACE=1 names the
++ * engine and the fallback reason per input on stderr (cogs_sha.h). */
++#define SHA_DATA	(cogssha_buf + COGS_HASH_HDR)
++#define SHA_CAP		(COGS_HASH_MAX + 1u)
++static unsigned char cogssha_buf[COGS_HASH_HDR + COGS_HASH_MAX + 1];
+ 
+ /* Between two empty polls, give the card the same 6-tick wait the other
+  * Phase C callers use; the submit deadline ends a silent card. */
+@@ -53,57 +65,35 @@
+ 		(void)maux_poll(0, tick.ticks + 6);
+ }
+ 
+-/* One card round trip, the same sequence as the other Phase C callers:
+- * cogs_open_default proves the card (SYS_KSTAT op 3, else the read-only
+- * slot scan) and takes the lease; cogs_aq_hash_once submits, polls to the
+- * $B0 reply and closes the session on every path.  0 = digest in md,
+- * -1 = fall back. */
+-static int
+-cogs_sha256(const unsigned char *data, size_t len, uint8_t *md)
+-{
+-	static struct cogs_aq aq;
+-	static struct cogs_port port;
+-
+-	if (!maux_offload_enabled())
+-		return -1;	/* WOZIX_NO_OFFLOAD=1: software path, no card I/O */
+-	if (len > COGS_HASH_AQ_MAX)
+-		return -1;
+-	if (cogs_open_default(&aq, &port, 0) != 0)
+-		return -1;	/* absent, ENOSYS scan miss, or a busy lease */
+-	return cogs_aq_hash_once(&aq, data, (unsigned)len, md, 10000,
+-				 cogs_yield);
+-}
+-
+ /* cryptsum, plus the card offer for inputs that fit one HASH frame. */
+ static int
+ sha256sum_fd(int fd, const char *f, uint8_t *md, size_t sz)
+ {
+ 	size_t got = 0;
+-	ssize_t n;
++	ssize_t n = 0;
++	const char *why;
+ 
+ 	(void)sz;
+-	while (got < sizeof cogssha_buf &&
+-	       (n = read(fd, cogssha_buf + got,
+-			 sizeof cogssha_buf - got)) > 0)
++	while (got < SHA_CAP &&
++	       (n = read(fd, SHA_DATA + got, SHA_CAP - got)) > 0)
+ 		got += (size_t)n;
+ 	if (n < 0) {
+ 		weprintf("%s: read error:", f);
+ 		return 1;
+ 	}
+-/* A2-1653: honor the global offload override (WOZIX_NO_OFFLOAD=1 /
+- * WOZIX_OFFLOAD=0) so the CoGS HASH offer can be A/B'd against the
+- * 65C02 software SHA-256 with identical output. */
+-	if (got <= COGS_HASH_AQ_MAX && maux_offload_enabled() &&
+-	    cogs_sha256(cogssha_buf, got, md) == 0)
++	if (cogs_sha256_offer(cogssha_buf, (unsigned)got, got > COGS_HASH_MAX,
++			      md, &why, cogs_yield) == 0) {
++		cogs_sha_trace("sha256sum", f, NULL);
+ 		return 0;
++	}
++	cogs_sha_trace("sha256sum", f, why);
+ 	/* Software: the slurped prefix first, then stream the rest. */
+ 	sha256_ops.init(sha256_ops.s);
+ 	if (got > 0)
+-		sha256_ops.update(sha256_ops.s, cogssha_buf, got);
+-	if (got > COGS_HASH_AQ_MAX) {
+-		uint8_t buf[BUFSIZ];
+-		while ((n = read(fd, buf, sizeof buf)) > 0)
+-			sha256_ops.update(sha256_ops.s, buf, (size_t)n);
++		sha256_ops.update(sha256_ops.s, SHA_DATA, got);
++	if (got > COGS_HASH_MAX) {
++		while ((n = read(fd, SHA_DATA, SHA_CAP)) > 0)
++			sha256_ops.update(sha256_ops.s, SHA_DATA, (size_t)n);
+ 		if (n < 0) {
+ 			weprintf("%s: read error:", f);
+ 			return 1;

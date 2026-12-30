@@ -1,0 +1,189 @@
+From f891d4e49b335632a5dc3bb0340e045397075393 Mon Sep 17 00:00:00 2001
+From: apple2-lab <apple2-lab@wozix.invalid>
+Date: Wed, 23 Dec 2026 19:17:20 -0600
+Subject: [PATCH] [PATCH] A2-896: direct boot: a session id for every process;
+ a look
+
+ at a program
+
+Byte 6 of a pid's signal row (it was spare) names the leader of the login or
+getty session the process belongs to; spawn and fork copy it. SYS_CRED op 5
+starts a session (the caller's own pid), op 6 reads a pid's. A dead leader or
+middle process does not lose its descendants: init adopts them but the byte
+stays, so a getty or login can still find and hang up all of them.
+
+A warm spawn (a freed bank still holding the program, reused with no OPEN)
+looked at the file only for its modification time, so neither the x bit nor
+the set-user-ID bit was ever asked of the VFS: anyone could run a root-only
+program that someone had run a moment before. The loader's GET_FILE_INFO and
+the warm probe now set K_XGFI around the call (PMLI_GFI_EXEC) so the VFS bank
+asks for x and notes a set-user-ID file; K_SUID is cleared before the bank is
+chosen.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ inc/sc.proc.equ         | 12 ++++++++++++
+ src/kernel/process2.s   |  4 ++--
+ src/kernel/procsig.s    |  5 ++++-
+ src/kernel/procspawn2.s | 25 +++++++++++++++++++++++--
+ src/kernel/procspawn3.s | 19 +++++++++++++++++--
+ 5 files changed, 58 insertions(+), 7 deletions(-)
+
+diff --git a/inc/sc.proc.equ b/inc/sc.proc.equ
+index 8eb833a..d7fb1cf 100644
+--- a/inc/sc.proc.equ
++++ b/inc/sc.proc.equ
+@@ -478,6 +478,18 @@ SYS_CRED    equ   36
+ CRED_GET    equ   0
+ CRED_SETUID equ   3
+ CRED_SETGID equ   4
++* -- A2-896: a session is a byte per process, the pid of its
++* -- leader (0 = none), kept in the spare byte 6 of the signal
++* -- row: spawn and fork copy it to the child, so it names who
++* -- is still part of a login or a getty session after the
++* -- leader or a middle process has died and init has adopted
++* -- the rest.
++* --   op 5 CRED_SETSID   the caller starts a session: its own
++* --                      pid. Returns it in A.
++* --   op 6 CRED_GETSID   a = a pid: its session, in A (0 if
++* --                      none or the slot is free).
++CRED_SETSID equ   5
++CRED_GETSID equ   6
+ * -- SYS_XUNLINK (apple2-lab local, patch 0046, cutseg.s
+ * -- CSEG_XU via procdev.s CSEG_XU_TRAMP): atomic, type-
+ * -- constrained DESTROY. Parm is 3 bytes [mode,
+diff --git a/src/kernel/process2.s b/src/kernel/process2.s
+index 5742012..8ec3f1e 100644
+--- a/src/kernel/process2.s
++++ b/src/kernel/process2.s
+@@ -89,7 +89,8 @@ PRC_SPAWN
+             bne   :ldresume
+             jsr   LZ_WANT_SET
+ 
+-:haveimg    jsr   PRC_ALLC_BANK
++:haveimg    stz   K_SUID                 ;A2-893: no set-user-ID file yet
++            jsr   PRC_ALLC_BANK
+             bcc   :bankok
+             rts
+ :bankok     sta   PRC_CHLD_BANK
+@@ -98,7 +99,6 @@ PRC_SPAWN
+             sta   PRC_PAR_PID
+             sta   LDR_RUN                ;A2-885: a ^C now stops this
+             stz   LDR_INT                ;load (procspawn3.s :rdloop)
+-            stz   K_SUID                 ;A2-893: no set-user-ID file yet
+ 
+             lda   PRC_CHLD_BANK
+             jsr   PRC_STMP_BANK
+diff --git a/src/kernel/procsig.s b/src/kernel/procsig.s
+index 4318035..f1a03bb 100644
+--- a/src/kernel/procsig.s
++++ b/src/kernel/procsig.s
+@@ -61,7 +61,7 @@ PSGBT_HI    dfb   $00,$00,$00,$00,$00,$00,$00,$00
+ PRC_SIG_RD  jsr   PRC_SIGROW
+             stz   BANKSEL
+             lda   #0
+-            ldx   #6
++            ldx   #7                   ;A2-896: +6 is the session
+             jmp   PCB_RD_FIELDS
+ 
+ *---------------------------------------------------------------
+@@ -182,6 +182,9 @@ PRC_SIG_INH sta   PSG_PID              ;parent, briefly
+             lda   K_PCB_SCRATCH+3
+             ldy   #3
+             jsr   PRC_SIGWRB
++            lda   K_PCB_SCRATCH+6      ;A2-896: the session, both
++            ldy   #6                   ;modes (row byte 6 was spare)
++            jsr   PRC_SIGWRB
+             lda   PSG_MODE
+             beq   :out                 ;spawn: CATCH stays DFL
+             lda   K_PCB_SCRATCH+0      ;fork: CATCH copies too
+diff --git a/src/kernel/procspawn2.s b/src/kernel/procspawn2.s
+index d3cb495..ee55957 100644
+--- a/src/kernel/procspawn2.s
++++ b/src/kernel/procspawn2.s
+@@ -1029,6 +1029,7 @@ K_UID_LO    ds    PCB_COUNT
+ K_UID_HI    ds    PCB_COUNT
+ K_GID       ds    PCB_COUNT
+ K_SUID      ds    4
++K_XGFI      ds    1                 ;1 while PMLI_GFI_EXEC is in the MLI
+ 
+ *-- PRC_CRED -- SYS_CRED, parm {op, a, b} (inc/sc.proc.equ). The
+ *-- answer to a read comes back in A.
+@@ -1041,8 +1042,9 @@ PRC_CRED    lda   #3
+             cmp   #CRED_SETUID
+             bcc   :get
+             cmp   #CRED_SETGID+1
+-            bcs   :bad
+-            tay                   ;Y = 3 or 4
++            bcc   :sets
++            jmp   :sess
++:sets       tay                   ;Y = 3 or 4
+             lda   K_UID_LO,x
+             ora   K_UID_HI,x
+             beq   :priv           ;root may set anything
+@@ -1078,6 +1080,25 @@ PRC_CRED    lda   #3
+             lda   K_UID_LO,x
+             jmp   PRC_RET_OK_A
+ :off        dfb   0,PCB_COUNT,PCB_COUNT*2
++*-- A2-896: the session id, byte 6 of a pid's signal row
++:sess       cmp   #CRED_SETSID
++            beq   :setsid
++            cmp   #CRED_GETSID
++            bne   :badj
++            lda   PRC_PARM+1      ;a pid
++            cmp   #PCB_COUNT
++            bcs   :badj
++            jsr   PRC_SIG_RD
++            lda   K_PCB_SCRATCH+6
++            jmp   PRC_RET_OK_A
++:setsid     lda   K_CURPID
++            jsr   PRC_SIG_RD      ;the row pointer, BANKSEL 0
++            lda   K_CURPID
++            ldy   #6
++            jsr   PRC_SIGWRB
++            lda   K_CURPID
++            jmp   PRC_RET_OK_A
++:badj       jmp   :bad
+ 
+ *-- PRC_CRED_INH -- A = parent pid, X = child pid: the parent's pair
+ PRC_CRED_INH
+diff --git a/src/kernel/procspawn3.s b/src/kernel/procspawn3.s
+index 7b0b3ca..56ef9c3 100644
+--- a/src/kernel/procspawn3.s
++++ b/src/kernel/procspawn3.s
+@@ -76,7 +76,7 @@ PRC_LD_FL_IMG
+             ldy   #VH_GFI             ;A2-721: VFS probe first
+             jsr   VFS_HOOK            ;(mount-safe; post-cutover
+             bcc   :vfsgfi             ;the only path that works)
+-            jsr   PMLI_GFI_CALL
++            jsr   PMLI_GFI_EXEC       ;A2-896: a look at a program
+             beq   :gfiok
+ *-- cannot read the metadata: let the OPEN below report the real
+ *-- error, and load at the floor as every image did before L3b
+@@ -429,7 +429,22 @@ PRC_GFI_PATH
+             sta   PML_GFI_PARMS+MLI_PATHLO
+             lda   #>PRC_PATHBUF
+             sta   PML_GFI_PARMS+MLI_PATHHI
+-            jmp   PMLI_GFI_CALL
++            jmp   PMLI_GFI_EXEC
++
++*---------------------------------------------------------------
++* PMLI_GFI_EXEC -- A2-896: PMLI_GFI_CALL for a program about to be
++* run (the loader's own look, and the warm-spawn freshness probe,
++* which then skips the OPEN). K_XGFI tells the VFS bank so: it
++* asks for x on the file, which a warm hit would otherwise never
++* ask, and notes a set-user-ID file for the child. A, Z as
++* PMLI_GFI_CALL leaves them (stz changes no flag).
++*---------------------------------------------------------------
++PMLI_GFI_EXEC
++            lda   #1
++            sta   K_XGFI
++            jsr   PMLI_GFI_CALL
++            stz   K_XGFI
++            rts
+ 
+ *---------------------------------------------------------------
+ * PRC_SET_ENTRY -- IN: A = the child's bank. Repoints the frame
+-- 
+2.53.0
+

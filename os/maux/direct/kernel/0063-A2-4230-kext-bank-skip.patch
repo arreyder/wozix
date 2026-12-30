@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: a2-agent-6 <agent-6@wozix.invalid>
+Date: Tue, 29 Dec 2026 20:50:00 -0600
+Subject: [PATCH] A2-4230: exclude the dedicated KEXT bank from the process pool
+
+PRC_BANKPROBE now skips the $55 placement byte (A2K_ZP_KEXT, published by
+a2boot's jump_kernel as banks-4 at 9+ banks and $FF below) alongside the
+tmpfs $53 and VFS $54 reservations. The dedicated kernel extension bank is
+never handed to user processes, the free list or the pool.
+---
+ src/kernel/process.s | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/src/kernel/process.s b/src/kernel/process.s
+index 5a1f478..b02edd0 100644
+--- a/src/kernel/process.s
++++ b/src/kernel/process.s
+@@ -730,13 +730,15 @@ PRC_BANKPROBE
+             cpx   #2               ;bank 1 keeps pid 1 (playtestb.s)
+             bcc   :next
+             cpx   $53              ;the tmpfs placement, 0 = none
+             beq   :next
+             cpx   $54              ;the VFS placement (A2-1108)
+             beq   :next
++            cpx   $55              ;the KEXT placement, $FF = none (A2-4230)
++            beq   :next
+ :norm       ldy   PRC_FREE_CNT
+             cpy   #PBP_FLCAP
+             bcs   :pool
+             txa
+             sta   PRC_FREE_LIST,y
+             inc   PRC_FREE_CNT
+             bra   :next
+--
+2.53.0

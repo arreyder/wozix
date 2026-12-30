@@ -1,0 +1,21 @@
+A2-1037: use the bounded Bank-59 assembly clear on direct builds
+
+--- a/os/maux/vfs/minix_ro.c
++++ b/os/maux/vfs/minix_ro.c
+@@ -14,6 +14,7 @@
+ 
+ __attribute__((weak)) void mx_irq_gap(void) {}
+ 
++#ifndef __mos__ /* The direct 65C02 build uses b59asm.s. */
+ /* Zero p[from..to) with an interrupt gap before every MX_GAP_BYTES. */
+ void mx_zero(uint8_t *p, unsigned from, unsigned to)
+ {
+@@ -27,6 +28,8 @@
+     }
+ }
+ 
++#endif
++
+ /* A2-614: 64-byte copy, 8x unrolled (libc memcpy costs ~1,390 cycles for an
+  * inode on the 6502; this is about half). */
+ void mx_copy64(void *dst, const void *src)

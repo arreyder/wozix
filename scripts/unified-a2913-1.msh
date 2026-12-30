@@ -1,0 +1,42 @@
+# A2-913 part 1: unified Direct Minix workstation card, one-boot qualification.
+# Staged at /root/a2913-1.msh and run as `msh /root/a2913-1.msh`.
+# Kept well under 4 KiB: msh slurps the whole script into its ~9.7 KiB heap
+# (__heap_default_limit = $BF00-$800-__heap_start), so a bigger file dies with
+# `msh: oom` before its first echo.
+# The /tmp file test runs before credtest so that `ls /tmp` is empty afterwards
+# (credtest leaves its own /tmp/ct tree behind).
+echo UNIFIED-BOOT-OK
+echo U01
+id
+echo U02
+lsslot
+echo U03
+lsblk
+echo U04
+free
+echo U05
+df /
+echo U06
+echo BIN=$(lsx -l /bin | wc -l)
+echo U07
+date
+echo U08
+settime 2026-12-11 19:30:55
+date
+echo U09
+echo clock > /root/a2913-clock
+ls -l /root/a2913-clock
+echo U10
+echo A2913-FILE-OK > /tmp/a2913.txt
+cat /tmp/a2913.txt
+rm /tmp/a2913.txt
+ls /tmp/a2913.txt
+echo TMPLEFT=$(ls /tmp | wc -l)
+echo U11
+credtest
+echo U12
+resvtest
+echo U13
+sync
+echo U14
+echo UNIFIED-PART1-DONE

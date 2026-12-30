@@ -1,0 +1,206 @@
+A2-3624: Bank-59 headroom reclaim, slice 1 (behavior-neutral).
+
+- minix_rw.c: keep mx_rename and mx_link out of line so LTO does not fold
+  their large frames into do_pair (measured 348 B of Bank-59 text saved);
+  share rw_pathbuf with rw_ppath and rw_newname with rw_pname (the rename
+  scratch lifetimes above are disjoint, and mx_unlink/mx_rmdir(new_path)
+  refill rw_pname with the same basename already held in rw_newname):
+  161 B of .bss saved.
+- minix_ro.c: move the double-indirect block-map tail into the out-of-line
+  mx_zone_slot_dbl helper, keeping the hot direct/single-indirect walk in
+  mx_zone_slot smaller (allocation, validation, and re-fetch semantics
+  unchanged): 75 B of text saved.
+- Combined patch (tmpfs build): -423 B .text, -161 B .bss, -3 B alignment
+  = +587 B Bank-59 headroom.
+
+--- a/os/maux/vfs/minix_rw.c
++++ b/os/maux/vfs/minix_rw.c
+@@ -1051,11 +1051,16 @@
+  * so they live here instead of on the stack. Single-threaded Bank-59 C
+  * never re-enters the VFS (IRQ handlers do not call it) and the harnesses
+  * are single-threaded too: sequential use only. mx_rename extracts both
+- * names up front; rw_under borrows rw_pathbuf only after mx_rename has no
+- * split live in it. */
+-static char rw_pathbuf[RW_PATH_MAX];
++ * names up front.
++ * A2-3624: Bank-59 headroom reclaim. rw_pathbuf is live only for
++ * mx_rename's two parent lookups, before the target removal (mx_unlink /
++ * mx_rmdir) refills rw_ppath, so the two path buffers share one 130-byte
++ * array. Those removal helpers refill rw_pname with the same new_path
++ * basename that mx_rename already holds in rw_newname, so one name buffer
++ * serves both too. Saves 161 B of .bss. */
++#define rw_pathbuf rw_ppath
+ static char rw_oldname[MX_NAME_MAX + 1];
+-static char rw_newname[MX_NAME_MAX + 1];
++#define rw_newname rw_pname
+
+ /* A2-696: full rename. Same-dir renames (the overwrite target, if any, is
+  * fully removed first) rewrite the source dirent in place (one 32 B write
+@@ -1067,6 +1072,10 @@
+  * budget (see the check below). Every step is a full mx_flush barrier,
+  * so a failure return still leaves a consistent image (the rename just
+  * did not complete). */
++/* A2-3624: keep this large cold writer out of line: LTO otherwise folds
++ * it into do_pair and grows Bank-59 text by 257 B (measured; outlining
++ * both rename and link saved more than either alone). */
++__attribute__((noinline))
+ int mx_rename(mx_fs_t *fs, const char *old_path, const char *new_path)
+ {
+     /* A2-696: paths and names live in rw_pathbuf/rw_oldname/rw_newname
+@@ -1187,6 +1196,8 @@
+  * lands; a cut in between leaves nlinks one too high with the single
+  * existing name still resolving (the accepted fixable-skew class,
+  * never dangling). A rw_dir_add failure rolls the count back. */
++/* A2-3624: out of line for the same LTO/headroom reason as mx_rename. */
++__attribute__((noinline))
+ int mx_link(mx_fs_t *fs, const char *old_path, const char *new_path)
+ {
+     uint16_t pino = 0, oino = 0, xino = 0;
+--- a/os/maux/vfs/minix_ro.c
++++ b/os/maux/vfs/minix_ro.c
+@@ -430,6 +430,75 @@
+  * allocates and zeroes missing levels (re-fetching the master after
+  * an alloc evicts it, exactly as before) and never returns a NULL
+  * slot on MX_OK. */
++/* A2-3624: out-of-line the double-indirect tail (blocks 522..) so the hot
++ * direct/single-indirect walk in mx_zone_slot keeps a smaller frame;
++ * behavior is unchanged. */
++static __attribute__((noinline)) int mx_zone_slot_dbl(mx_fs_t *fs, mx_inode_t *in,
++                                                     uint32_t block, int mut,
++                                                     uint8_t **slot_out)
++{
++    uint8_t *p;
++    uint32_t idx = block / MX_INDIRECT_PER;
++    uint32_t dbl = in->zone[8];
++    uint32_t sub;
++    if (dbl == 0) {
++        if (!mut) {
++            *slot_out = 0;
++            return MX_OK;
++        }
++        dbl = mx_alloc_zone_for_slot(fs);
++        if (!dbl)
++            return MX_ENOSPC;
++        in->zone[8] = dbl;
++        p = mx_cache_get_mut(fs, dbl);
++        if (!p)
++            return MX_EIO;
++        mx_zero(p, 0u, MX_ZONE_SIZE);
++    } else if (mut) {
++        p = mx_cache_get_mut(fs, dbl);
++        if (!p)
++            return MX_EIO;
++    } else {
++        if (!mx_zone_valid(fs, dbl))
++            return MX_EIO;
++        p = (uint8_t *)mx_cache_get(fs, dbl);
++        if (!p)
++            return MX_EIO;
++    }
++    sub = rd32(p + idx * 4u);
++    if (sub == 0) {
++        if (!mut) {
++            *slot_out = 0;
++            return MX_OK;
++        }
++        sub = mx_alloc_zone_for_slot(fs);
++        if (!sub)
++            return MX_ENOSPC;
++        /* the alloc dirtied the zmap slot and may have evicted
++         * zone[8]'s slot: re-fetch before writing through p. */
++        p = mx_cache_get_mut(fs, in->zone[8]);
++        if (!p)
++            return MX_EIO;
++        wr32(p + idx * 4u, sub);
++        p = mx_cache_get_mut(fs, sub);
++        if (!p)
++            return MX_EIO;
++        mx_zero(p, 0u, MX_ZONE_SIZE);
++    } else if (mut) {
++        p = mx_cache_get_mut(fs, sub);
++        if (!p)
++            return MX_EIO;
++    } else {
++        if (!mx_zone_valid(fs, sub))
++            return MX_EIO;
++        p = (uint8_t *)mx_cache_get(fs, sub);
++        if (!p)
++            return MX_EIO;
++    }
++    *slot_out = p + (block % MX_INDIRECT_PER) * 4u;
++    return MX_OK;
++}
++
+ int mx_zone_slot(mx_fs_t *fs, mx_inode_t *in, uint32_t block, int mut,
+                uint8_t **slot_out)
+ {
+@@ -469,67 +538,8 @@
+         return MX_OK;
+     }
+     block -= MX_INDIRECT_PER;
+-    if (block < (uint32_t)MX_INDIRECT_PER * (uint32_t)MX_INDIRECT_PER) {
+-        uint32_t idx = block / MX_INDIRECT_PER;
+-        uint32_t dbl = in->zone[8];
+-        uint32_t sub;
+-        if (dbl == 0) {
+-            if (!mut) {
+-                *slot_out = 0;
+-                return MX_OK;
+-            }
+-            dbl = mx_alloc_zone_for_slot(fs);
+-            if (!dbl)
+-                return MX_ENOSPC;
+-            in->zone[8] = dbl;
+-            p = mx_cache_get_mut(fs, dbl);
+-            if (!p)
+-                return MX_EIO;
+-            mx_zero(p, 0u, MX_ZONE_SIZE);
+-        } else if (mut) {
+-            p = mx_cache_get_mut(fs, dbl);
+-            if (!p)
+-                return MX_EIO;
+-        } else {
+-            if (!mx_zone_valid(fs, dbl))
+-                return MX_EIO;
+-            p = (uint8_t *)mx_cache_get(fs, dbl);
+-            if (!p)
+-                return MX_EIO;
+-        }
+-        sub = rd32(p + idx * 4u);
+-        if (sub == 0) {
+-            if (!mut) {
+-                *slot_out = 0;
+-                return MX_OK;
+-            }
+-            sub = mx_alloc_zone_for_slot(fs);
+-            if (!sub)
+-                return MX_ENOSPC;
+-            /* the alloc dirtied the zmap slot and may have evicted
+-             * zone[8]'s slot: re-fetch before writing through p. */
+-            p = mx_cache_get_mut(fs, in->zone[8]);
+-            if (!p)
+-                return MX_EIO;
+-            wr32(p + idx * 4u, sub);
+-            p = mx_cache_get_mut(fs, sub);
+-            if (!p)
+-                return MX_EIO;
+-            mx_zero(p, 0u, MX_ZONE_SIZE);
+-        } else if (mut) {
+-            p = mx_cache_get_mut(fs, sub);
+-            if (!p)
+-                return MX_EIO;
+-        } else {
+-            if (!mx_zone_valid(fs, sub))
+-                return MX_EIO;
+-            p = (uint8_t *)mx_cache_get(fs, sub);
+-            if (!p)
+-                return MX_EIO;
+-        }
+-        *slot_out = p + (block % MX_INDIRECT_PER) * 4u;
+-        return MX_OK;
+-    }
++    if (block < (uint32_t)MX_INDIRECT_PER * (uint32_t)MX_INDIRECT_PER)
++        return mx_zone_slot_dbl(fs, in, block, mut, slot_out);
+     if (!mut) { /* triple-indirect: read as a hole (never allocated) */
+         *slot_out = 0;
+         return MX_OK;

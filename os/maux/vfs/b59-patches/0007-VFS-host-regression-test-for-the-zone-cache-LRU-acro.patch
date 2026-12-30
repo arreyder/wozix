@@ -1,0 +1,68 @@
+From 5f2e90b0a7af1fb122d56769d0bdfe4d6ca00a76 Mon Sep 17 00:00:00 2001
+From: Agent 3 <agent-3@wozix.invalid>
+Date: Tue, 8 Dec 2026 09:34:07 -0600
+Subject: [PATCH] VFS: host regression test for the zone-cache LRU across the
+ 8-bit wrap (A2-622)
+
+---
+ os/maux/vfs/minix_ro_host_test.c | 37 ++++++++++++++++++++++++++++++++
+ 1 file changed, 37 insertions(+)
+
+diff --git a/os/maux/vfs/minix_ro_host_test.c b/os/maux/vfs/minix_ro_host_test.c
+index bc10669..40ce053 100644
+--- a/os/maux/vfs/minix_ro_host_test.c
++++ b/os/maux/vfs/minix_ro_host_test.c
+@@ -345,6 +345,42 @@ static void check_lookup_edges(mx_fs_t *fs)
+ 
+ /* A2-552 Fix 4: with all valid cache slots at age 0xFF, mx_pick_victim must
+  * still choose a victim (<=) rather than return -1. */
++/* A2-622 (A2-616 N-a): the zone cache's LRU across the 8-bit age wrap.
++ * Three hot zones (an inode zone and two index zones in a big read) plus a
++ * stream of cold data zones: after the first pass every hot touch must hit
++ * and every cold touch must miss exactly once, for far more than 256
++ * touches. Before A2-609's mx_touch the ages wrapped every 256 touches, the
++ * just-touched hot slot became the next victim and hot zones started to
++ * miss. */
++static void check_cache_wrap(const char *img)
++{
++    mx_fs_t fs;
++    blkctx_t ctx;
++    /* 5 touches per iteration: 256 is not a multiple of 5, so the hot
++     * stamps straddle every wrap (a period dividing 256 never would). */
++    const uint32_t hot[4] = { 2, 3, 4, 2 };
++    unsigned it, k, hot_miss = 0, cold_extra = 0;
++    if (open_mount(&fs, &ctx, img, 0) != MX_OK) { CHECK(0, "wrap: mount"); return; }
++    for (k = 0; k < 3; ++k)
++        (void)mx_cache_get(&fs, hot[k]);           /* first pass: load the hot set */
++    for (it = 0; it < 400; ++it) {                 /* 2000 touches, 7 wraps */
++        uint32_t cold = 40u + (it % 200u);         /* data zones, never hot */
++        uint32_t m0;
++        for (k = 0; k < 4; ++k) {
++            m0 = fs.cache_misses;
++            if (!mx_cache_get(&fs, hot[k])) { CHECK(0, "wrap: hot read"); close(ctx.fd); return; }
++            hot_miss += fs.cache_misses - m0;
++        }
++        m0 = fs.cache_misses;
++        if (!mx_cache_get(&fs, cold)) { CHECK(0, "wrap: cold read"); close(ctx.fd); return; }
++        cold_extra += (fs.cache_misses - m0) != 1u;
++    }
++    CHECK(hot_miss == 0 && cold_extra == 0,
++          "zone cache LRU across the 8-bit wrap: 2000 touches, hot misses %u (want 0), "
++          "cold touches not missing once %u (want 0)", hot_miss, cold_extra);
++    close(ctx.fd);
++}
++
+ static void check_cache_tiebreak(const char *img)
+ {
+     blkctx_t ctx;
+@@ -604,6 +640,7 @@ int main(int argc, char **argv)
+     check_corrupt_magic(dir);
+     check_sparse_hole(a2minix, dir);
+     check_cache_tiebreak(hostimg);
++    check_cache_wrap(hostimg);
+     check_hostile(dir, a2minix);
+ 
+     /* --- mkfs.minix-built image --- */
+-- 
+2.53.0
+

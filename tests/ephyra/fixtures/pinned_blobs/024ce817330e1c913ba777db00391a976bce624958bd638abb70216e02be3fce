@@ -1,0 +1,576 @@
+#!/usr/bin/env python3
+"""A2-1759 differential correctness for the cmp/strings/comm ports.
+
+Host:   the production source compiled by cc, run as a real process against
+        real fixture files.
+Guest:  the base (454b9d29) and new sources compiled with the maux driver and
+        run under a2emu65 with raw-I/O stubs serving the same fixtures.
+Both must match the Python reference (documented sbase semantics) byte for
+byte on stdout, errno-normalized stderr and exit code, for every case.
+
+  python3 -I -B scripts/test-a21759-stream-tools.py [--rounds 2] [--keep]
+"""
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+EMU = Path('~/wozix/tools/a2emu65')
+NM = ROOT / 'toolchains/.install/llvm-mos-repaired/bin/llvm-nm'
+CLANG = 'sdk/maux/bin/mos-maux-clang'
+BASE = 'a2b1b161'
+MAXC = 40
+
+# ------------------------------------------------------------------ refs ----
+
+
+def split_lines(x):
+    out, start = [], 0
+    for k, ch in enumerate(x):
+        if ch == 10:
+            out.append(x[start:k + 1])
+            start = k + 1
+    if start < len(x):
+        out.append(x[start:])
+    return out
+
+
+def linecmp(a, b):
+    m = min(len(a), len(b))
+    if a[:m] != b[:m]:
+        return -1 if a[:m] < b[:m] else 1
+    return (len(a) > len(b)) - (len(a) < len(b))
+
+
+def ref_cmp(files, args):
+    paths = [a for a in args if not (a.startswith('-') and a != '-')]
+    lflag = any('l' in a[1:] for a in args if a.startswith('-') and a != '-')
+    sflag = any('s' in a[1:] for a in args if a.startswith('-') and a != '-')
+    out, err = b'', b''
+    data = []
+    for p in paths:
+        if p == '-':
+            data.append(files.get('-', b''))
+        elif p in files and files[p] is not None:
+            data.append(files[p])
+        else:
+            if not sflag:
+                err += b'cmp: ' + p.encode() + b': <ENOENT>\n'
+            return out, err, 2
+    a, b = data
+    i = j = 0
+    pos = line = 1
+    differ = False
+    names = ['<stdin>' if p == '-' else p for p in paths]
+    while True:
+        ca = a[i] if i < len(a) else -1
+        cb = b[j] if j < len(b) else -1
+        if ca < 0 or cb < 0:
+            if ca < 0 and cb < 0:
+                break
+            if not sflag:
+                err += ('cmp: EOF on %s\n' % names[0 if ca < 0 else 1]).encode()
+            differ = True
+            break
+        if ca == cb:
+            if ca == 10:
+                line += 1
+            i += 1
+            j += 1
+            pos += 1
+            continue
+        if not lflag:
+            if not sflag:
+                out += ('%s %s differ: byte %d, line %d\n'
+                        % (names[0], names[1], pos, line)).encode()
+            differ = True
+            break
+        out += ('%d %o %o\n' % (pos, ca, cb)).encode()
+        differ = True
+        i += 1
+        j += 1
+        pos += 1
+    return out, err, (1 if differ else 0)
+
+
+def fmt_off(off, tfmt):
+    if tfmt == 'd':
+        return ('%8d: ' % off).encode()
+    if tfmt == 'o':
+        return ('%8o: ' % off).encode()
+    return ('%8x: ' % off).encode()
+
+
+def ref_strings(files, args):
+    minlen, tfmt = 4, None
+    operands = []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a.startswith('-') and a != '-':
+            j = 1
+            while j < len(a):
+                if a[j] == 'a':
+                    j += 1
+                elif a[j] == 'n':
+                    v = a[j + 1:] or args[i + 1]
+                    if not a[j + 1:]:
+                        i += 1
+                    minlen = int(v)
+                    break
+                elif a[j] == 't':
+                    v = a[j + 1:] or args[i + 1]
+                    if not a[j + 1:]:
+                        i += 1
+                    tfmt = v[0]
+                    break
+                else:
+                    raise AssertionError(a)
+            i += 1
+            continue
+        operands.append(a)
+        i += 1
+    out, err = b'', b''
+    ret = 0
+    if not operands:
+        operands = ['-']
+    for name in operands:
+        if name == '-':
+            data = files.get('-', b'')
+        elif name in files and files[name] is not None:
+            data = files[name]
+        else:
+            err += b'strings: fopen ' + name.encode() + b': <ENOENT>\n'
+            ret = 1
+            continue
+        off = i = start = 0
+        run = []
+        for c in data:
+            if 0x20 <= c <= 0x7e:
+                if i == 0:
+                    start = off
+                if i < minlen:
+                    run.append(c)
+                    i += 1
+                    if i == minlen:
+                        if tfmt:
+                            out += fmt_off(start, tfmt)
+                        out += bytes(run)
+                else:
+                    out += bytes([c])
+            else:
+                if i == minlen:
+                    out += b'\n'
+                i = 0
+                run = []
+            off += 1
+    return out, err, ret
+
+
+def ref_comm(files, args):
+    show = 7
+    operands = []
+    for a in args:
+        if a.startswith('-') and a != '-':
+            for ch in a[1:]:
+                show &= ~(1 << (ord(ch) - ord('1')))
+        else:
+            operands.append(a)
+    a = files.get(operands[0], b'') or b''
+    b = files.get(operands[1], b'') or b''
+    la, lb = split_lines(a), split_lines(b)
+    out = bytearray()
+
+    def emit(pos, line):
+        if not (show >> pos) & 1:
+            return
+        for k in range(pos):
+            if (show >> k) & 1:
+                out.append(9)
+        out.extend(line)
+
+    ia = ib = 0
+    while ia < len(la) and ib < len(lb):
+        d = linecmp(la[ia], lb[ib])
+        if d == 0:
+            emit(2, la[ia])
+            ia += 1
+            ib += 1
+        elif d < 0:
+            emit(0, la[ia])
+            ia += 1
+        else:
+            emit(1, lb[ib])
+            ib += 1
+    while ia < len(la):
+        emit(0, la[ia])
+        ia += 1
+    while ib < len(lb):
+        emit(1, lb[ib])
+        ib += 1
+    return bytes(out), b'', 0
+
+
+# ----------------------------------------------------------------- cases ----
+
+TS = 'the quick brown fox jumps over the lazy dog. '
+
+
+def cmp_cases():
+    c = [
+        (dict(f1=b'a\nb\nc\n', f2=b'a\nb\nc\n'), ['cmp', 'f1', 'f2']),
+        (dict(f1=b'a\nb\nc\n', f2=b'a\nbX\nc\n'), ['cmp', 'f1', 'f2']),
+        (dict(f1=b'aXc\n', f2=b'aYc\n'), ['cmp', 'f1', 'f2']),
+        (dict(f1=b'abc', f2=b'abd'), ['cmp', 'f1', 'f2']),
+        (dict(f1=b'ab\ncd\n', f2=b'ab\n'), ['cmp', 'f1', 'f2']),
+        (dict(f1=b'', f2=b'x'), ['cmp', 'f1', 'f2']),
+        (dict(f1=b'', f2=b''), ['cmp', 'f1', 'f2']),
+        (dict(f1=b'x\ny\nz', f2=b'x\ny\nQ'), ['cmp', 'f1', 'f2']),
+        (dict(f1=b'\x80\x81\x82', f2=b'\x80\x91\x82'), ['cmp', 'f1', 'f2']),
+        (dict(f1=b'aXcYe', f2=b'aYcXe'), ['cmp', '-l', 'f1', 'f2']),
+        (dict(f1=b'ab', f2=b'abcd'), ['cmp', '-l', 'f1', 'f2']),
+        (dict(f1=b'ab\n', f2=b'ab\n'), ['cmp', '-s', 'f1', 'f2']),
+        (dict(f1=b'ab\n', f2=b'ab\nc\n'), ['cmp', '-s', 'f1', 'f2']),
+        (dict(f1=b'one\ntwo\n', f2=b'one\ntwo\n'), ['cmp', 'missing', 'f1']),
+        (dict(f1=b'abc\ndef\n', f2=b''), ['cmp', 'f1', 'missing']),
+        ({'f1': b'same\n', '-': b'same\n'}, ['cmp', '-', 'f1']),
+        ({'f1': b'same\n', '-': b'samf\n'}, ['cmp', '-', 'f1']),
+        (dict(f1=b'X\n' * 4, f2=b'X\n' * 3 + b'Y\n'), ['cmp', 'f1', 'f2']),
+        (dict(f1=b'0123456789', f2=b'012345678x'), ['cmp', '-l', 'f1', 'f2']),
+        (dict(f1=(TS * 4).encode(), f2=(TS * 4).encode()),
+         ['cmp', 'f1', 'f2']),
+    ]
+    return c
+
+
+def strings_cases():
+    mk = lambda *parts: b''.join(parts)
+    c = [
+        (dict(f1=b'a\x00bbbb\x00ccccc\x00' + b'd' * 8 + b'\x00'),
+         ['strings', 'f1']),
+        (dict(f1=mk(b'ab\x00abc\x00', b'wxyz\x00' + b'q' * 5)),
+         ['strings', '-n', '1', 'f1']),
+        (dict(f1=mk(b'ab\x00abc\x00', b'wxyz\x00' + b'q' * 5)),
+         ['strings', '-n2', 'f1']),
+        (dict(f1=b'1234567\x0012345678\x00123456789\x00'),
+         ['strings', '-n', '8', 'f1']),
+        (dict(f1=b'\x00hello world\x00tail\x00'), ['strings', '-t', 'd', 'f1']),
+        (dict(f1=b'\x00hello world\x00tail\x00'), ['strings', '-t', 'o', 'f1']),
+        (dict(f1=b'\x00hello world\x00tail\x00'), ['strings', '-t', 'x', 'f1']),
+        (dict(f1=b''), ['strings', 'f1']),
+        (dict(f1=b'abcd'), ['strings', 'f1']),
+        (dict(f1=b'abcd\x00' + b'\x80\xff' + b'efgh\x00'), ['strings', 'f1']),
+        (dict(f1=b'first\x00', f2=b'second\x00'),
+         ['strings', '-t', 'd', 'f1', 'f2']),
+        ({'-': b'stream\x00data\x00'}, ['strings', '-']),
+        (dict(f1=b'okay\x00'), ['strings', 'missing', 'f1']),
+        (dict(f1=b'line one\x00line two\x00'), ['strings', 'f1']),
+        (dict(f1=b'x\x00' + b'z' * 300 + b'\x00' + b'y' * 5),
+         ['strings', 'f1']),
+        (dict(f1=b'\x00short\x00longer run here\x00'), ['strings', '-a', 'f1']),
+        (dict(f1=b'\x00\x01\x02A\x00B\x00'), ['strings', '-n', '1', '-t', 'x', 'f1']),
+        (dict(f1=b'ab\x00' + b'c' * 5 + b'\x00'), ['strings', '-n1', 'f1']),
+    ]
+    return c
+
+
+def comm_cases():
+    a = b'a\nb\nc\n'
+    b = b'a\nx\nc\n'
+    c = [
+        (dict(f1=a, f2=b), ['comm', 'f1', 'f2']),
+        (dict(f1=b'a\nc\n', f2=b'b\nd\n'), ['comm', 'f1', 'f2']),
+        (dict(f1=b'b\na\nc\n', f2=b'a\nb\nd\n'), ['comm', 'f1', 'f2']),
+        (dict(f1=b'a\nc\n', f2=b'a\nb\nc\n'), ['comm', 'f1', 'f2']),
+        (dict(f1=b'', f2=b'a\nb\nc\n'), ['comm', 'f1', 'f2']),
+        (dict(f1=b'a\nb', f2=b'a\nb'), ['comm', 'f1', 'f2']),
+        (dict(f1=a, f2=b), ['comm', '-1', 'f1', 'f2']),
+        (dict(f1=a, f2=b), ['comm', '-2', 'f1', 'f2']),
+        (dict(f1=a, f2=b), ['comm', '-3', 'f1', 'f2']),
+        (dict(f1=a, f2=b), ['comm', '-12', 'f1', 'f2']),
+        (dict(f1=a, f2=b), ['comm', '-13', 'f1', 'f2']),
+        (dict(f1=a, f2=b), ['comm', '-23', 'f1', 'f2']),
+        (dict(f1=a, f2=b), ['comm', '-123', 'f1', 'f2']),
+        (dict(f1=b' x \n\tz\n', f2=b' x \nx\n'), ['comm', 'f1', 'f2']),
+        (dict(f1=b'\x80\n\x81\n', f2=b'\x80\n\x82\n'), ['comm', 'f1', 'f2']),
+        (dict(f1=TS.encode() * 20 + b'\n' + b'b\n',
+              f2=TS.encode() * 20 + b'\n' + b'c\n'), ['comm', 'f1', 'f2']),
+        # 130 x 33-byte lines per side: the readers cross the 4 KiB block
+        # boundary mid-line (124 lines = 4092 B) with small line buffers.
+        (dict(f1=b''.join((b'a %04d ' % k).ljust(32, b'.') + b'\n'
+                          for k in range(130)),
+              f2=b''.join((b'b %04d ' % k).ljust(32, b'.') + b'\n'
+                          for k in range(130))), ['comm', 'f1', 'f2']),
+    ]
+    return c
+
+
+TOOLS = {
+    'cmp': (cmp_cases, ref_cmp),
+    'strings': (strings_cases, ref_strings),
+    'comm': (comm_cases, ref_comm),
+}
+
+
+def norm(b):
+    return b.replace(b'No such file or directory', b'<ENOENT>')
+
+
+# ----------------------------------------------------------------- guest ----
+
+
+def symbols(elf):
+    text = subprocess.check_output([NM, str(elf)], text=True)
+    return {k: int(v, 16) for v, k in re.findall(r'^(\w+) \w (\w+)$', text,
+                                                 re.M)}
+
+
+def c_array(name, data):
+    body = ','.join(str(x) for x in data)
+    return f'static const unsigned char {name}[] = {{{body}}};\n'
+
+
+def build_guest(tool, source_text, cases, tmp, tag, o1, o2):
+    nc = len(cases)
+    decls, bind = [], []
+    for ci, (files, argv) in enumerate(cases):
+        for slot, name in enumerate(('f1', 'f2', '-')):
+            if name in files and files[name] is not None:
+                var = f'g_fx{ci}_{slot}'
+                decls.append(c_array(var, files[name]))
+                bind.append(f'    g_tab[{ci}][{slot}] = {var}; '
+                            f'g_tlen[{ci}][{slot}] = sizeof {var};')
+            else:
+                bind.append(f'    g_tab[{ci}][{slot}] = 0; '
+                            f'g_tlen[{ci}][{slot}] = 0;')
+    args_init = []
+    for ci, (files, argv) in enumerate(cases):
+        args_init.append(f'    g_argc[{ci}] = {len(argv)};')
+        for ai, a in enumerate(argv):
+            args_init.append(f'    g_argv[{ci}][{ai}] = (char *)"{a}";')
+        args_init.append(f'    g_argv[{ci}][{len(argv)}] = 0;')
+    body = f'''/* generated A2-1759 differential driver for {tool} */
+#define main {tool}_prod_main
+{source_text}
+#undef main
+#include <errno.h>
+#include <string.h>
+#include <unistd.h>
+
+#define NC {nc}
+typedef struct {{ const unsigned char *p; unsigned n; }} FX;
+static FX g_fx[3];
+static const unsigned char *g_tab[NC][3];
+static unsigned g_tlen[NC][3];
+static unsigned g_off[3];
+static unsigned char g_out1[{o1}], g_out2[{o2}];
+static unsigned long g_l1, g_l2;
+static volatile unsigned short g_cl1[NC], g_cl2[NC], g_cret[NC];
+static char *g_argv[NC][7];
+static int g_argc[NC];
+
+{''.join(decls)}
+static void g_init_fx(void)
+{{
+{chr(10).join(bind)}
+}}
+
+static void g_init_args(void)
+{{
+{chr(10).join(args_init)}
+}}
+
+ssize_t read(int fd, void *p, size_t n)
+{{
+    int idx = (fd == 0) ? 2 : (fd == 3) ? 0 : (fd == 4) ? 1 : -1;
+    unsigned char *q = (unsigned char *)p;
+    unsigned i;
+
+    if (idx < 0 || !g_fx[idx].p)
+        return 0;
+    if (g_off[idx] >= g_fx[idx].n)
+        return 0;
+    if (n > g_fx[idx].n - g_off[idx])
+        n = g_fx[idx].n - g_off[idx];
+    for (i = 0; i < n; ++i)
+        q[i] = g_fx[idx].p[g_off[idx] + i];
+    g_off[idx] += n;
+    return (ssize_t)n;
+}}
+
+ssize_t write(int fd, const void *p, size_t n)
+{{
+    const unsigned char *q = (const unsigned char *)p;
+    unsigned char *dst = (fd == 1) ? g_out1 : g_out2;
+    unsigned long *len = (fd == 1) ? &g_l1 : &g_l2;
+    size_t i;
+
+    for (i = 0; i < n; ++i) {{
+        if (*len < ((fd == 1) ? sizeof g_out1 : sizeof g_out2))
+            dst[*len] = q[i];
+        ++*len;
+    }}
+    return (ssize_t)n;
+}}
+
+int open(const char *path, int flags, ...)
+{{
+    (void)flags;
+    if (!strcmp(path, "missing")) {{
+        errno = ENOENT;
+        return -1;
+    }}
+    if (path[1] == '2')
+        return 4;
+    return 3;
+}}
+
+int close(int fd) {{ (void)fd; return 0; }}
+
+int main(void)
+{{
+    unsigned c;
+
+    g_init_fx();
+    g_init_args();
+    for (c = 0; c < NC; ++c) {{
+        unsigned long s1 = g_l1, s2 = g_l2;
+        int rc;
+
+        g_off[0] = g_off[1] = g_off[2] = 0;
+        g_fx[0].p = g_tab[c][0];
+        g_fx[0].n = g_tlen[c][0];
+        g_fx[1].p = g_tab[c][1];
+        g_fx[1].n = g_tlen[c][1];
+        g_fx[2].p = g_tab[c][2];
+        g_fx[2].n = g_tlen[c][2];
+        rc = {tool}_prod_main(g_argc[c], g_argv[c]);
+        g_cl1[c] = (unsigned short)(g_l1 - s1);
+        g_cl2[c] = (unsigned short)(g_l2 - s2);
+        g_cret[c] = (unsigned short)rc;
+    }}
+    __asm__ volatile("jmp $0780");
+    return 0;
+}}
+'''
+    src = tmp / f'{tag}.c'
+    src.write_text(body)
+    out = tmp / f'{tag}.bin'
+    r = subprocess.run([CLANG, '-Oz', '-I', 'apps/maux',
+                        '-Wl,--allow-multiple-definition',
+                        '-o', str(out), str(src)],
+                       cwd=ROOT, capture_output=True, text=True)
+    if r.returncode != 0:
+        sys.exit(f'{tag}: build failed\n{r.stdout}\n{r.stderr}')
+    return out
+
+
+def run_guest(binary, sizes):
+    sym = symbols(str(binary) + '.elf')
+    args = []
+    for name in ('g_out1', 'g_out2', 'g_cl1', 'g_cl2', 'g_cret'):
+        args += ['--dump', f'main:0x{sym[name]:04X}:{sizes[name]}']
+    out = subprocess.check_output([str(EMU), '--load', f'main:0x800:{binary}',
+                                   '--pc', '0x800', '--halt-pc', '0x780',
+                                   '--max-cycles', '200000000'] + args,
+                                  text=True)
+    m = re.search(r'HALT=HALT_PC cycles=(\d+)', out)
+    if not m:
+        sys.exit(f'did not halt\n{out}')
+    vals = []
+    for name in ('g_out1', 'g_out2', 'g_cl1', 'g_cl2', 'g_cret'):
+        raw = re.search(rf'main:\$%04X: ([0-9a-fA-F ]+)' % sym[name], out)
+        vals.append(bytes.fromhex(raw.group(1).replace(' ', '')))
+    return vals
+
+
+def check(fail, label, got, want):
+    if got != want:
+        fail.append(f'{label}: got {got[:120]!r} want {want[:120]!r}')
+
+
+def main():
+    rounds = 2
+    if '--rounds' in sys.argv:
+        rounds = int(sys.argv[sys.argv.index('--rounds') + 1])
+    keep = '--keep' in sys.argv
+    tmp = ROOT / 'build/a21759-diff'
+    if tmp.exists():
+        shutil.rmtree(tmp)
+    tmp.mkdir(parents=True)
+    failures = []
+    checks = 0
+    for rnd in range(rounds):
+        for tool, (case_fn, ref) in TOOLS.items():
+            cases = case_fn()
+            refs = [ref(files, argv[1:]) for files, argv in cases]
+            o1 = min(32768, max(4096, sum(len(eo) for eo, _, _ in refs) + 512))
+            o2 = min(4096, max(256, sum(len(ee) for _, ee, _ in refs) + 64))
+            # --- host: production source as a real process ---
+            exe = tmp / f'{tool}-host'
+            subprocess.check_call(['cc', '-std=c99', '-O2', '-Wall', '-Wextra',
+                                   '-o', str(exe), f'apps/maux/{tool}.c'],
+                                  cwd=ROOT)
+            for ci, (files, argv) in enumerate(cases):
+                d = tmp / f'host-{tool}-{ci}'
+                d.mkdir()
+                for name, data in files.items():
+                    if name != '-' and data is not None:
+                        (d / name).write_bytes(data)
+                p = subprocess.run([str(exe)] + argv[1:], cwd=d,
+                                   input=files.get('-', b''),
+                                   capture_output=True)
+                eo, ee, erc = refs[ci]
+                checks += 1
+                check(failures, f'r{rnd} {tool} host case {ci} out',
+                      norm(p.stdout), norm(eo))
+                check(failures, f'r{rnd} {tool} host case {ci} err',
+                      norm(p.stderr), norm(ee))
+                if p.returncode != erc:
+                    failures.append(f'r{rnd} {tool} host case {ci}: rc '
+                                    f'{p.returncode} != {erc}')
+            # --- guest: base and new sources under a2emu65 ---
+            for variant in ('base', 'new'):
+                if variant == 'base':
+                    src_text = subprocess.check_output(
+                        ['git', 'show', f'{BASE}:apps/maux/{tool}.c'],
+                        cwd=ROOT, text=True)
+                else:
+                    src_text = (ROOT / f'apps/maux/{tool}.c').read_text()
+                gbin = build_guest(tool, src_text, cases, tmp,
+                                   f'{tool}-{variant}', o1, o2)
+                vals = run_guest(gbin, {'g_out1': o1, 'g_out2': o2,
+                                        'g_cl1': MAXC * 2, 'g_cl2': MAXC * 2,
+                                        'g_cret': MAXC * 2})
+                go1, go2, cl1, cl2, cret = vals
+                s1 = s2 = 0
+                for ci, (files, argv) in enumerate(cases):
+                    eo, ee, erc = refs[ci]
+                    l1 = int.from_bytes(cl1[2 * ci:2 * ci + 2], 'little')
+                    l2 = int.from_bytes(cl2[2 * ci:2 * ci + 2], 'little')
+                    rc = int.from_bytes(cret[2 * ci:2 * ci + 2], 'little')
+                    g1 = go1[s1:s1 + l1]
+                    g2 = go2[s2:s2 + l2]
+                    s1 += l1
+                    s2 += l2
+                    checks += 1
+                    check(failures, f'r{rnd} {tool} {variant} case {ci} out',
+                          norm(g1), norm(eo))
+                    check(failures, f'r{rnd} {tool} {variant} case {ci} err',
+                          norm(g2), norm(ee))
+                    if rc != erc:
+                        failures.append(f'r{rnd} {tool} {variant} case {ci}: '
+                                        f'rc {rc} != {erc}')
+    if not keep:
+        shutil.rmtree(tmp, ignore_errors=True)
+    print(f'test-a21759-stream-tools: {checks} checks, '
+          f'{len(failures)} failures (rounds={rounds})')
+    for f in failures[:12]:
+        print('  FAIL', f)
+    return 1 if failures else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

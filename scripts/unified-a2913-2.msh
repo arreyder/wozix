@@ -1,0 +1,14 @@
+# A2-913 part 2: run at the *second* msh$ prompt, after `bye` rebooted the
+# unified card through a2boot. Staged at /root/a2913-2.msh on the same card
+# copy, so the rebooted system has to find and run it from the same volume.
+echo UNIFIED-AFTER-OK
+echo U21
+echo BIN2=$(lsx -l /bin | wc -l)
+echo U22
+id
+echo U23
+df /
+echo U24
+lsslot
+echo U25
+echo UNIFIED-PART2-DONE

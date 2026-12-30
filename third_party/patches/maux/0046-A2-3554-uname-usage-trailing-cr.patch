@@ -1,0 +1,29 @@
+From 9500b47fd2b7414d20f6d4c170b196ca0ea981dc Mon Sep 17 00:00:00 2001
+From: "Agent 6 (pi_hf)" <agent-6@wozix.invalid>
+Date: Wed, 23 Dec 2026 22:11:50 -0600
+Subject: [PATCH] A2-3554: uname usage diagnostic ends with native CR
+
+Patch 0031 inserted UTCFMT immediately after the USAGE string,
+displacing the dfb $8D,$00 terminator that now closes VPFX. The
+usage diagnostic therefore ended at UTCFMT's leading zero and
+omitted the house trailing high-bit CR (gh#43). Restore a
+dfb $8D,0 terminator directly after USAGE.
+---
+ src/bin/uname.s | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/src/bin/uname.s b/src/bin/uname.s
+index d75a211..c92e368 100644
+--- a/src/bin/uname.s
++++ b/src/bin/uname.s
+@@ -550,6 +550,7 @@ D2          lda   URAW+40,x
+             rts
+ 
+ USAGE       asc   "usage: uname [-snrvma]"
++            dfb   $8D,0                 ;native line end: high-bit CR, then NUL (A2-3554)
+ UTCFMT      dfb   0,0,0,0,$2D,0,0,$2D,0,0,$54,0,0,$3A,0,0,$3A,0,0,$5A
+ UTRANGE     dfb   6,1,12, 9,1,31, 12,0,23, 15,0,59, 18,0,59
+ WRELPATH    asc   "/etc/wozix-release"
+-- 
+2.53.0
+

@@ -1,0 +1,41 @@
+#!/bin/sh
+# LLVM-MOS compiler driver for maux programs (sdk/maux/README.md):
+#   mos-maux-clang -Os -o grep.bin grep.c
+# Adds the maux headers, link script, crt0 and libmaux.a to
+# mos-common-clang. With -c, -S or -E it only compiles. Needs
+# `make maux-sdk` first. Override the toolchain with LLVM_MOS=dir.
+here=$(cd "$(dirname "$0")" && pwd)
+sdk=${here%/bin}
+root=${sdk%/sdk/maux}
+llvm=${LLVM_MOS:-$root/toolchains/.install/llvm-mos-repaired/bin}
+lib=${MAUX_SDK_LIB:-$root/build/sdk/maux}
+link=1
+for a in "$@"; do
+  case $a in -c|-S|-E|-M|-MM) link=0 ;; esac
+done
+set -- -mcpu=mos65c02 -I "$sdk/include/llvm" -I "$sdk/include" "$@"
+if [ $link = 1 ]; then
+  [ -f "$lib/libmaux.a" ] || { echo "mos-maux-clang: $lib/libmaux.a missing (make maux-sdk)" >&2; exit 1; }
+  undef="--undefined=__do_init_stack,--undefined=__do_zero_bss,--undefined=__do_copy_zp_data"
+  if [ "${MAUX_LC:-0}" = 1 ]; then
+    ldscript="$sdk/llvm-mos/link-lc.ld"
+    crt="$lib/crt0-lc.o"
+  else
+    ldscript="$sdk/llvm-mos/link.ld"
+    crt="$lib/crt0.o"
+  fi
+  # A2-1930: MAUX_STDIO_BUF=64 links the 64 B ministdio (tools too tight for
+  # the default 255 B stdout buffer); it pre-empts libmaux.a(ministdio.o).
+  stdio=
+  case ${MAUX_STDIO_BUF:-} in
+    '') ;;
+    64) stdio="$lib/llvm/ministdio64.o" ;;
+    *) echo "mos-maux-clang: MAUX_STDIO_BUF must be 64 or unset" >&2; exit 1 ;;
+  esac
+  exec "$llvm/mos-common-clang" -T "$ldscript" \
+    -Wl,"$undef" \
+    -Wl,--gc-sections "$crt" $stdio "$@" \
+    -Wl,--start-group "$lib/libmaux.a" -lc -Wl,--end-group \
+    -linit-stack -lzero-bss -lcopy-zp-data -lexit-custom
+fi
+exec "$llvm/mos-common-clang" "$@"

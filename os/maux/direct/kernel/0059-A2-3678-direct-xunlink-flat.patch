@@ -1,0 +1,101 @@
+From 38ab1a8356dabc05e82476d0822f34a347144b42 Mon Sep 17 00:00:00 2001
+From: apple2-lab <apple2-lab@wozix.invalid>
+Date: Fri, 25 Dec 2026 07:37:11 -0600
+Subject: [PATCH] direct: SYS_XUNLINK (37) typed DESTROY through PRC_UNLINK
+ (A2-3678, A2-3692)
+
+The direct image never cuts over, so the CSEG_XU guard could only
+refuse ERR_NOSYS there (0021), leaving userland a racy GET_FILE_INFO
++ DESTROY pair. CSEG_XU_TRAMP now tags the parm count with $80 and
+joins PRC_UNLINK (VFS hook, path translation, busy check, tag drop,
+DESTROY); pdos and tmpfs check the type on the node they remove.
+Modes other than 1 and 2 return ERR_INVAL before tagging, so a
+caller's $81/$82 cannot pass as a tagged mode (A2-3705).
+---
+ src/kernel/procdev.s  | 37 +++++++++++++++++++++++++------------
+ src/kernel/procfile.s |  4 ++--
+ 2 files changed, 27 insertions(+), 14 deletions(-)
+
+diff --git a/src/kernel/procdev.s b/src/kernel/procdev.s
+index e0116bc..156661a 100644
+--- a/src/kernel/procdev.s
++++ b/src/kernel/procdev.s
+@@ -212,7 +212,7 @@ CSEG_SA_TRAMP                           ;direct: SETATTR is a call
+             bcs   :ret                  ;posted
+             lda   PRC_PARM
+             cmp   #PCOUNT_VSA
+-            bne   :badpc
++            bne   CSEG_EINVAL
+             jsr   PCPY_MLI_PATH         ;path -> slot 0
+             bcs   :ret                  ;posted
+             jsr   PRC_PBUF_PARM
+@@ -224,17 +224,30 @@ CSEG_SA_TRAMP                           ;direct: SETATTR is a call
+             sei
+             stz   K_NOSWITCH
+             jmp   PRC_RET_MLI_A
+-:badpc      lda   #ERR_INVAL
++:ret
++CSEG_SA_RTS rts
++*-- shared EINVAL tail: SA's bad pcount, XU's bad mode.
++CSEG_EINVAL lda   #ERR_INVAL
+             jmp   PRC_FAIL_A
+-:ret        rts
+-CSEG_RN_TRAMP
+-            jmp   CSEG_REFUSE     ;direct: no cutover, so no CSEG
+-*-- CSEG_XU_TRAMP -- kdisp 37 flat guard (patch 0046), the
+-*-- 32/33 shape: pre-cutover refuse ERR_NOSYS (the SDK's
+-*-- typed_destroy then degrades to bare DESTROY); post-
+-*-- cutover KSEG_CALL reaches CSEG_XU under bank 1.
++*-- CSEG_XU_TRAMP -- kdisp 37 (A2-3692). Direct never cuts
++*-- over, so no CSEG: accept mode FILE 1 or DIR 2 only
++*-- (A2-3705: a caller's $81/$82 must not pass as a tag),
++*-- tag the DESTROY count with $80 and take PRC_UNLINK's own
++*-- path. The file system checks the type on the node it
++*-- removes, in the one MLI call. Play images keep CSEG_XU.
+ CSEG_XU_TRAMP
+-            jmp   CSEG_REFUSE     ;direct: no cutover, so no CSEG
++            lda   #3              ;mode + pathname ptr
++            jsr   PCPI_CALLPARM
++            bcs   CSEG_SA_RTS     ;posted (bad parm block)
++            lda   PRC_PARM
++            dec                   ;FILE 1, DIR 2 -> 0, 1
++            cmp   #2
++            bcs   CSEG_EINVAL
++            adc   #$81            ;C=0: $81 / $82
++            sta   PRC_PARM
++            jmp   PRC_UNLINK_GO
++*-- RN stubs straight to the refusal below (falls through).
++CSEG_RN_TRAMP
+ *-- CSEG_GUARD -- shared K_CUTDONE gate for the SA/RN/XU
+ *-- trampolines (A2-3535 flat reclaim): each trampoline is
+ *-- `jsr CSEG_GUARD; da <target>; rts`. Post-cutover the guard
+@@ -248,8 +261,8 @@ CSEG_XU_TRAMP
+ *-- A2-746 false-success bug); segment-less images keep their
+ *-- own ERR_NOSYS stub in procdevs.s.
+ *-- (CSEG_GUARD deleted in direct images by 0021: no cutover,
+-*-- so no CSEG; the SA/RN/XU trampolines above stub straight
+-*-- to CSEG_REFUSE. Play images keep the guard.)
++*-- so no CSEG; SA and XU run flat above, RN stubs straight
++*-- to CSEG_REFUSE. Play images keep the guard. A2-3678.)
+ CSEG_REFUSE lda   #ERR_NOSYS
+             jmp   PRC_FAIL_A
+ *-- A2-747: the kdisp 34/35 guards are GONE -- CSEG_SF/
+diff --git a/src/kernel/procfile.s b/src/kernel/procfile.s
+index 98247c4..8405df7 100644
+--- a/src/kernel/procfile.s
++++ b/src/kernel/procfile.s
+@@ -99,9 +99,9 @@ PRC_CREAT
+ PRC_UNLINK
+             lda   #3
+             jsr   PCPI_CALLPARM
+-            bcc   :parmsok
++            bcc   PRC_UNLINK_GO
+             rts
+-:parmsok    ldy   #VH_UNLNK         ;A2-625: VFS first
++PRC_UNLINK_GO ldy #VH_UNLNK         ;A2-625: VFS first
+             jsr   PCPY_VFSP
+             bcc   :pathok
+             rts
+-- 
+2.53.0
+

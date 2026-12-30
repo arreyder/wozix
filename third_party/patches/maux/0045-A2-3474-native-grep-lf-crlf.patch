@@ -1,0 +1,389 @@
+From f07a4e66ce7196d3c5ec332782b8502042b412fc Mon Sep 17 00:00:00 2001
+From: "Agent 8 (pi_hf)" <agent-8@wozix.invalid>
+Date: Wed, 23 Dec 2026 08:39:19 -0600
+Subject: [PATCH] A2-3474: native grep LF/CR/CRLF line endings and directory
+ refusal
+
+---
+ src/bin/grep.s     |  28 +++++--
+ src/bin/grepbody.s | 198 ++++++++++++++++++++++++++++++++++++++-------
+ 2 files changed, 189 insertions(+), 37 deletions(-)
+
+diff --git a/src/bin/grep.s b/src/bin/grep.s
+index 6c95dd6..c0a7c55 100644
+--- a/src/bin/grep.s
++++ b/src/bin/grep.s
+@@ -10,11 +10,19 @@
+ * same way, one matcher behind both tools.
+ *
+ * Each input line is tested; matching lines go to stdout (fd 1)
+-* with a CR appended, including for a final unterminated line.
+-* With no FILE arguments, stdin (fd 0) is read -- the classic
+-* no-args behaviour, same shape as cat.s. A FILE that fails to
+-* open prints "grep: cannot open <name>" to stderr and is
+-* SKIPPED; grep continues with the remaining arguments.
++* with a $8D appended (the native maux high-bit CR convention),
++* including for a final unterminated line.  CR ($0D/$8D), LF
++* ($0A/$8A) and CRLF (either polarity) all end one logical line,
++* so foreign text prints with native $8D terminators and the
++* printed content bytes keep their input polarity (same rule as
++* head/fold/nl/expand/unexpand/sort/uniq).  With no FILE
++* arguments, stdin (fd 0) is read -- the classic no-args
++* behaviour, same shape as cat.s. A FILE that fails to open
++* prints "grep: cannot open <name>" to stderr and is SKIPPED;
++* a directory operand prints "grep: <name>: Is a directory",
++* records exit 2 and continues with the remaining arguments; a
++* -f directory prints the same and exits 2 immediately -- never
++* reading a directory as empty text (A2-3474).
+ *
+ * Exit status is the classic one, and programs depend on it:
+ *   0  at least one line matched
+@@ -88,7 +96,8 @@
+ * and -n's line numbers restart at each FILE.
+ *
+ * Lines longer than LINEMAX are TRUNCATED at the limit and the
+-* remainder is skipped to the next CR. Silently truncating is
++* remainder is skipped to the next line terminator (CR, LF or
++* CRLF). Silently truncating is
+ * wrong for a tool people grep logs with, but a v1 bank has no
+ * room to grow the buffer and failing the whole run is worse;
+ * the truncation point is a documented limit, not a surprise.
+@@ -140,6 +149,11 @@
+ * explicit flag clear and GREPFD a per-file one:
+ *  - MATCHED/ERRFLAG: `stz`'d at :nopfx, on the only path that
+ *    reaches a file.
++*  - CRSEEN: `stz` at the top of GREPFD and on PATFILE entry/
++*    exit, before GETLINE can read it -- pending CRLF lookahead
++*    never leaks across files.
++*  - DIRNAMEP: written by PRINTDIR (from PTR0) and by PATFILE
++*    (from its caller's PTR0) before either reads it back.
+ *  - NLINE/NHIT: `stz`'d PER FILE at the top of GREPFD, which
+ *    is both the read-before-write guard and the reason -n's
+ *    numbers and -c's counts restart at each FILE. The `inc
+@@ -201,6 +215,8 @@ NHIT        ds    2              ;lines selected so far
+ LINELEN     ds    1
+ BUFPOS      ds    1
+ BUFLEN      ds    1
++CRSEEN      ds    1              ;previous byte was CR (swallow LF)
++DIRNAMEP    ds    2              ;PRINTDIR saved operand pointer
+ XLEN        ds    1              ;XANCHOR: PATBUF's length
+ XHI         ds    1              ;.. length's high byte (STRLEN)
+ XNEEDP      ds    1              ;.. 1 = prepend '^'
+diff --git a/src/bin/grepbody.s b/src/bin/grepbody.s
+index 841ca9f..abad060 100644
+--- a/src/bin/grepbody.s
++++ b/src/bin/grepbody.s
+@@ -22,7 +22,7 @@
+ * ends where the liba chain begins rather than carrying it.
+ *---------------------------------------------------------------
+ PATMAX      equ   8                ;patterns in the set (-e/-f)
+-BUFSZ       equ   255              ;read chunk -- see GETBYTE
++BUFSZ       equ   255              ;read chunk -- see GETLINE
+ LINEMAX     equ   255              ;longest line we will match
+ 
+ START       stz   NPAT
+@@ -200,7 +200,7 @@ START       stz   NPAT
+             sta   STDINF                   ;"(standard input)"
+             jsr   GREPFD
+             jsr   PRCOUNT
+-            bra   :done
++            jmp   :done
+ 
+ :havefile   lda   OPTIND
+             sta   ARGIDX
+@@ -211,6 +211,8 @@ START       stz   NPAT
+             lda   #>PATHBUF
+             sta   PTR1+1
+             jsr   MKPATH
++            jsr   TRYDIR
++            bcs   :isdir
+             lda   #<OPARM
+             ldx   #>OPARM
+             jsr   SC_OPEN
+@@ -244,6 +246,20 @@ START       stz   NPAT
+             jsr   PUTC
+ :errquiet   lda   #2
+             sta   ERRFLAG
++            bra   :nextarg
++
++*-- A directory operand is NOT an empty file.  GFI before OPEN
++*-- (A2-3474, same rule as cat.s A2-1969): the kernel's OPEN
++*-- accepts a directory and READ then returns EOF, which used to
++*-- make `grep RE DIR` silently exit 1 and `grep -f DIR` load an
++*-- empty pattern set.  -s still suppresses the message but not
++*-- the exit-2 status, exactly like the cannot-open path.
++:isdir      lda   WANT_S
++            bne   :errquiet
++            lda   ARGIDX
++            jsr   GETARG
++            jsr   PRINTDIR
++            bra   :errquiet
+ 
+ :nextarg    inc   ARGIDX
+             lda   ARGIDX
+@@ -267,6 +283,7 @@ START       stz   NPAT
+ *---------------------------------------------------------------
+ GREPFD      stz   BUFPOS
+             stz   BUFLEN
++            stz   CRSEEN
+             stz   NLINE                    ;-n's numbers and
+             stz   NLINE+1                  ;-c's count both
+             stz   NHIT                     ;RESTART at each
+@@ -548,7 +565,7 @@ SLOTOUT     lda   #<PATBUF
+ *---------------------------------------------------------------
+ * PATFILE -- -f: every LINE of the file at PTR0 is a pattern.
+ *
+-* It reuses GETLINE/GETBYTE, the same reader the search loop
++* It reuses GETLINE, the same reader the search loop
+ * uses, by opening the pattern file as SRCFD and resetting the
+ * chunk cursors -- so a pattern file gets the identical
+ * treatment an input file does, including a final unterminated
+@@ -562,11 +579,17 @@ SLOTOUT     lda   #<PATBUF
+ * pattern, which the engine treats as the null RE and which
+ * matches every line -- the behaviour the host's own grep has.
+ *---------------------------------------------------------------
+-PATFILE     lda   #<PATHBUF
++PATFILE     lda   PTR0
++            sta   DIRNAMEP
++            lda   PTR0+1
++            sta   DIRNAMEP+1
++            lda   #<PATHBUF
+             sta   PTR1
+             lda   #>PATHBUF
+             sta   PTR1+1
+             jsr   MKPATH
++            jsr   TRYDIR
++            bcs   :pfisdir
+             lda   #<OPARM
+             ldx   #>OPARM
+             jsr   SC_OPEN
+@@ -575,12 +598,24 @@ PATFILE     lda   #<PATHBUF
+             sta   SRCFD
+             stz   BUFPOS
+             stz   BUFLEN
++            stz   CRSEEN
+             stz   PFANY
+ :pfline     jsr   GETLINE
+             bcs   :pfeof
+             lda   #1
+             sta   PFANY
+-            lda   #<LINEBUF
++*-- A pattern file is text too: set bit 7 on every pattern
++*-- byte so LF/CR/CRLF files in either polarity match the
++*-- high-bit encoding the regex engine works in (argv is
++*-- already staged high-bit; -f lines were raw until here).
++            ldy   #0
++:pfup       lda   LINEBUF,y
++            beq   :pfadd
++            ora   #$80
++            sta   LINEBUF,y
++            iny
++            bne   :pfup
++:pfadd      lda   #<LINEBUF
+             sta   PTR0
+             lda   #>LINEBUF
+             sta   PTR0+1
+@@ -600,7 +635,15 @@ PATFILE     lda   #<PATHBUF
+             jsr   SC_CLOSE
+             stz   BUFPOS
+             stz   BUFLEN
++            stz   CRSEEN
+             rts
++:pfisdir    lda   DIRNAMEP
++            sta   PTR0
++            lda   DIRNAMEP+1
++            sta   PTR0+1
++            jsr   PRINTDIR
++            lda   #2
++            jmp   EXIT
+ :pfopenerr  lda   #<NOPATF
+             sta   PTR0
+             lda   #>NOPATF
+@@ -852,29 +895,73 @@ XANCHOR     lda   #<PATBUF
+             jsr   EXIT
+ 
+ *---------------------------------------------------------------
+-* GETLINE -- next CR-terminated line from SRCFD into LINEBUF,
+-* NUL-terminated (liba string shape, which is what RE_MATCH
+-* expects).
++* GETLINE -- next line from SRCFD into LINEBUF, NUL-terminated
++* (liba string shape, which is what RE_MATCH expects).
++*
++* LINE ENDINGS (A2-3474): CR ($0D or $8D), LF ($0A or $8A) and
++* CRLF (either polarity) all end one logical line.  CRLF is ONE
++* terminator: when a CR ends a line CRSEEN is left set, and the
++* next GETLINE swallows a following LF (even across a 255-byte
++* read boundary) before reading that line's first byte.  The
++* printed line is still LINEBUF with one $8D appended by
++* TESTLINE, the native maux text convention (matching echo,
++* printf, sort, uniq, nl, expand, unexpand, head/fold).
+ *
+ * OUT: carry clear = a line is in LINEBUF; carry set = EOF with
+-* nothing pending. A final line with no trailing CR IS returned.
+-* Over-long lines are truncated at LINEMAX and the rest of the
+-* physical line is discarded.
++* nothing pending. A final line with no trailing terminator IS
++* returned. Over-long lines are truncated at LINEMAX and the
++* rest of the physical line is discarded.
+ *---------------------------------------------------------------
++*-- Four compares after the inline fetch keep the content path
++*-- cheaper than the old per-byte GETBYTE call.  BUFPOS/BUFLEN
++*-- stay single bytes: the 255-byte chunk cannot overflow them,
++*-- and the rare REFILL call is out of line.
+ GETLINE     ldy   #0
+             sty   LINELEN
+-:next       jsr   GETBYTE
++            lda   CRSEEN
++            beq   :next
++            stz   CRSEEN
++*-- The byte after a CR may be LF (CRLF): consume it and read
++*-- on.  Any other byte is put back with dec BUFPOS (CBUF is
++*-- refilled only at BUFPOS >= BUFLEN, so the slot just read is
++*-- always BUFPOS-1 and BUFPOS is 1 after a fresh REFILL).
++            ldx   BUFPOS
++            cpx   BUFLEN
++            bcc   :lookhave
++            jsr   REFILL
++            bcs   :eofhit
++            ldx   BUFPOS
++:lookhave   lda   CBUF,x
++            inc   BUFPOS
++            cmp   #$0A
++            beq   :next
++            cmp   #$8A
++            beq   :next
++            dec   BUFPOS
++:next       ldx   BUFPOS
++            cpx   BUFLEN
++            bcc   :have
++            jsr   REFILL
+             bcs   :eofhit
+-            cmp   #$8D                     ;CR ends the line
++            ldx   BUFPOS
++:have       lda   CBUF,x
++            inc   BUFPOS
++            cmp   #$8D
++            beq   :cr
++            cmp   #$0D
++            beq   :cr
++            cmp   #$0A
++            beq   :haveline
++            cmp   #$8A
+             beq   :haveline
+             ldy   LINELEN
+             cpy   #LINEMAX
+             bcs   :next                    ;full: drop the byte,
+-                                           ;keep scanning for CR
++                                           ;keep scanning for term
+             sta   LINEBUF,y
+             inc   LINELEN
+             bra   :next
+-
++:cr         inc   CRSEEN
+ :haveline   ldy   LINELEN
+             lda   #0
+             sta   LINEBUF,y
+@@ -894,24 +981,55 @@ GETLINE     ldy   #0
+             rts
+ 
+ *---------------------------------------------------------------
+-* GETBYTE -- one byte from SRCFD, buffered through CBUF.
+-* OUT: carry clear = byte in A; carry set = EOF.
++* TRYDIR -- carry SET when PATHBUF names a directory (storage
++* type STYP_DIR or the volume directory $0F, same pair cat.s
++* tests).  A failed GFI falls through to OPEN so its existing
++* cannot-open diagnostic still reports ENOENT and friends.
+ *---------------------------------------------------------------
+-*-- A 255-byte chunk keeps BUFPOS/BUFLEN single bytes, so this
+-*-- one indexed load instead of 16-bit pointer arithmetic into a
+-*-- zero-page pair liba has not got to spare. The extra syscall
+-*-- per 255 bytes is not worth a new ZP allocation.
+-GETBYTE     ldx   BUFPOS
+-            cpx   BUFLEN
+-            bcc   :have
+-            jsr   REFILL
+-            bcs   :eof
+-            ldx   BUFPOS
+-:have       lda   CBUF,x
+-            inc   BUFPOS
+-            clc
++TRYDIR      lda   #<GFIPARM
++            ldx   #>GFIPARM
++            jsr   SC_GFI
++            bcs   :notdir
++            lda   GFIPARM_STYP
++            cmp   #STYP_DIR
++            beq   :isdir
++            cmp   #$0F
++            beq   :isdir
++:notdir     clc
+             rts
+-:eof        sec
++:isdir      sec
++            rts
++
++*---------------------------------------------------------------
++* PRINTDIR -- emit "grep: <PTR0>: Is a directory" + $8D to
++* stderr.  PTR0 is the operand string as typed; PUTS clobbers
++* it, so it is saved in DIRNAMEP before the prefix is printed.
++*---------------------------------------------------------------
++PRINTDIR    lda   PTR0
++            sta   DIRNAMEP
++            lda   PTR0+1
++            sta   DIRNAMEP+1
++            lda   #<DIRMSG
++            sta   PTR0
++            lda   #>DIRMSG
++            sta   PTR0+1
++            ldx   #FD_STDERR
++            jsr   PUTS
++            lda   DIRNAMEP
++            sta   PTR0
++            lda   DIRNAMEP+1
++            sta   PTR0+1
++            ldx   #FD_STDERR
++            jsr   PUTS
++            lda   #<DIRSUF
++            sta   PTR0
++            lda   #>DIRSUF
++            sta   PTR0+1
++            ldx   #FD_STDERR
++            jsr   PUTS
++            lda   #$8D
++            ldx   #FD_STDERR
++            jsr   PUTC
+             rts
+ 
+ *---------------------------------------------------------------
+@@ -947,6 +1065,10 @@ USAGE       asc   "usage: grep [-cFilnqsvx][-e RE][-f F] RE.."
+             dfb   $8D,$00
+ ERRMSG      asc   "grep: cannot open "
+             dfb   $00
++DIRMSG      asc   "grep: "
++            dfb   $00
++DIRSUF      asc   ": Is a directory"
++            dfb   $00
+ M_STDIN     asc   "(standard input)"
+             dfb   $00
+ 
+@@ -972,3 +1094,17 @@ RPARM_TRANS da    0
+ CPARM       dfb   PCOUNT_CLOSE
+ CPARM_REF   dfb   0
+ 
++*-- GFI parmlist (SC_GFI / SYS_GFI $C4), same contiguous shape as
++*-- cat.s's.  Result fields are written by the kernel; only
++*-- GFIPARM_STYP is read back.
++GFIPARM     dfb   PCOUNT_GFI
++GFIPARM_PATH da   PATHBUF
++GFIPARM_ACC dfb   0
++GFIPARM_FTYP dfb  0
++GFIPARM_AUX da    0
++GFIPARM_STYP dfb  0
++GFIPARM_BLKS da   0
++GFIPARM_MDATE da  0
++GFIPARM_MTIME da  0
++GFIPARM_CDATE da  0
++GFIPARM_CTIME da  0
+-- 
+2.53.0
+

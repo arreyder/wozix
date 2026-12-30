@@ -1,0 +1,243 @@
+From 5c85d042c3d8c5428ca36951b644f99aff5cc68f Mon Sep 17 00:00:00 2001
+From: apple2-lab <apple2-lab@wozix.invalid>
+Date: Sat, 26 Dec 2026 13:38:55 -0600
+Subject: [PATCH] liba: overlay READDIRW state on existing BSS (A2-3765)
+
+The five new libabss cells shifted LIBA_BSSEND and every program's
+own scalars by 5 bytes, changing native binary provenance (e.g.
+split/csplit/fold pins) even for binaries that never link readdir.s.
+Reuse existing cells instead with zero libabss growth:
+- RD_OPARM byte 0 holds the 0/1/2 $DC mode after OPENDIR returns;
+  RD_INITPARM sets PCOUNT_OPEN for SC_OPEN and :opok clears it.
+- RD_OPARM_IOB holds the $DC batch end pointer (the kernel rewrites
+  the OPEN io_buffer field and never copies it back).
+- RD_CURSOR holds the $DC cursor in mode 1 and the classic cursor in
+  mode 2; a failed first fill leaves the legacy cursor untouched.
+split/csplit/fold return to their pinned sizes and SHA-256 hashes.
+---
+ src/liba/libabss.s | 23 ++++++--------
+ src/liba/readdir.s | 79 +++++++++++++++++++++++++---------------------
+ 2 files changed, 53 insertions(+), 49 deletions(-)
+
+diff --git a/src/liba/libabss.s b/src/liba/libabss.s
+index 56a2986..43391d5 100644
+--- a/src/liba/libabss.s
++++ b/src/liba/libabss.s
+@@ -434,20 +434,17 @@ RD_RPARM_TR2 ds   1
+ RD_CPARM    ds    1
+ RD_CPARM_REF ds   1
+ 
+-* -- A2-3765 PD_GETDENTS ($DC) wide-door state. RD_GDMODE is
+-* -- latched by the first READDIRW on a real directory: 0 =
+-* -- undecided (no $DC batch yet), 1 = $DC batches from
+-* -- RD_DIRBUF (RD_GDCUR..RD_GDEND valid), 2 = legacy block
+-* -- walk. OPENDIR
+-* -- stores 0; RD_GDCUR/RD_GDEND are written by the batch-fill
+-* -- before any read. The $DC and SET_MARK parmlists reuse
++* -- A2-3765 PD_GETDENTS ($DC) wide-door state reuses these
++* -- existing cells with ZERO libabss growth (split/csplit/fold
++* -- and every non-readdir binary keep their exact BSS layout):
++* -- RD_OPARM byte 0 holds the mode (0 undecided, 1 $DC, 2
++* -- legacy) after OPENDIR returns; RD_OPARM_IOB (2 B, ignored
++* -- by the kernel's OPEN) holds the batch end pointer;
++* -- RD_CURSOR holds the $DC cursor in mode 1 and the classic
++* -- cursor in mode 2 (first-fill failure falls back before
++* -- overwriting it). The $DC and SET_MARK parmlists reuse
+ * -- RD_RPARM..RD_CPARM and SEEK_PARM (readdir.s restores their
+-* -- constants before any legacy READ/CLOSE), so only these 5
+-* -- bytes are new: the as.s SYMADR arena has 9 bytes of room.
+-RD_GDMODE   ds    1
+-RD_GDCUR    ds    2
+-RD_GDEND    ds    2
+-
++* -- constants before any legacy READ/CLOSE).
+ * -- readdir.s's directory block buffer, and the single biggest
+ * -- item in this file after SIO_STAGE: 512 bytes of emitted
+ * -- zeros in ls/du/find/df until now. The kernel's copyout
+diff --git a/src/liba/readdir.s b/src/liba/readdir.s
+index d3f88ff..091a45b 100644
+--- a/src/liba/readdir.s
++++ b/src/liba/readdir.s
+@@ -139,8 +139,7 @@ OPENDIR     jsr   SYN_OPEN         ;readsyn.s: stores the path;
+             bcs   RD_OPENREAL      ;an ordinary path
+             rts
+ 
+-RD_OPENREAL stz   RD_GDMODE      ;A2-3765: $DC undecided
+-            stz   RD_DFD         ;a previous OPENDIR on this
++RD_OPENREAL stz   RD_DFD         ;a previous OPENDIR on this
+                                      ;singleton may have left
+                                      ;synthetic mode set
+             jsr   RD_INITPARM
+@@ -149,7 +148,8 @@ RD_OPENREAL stz   RD_GDMODE      ;A2-3765: $DC undecided
+             jsr   SC_OPEN
+             bcc   :opok
+             rts
+-:opok       lda   RD_OPARM_REF
++:opok       stz   RD_OPARM         ;A2-3765: $DC undecided
++            lda   RD_OPARM_REF
+             sta   RD_DFD
+             sta   RD_RPARM_REF
+             lda   #<RD_RPARM
+@@ -289,7 +289,7 @@ RD_READREAL ldy   RD_DONEFLAG
+             lda   RD_DONEERR
+             sec
+             rts
+-:notdone0   lda   RD_GDMODE
++:notdone0   lda   RD_OPARM
+             cmp   #2
+             beq   RD_LEGACYGO    ;latched legacy
+ * -- BOTH doors share the $DC cursor (A2-3765 fix): find's
+@@ -569,12 +569,19 @@ RD_GDMARK   lda   RD_DFD
+             jmp   SC_SETMARK
+ 
+ * RD_GDFILL -- one $DC batch into RD_DIRBUF. OUT: carry clear
+-* -- with RD_GDCUR<RD_GDEND = records ready; carry clear with
+-* -- RD_GDCUR==RD_GDEND = clean EOF; carry set, A = errno.
++* -- with RD_CURSOR<RD_OPARM_IOB = records ready; clear with
++* -- RD_CURSOR==RD_OPARM_IOB = clean EOF; carry set, A=errno.
+ * -- Parm block is RD_RPARM..RD_CPARM (9 contiguous bytes):
+ * -- count, fd, buf, len, flags, transferred lo/hi = offsets
+ * -- 0..8; RD_RPARM_TR is offset 6 and RD_RPARM_TR2/RD_CPARM
+ * -- are offsets 7/8.
++* -- A2-3765 state overlays existing BSS (zero libabss growth):
++* -- RD_OPARM byte 0 = mode 0/1/2 after OPEN (RD_INITPARM
++* -- sets PCOUNT_OPEN for the call; :opok clears it to 0);
++* -- RD_OPARM_IOB (2 B) = batch end (kernel ignores OPEN's iob
++* -- field); RD_CURSOR (2 B) = $DC cursor in mode 1, classic
++* -- cursor in mode 2. A failed first fill leaves RD_CURSOR at
++* -- the legacy value, so fallback needs no restore.
+ RD_GDFILL   lda   #9
+             sta   RD_RPARM
+             lda   RD_DFD
+@@ -589,25 +596,25 @@ RD_GDFILL   lda   #9
+             jsr   $FF00
+             bcs   :fillerr
+             lda   #<RD_DIRBUF
+-            sta   RD_GDCUR
+-            sta   RD_GDEND
++            sta   RD_CURSOR
++            sta   RD_OPARM_IOB
+             lda   #>RD_DIRBUF
+-            sta   RD_GDCUR+1
+-            sta   RD_GDEND+1
++            sta   RD_CURSOR+1
++            sta   RD_OPARM_IOB+1
+             clc
+             lda   RD_RPARM_TR2      ;transferred lo
+-            adc   RD_GDEND
+-            sta   RD_GDEND
++            adc   RD_OPARM_IOB
++            sta   RD_OPARM_IOB
+             lda   RD_CPARM          ;transferred hi
+-            adc   RD_GDEND+1
+-            sta   RD_GDEND+1
++            adc   RD_OPARM_IOB+1
++            sta   RD_OPARM_IOB+1
+             clc
+             rts
+ :fillerr    rts                       ;carry + A preserved
+ 
+ * RD_GDREAD -- one record via $DC (PTR0 = destination,
+ * -- RD_FOFF=15 latched by READDIRW). Contract as READDIR.
+-RD_GDREAD   lda   RD_GDMODE
++RD_GDREAD   lda   RD_OPARM
+             bne   :decided
+ * -- undecided: rewind the pd cursor OPENDIR advanced past
+ * -- block 0, then first batch. SET_MARK failure leaves
+@@ -620,7 +627,7 @@ RD_GDREAD   lda   RD_GDMODE
+             jsr   RD_GDFILL
+             bcs   :fillerr
+             lda   #1
+-            sta   RD_GDMODE
++            sta   RD_OPARM
+             bra   :havebatch
+ :fillerr    cmp   #$E2              ;ERR_NOSYS (pre-0048/stub)
+             beq   :gdfallback
+@@ -637,7 +644,7 @@ RD_GDREAD   lda   RD_GDMODE
+             sec
+             rts
+ :gdfallback lda   #2
+-            sta   RD_GDMODE
++            sta   RD_OPARM
+ * -- $DC wrote nothing on error, RD_DIRBUF still holds block 0;
+ * -- restore legacy READ/CLOSE parm constants (the $DC call
+ * -- reused RD_RPARM..RD_CPARM), restore the mark to 512 (just
+@@ -655,7 +662,7 @@ RD_GDREAD   lda   RD_GDMODE
+             jsr   RD_GDMARK
+             jmp   RD_LEGACYGO
+ :tolegacy   lda   #2
+-            sta   RD_GDMODE
++            sta   RD_OPARM
+             lda   #PCOUNT_READ
+             sta   RD_RPARM
+             lda   RD_DFD
+@@ -663,20 +670,20 @@ RD_GDREAD   lda   RD_GDMODE
+             lda   #PCOUNT_CLOSE
+             sta   RD_CPARM
+             jmp   RD_LEGACYGO
+-:decided    lda   RD_GDCUR+1
+-            cmp   RD_GDEND+1
++:decided    lda   RD_CURSOR+1
++            cmp   RD_OPARM_IOB+1
+             bcc   :haverec
+             bne   :refill
+-            lda   RD_GDCUR
+-            cmp   RD_GDEND
++            lda   RD_CURSOR
++            cmp   RD_OPARM_IOB
+             bcc   :haverec
+ :refill     jsr   RD_GDFILL
+             bcs   :fillerr
+-:havebatch  lda   RD_GDCUR
+-            cmp   RD_GDEND
++:havebatch  lda   RD_CURSOR
++            cmp   RD_OPARM_IOB
+             bne   :haverec
+-            lda   RD_GDCUR+1
+-            cmp   RD_GDEND+1
++            lda   RD_CURSOR+1
++            cmp   RD_OPARM_IOB+1
+             bne   :haverec
+             stz   RD_DONEERR        ;clean EOF, nothing filled
+             lda   #1
+@@ -691,9 +698,9 @@ RD_GDREAD   lda   RD_GDMODE
+             lda   RD_DONEERR
+             sec
+             rts
+-:haverec    lda   RD_GDCUR
++:haverec    lda   RD_CURSOR
+             sta   PTR1
+-            lda   RD_GDCUR+1
++            lda   RD_CURSOR+1
+             sta   PTR1+1
+             ldy   #20
+             lda   (PTR1),y          ;namelen
+@@ -702,17 +709,17 @@ RD_GDREAD   lda   RD_GDMODE
+             sta   RD_NAMLEN
+             clc
+             adc   #21
+-            adc   RD_GDCUR
+-            sta   RD_GDCUR
+-            lda   RD_GDCUR+1
++            adc   RD_CURSOR
++            sta   RD_CURSOR
++            lda   RD_CURSOR+1
+             adc   #0
+-            sta   RD_GDCUR+1
+-            lda   RD_GDEND+1
+-            cmp   RD_GDCUR+1
++            sta   RD_CURSOR+1
++            lda   RD_OPARM_IOB+1
++            cmp   RD_CURSOR+1
+             bcc   :badrec
+             bne   :lenok
+-            lda   RD_GDEND
+-            cmp   RD_GDCUR
++            lda   RD_OPARM_IOB
++            cmp   RD_CURSOR
+             bcc   :badrec
+ :lenok      lda   RD_FOFF         ;classic door: 15-char record
+             bne   :fulllen
+-- 
+2.53.0
+

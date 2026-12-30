@@ -1,0 +1,246 @@
+/* A2-1677: see wpu_coh.h. Cycle model (65C02-equivalent, documented
+ * in docs/architecture/wpu-bus-snooped-coherence.md):
+ *  reactive digest: 3 cycles/byte + 40 (loop/call overhead)
+ *  speculative compute (offloaded worker, bus-idle): 1/byte + 20 enqueue
+ *    -- charged as speculation_cycles when pumped, wasted on abort.
+ *  commit validation + copy-out: 12 cycles.
+ * A hit therefore saves ~(2*len+28); a wasted speculation loses
+ * ~(len+20). Break-even hit rate for len=64 is ~39%. */
+#include "wpu_coh.h"
+#include <stdlib.h>
+#include <string.h>
+
+size_t coh_mem_size(void){
+    /* MAIN 64K + AUX 64K + LC1 16K + LC2 16K + RW 64*8K window */
+    return 0x10000u+0x10000u+0x4000u+0x4000u+(size_t)COH_RAMWORKS_BANKS*0x2000u;
+}
+static uint32_t region_base(uint8_t r){
+    switch(r){
+      case COH_REGION_MAIN: return 0;
+      case COH_REGION_AUX: return 0x10000u;
+      case COH_REGION_LC1: return 0x20000u;
+      case COH_REGION_LC2: return 0x24000u;
+      case COH_REGION_RAMWORKS: return 0x28000u;
+      default: return UINT32_MAX;
+    }
+}
+uint32_t coh_phys_offset(uint8_t region, uint8_t bank, uint8_t lc, uint16_t addr){
+    uint32_t b=region_base(region); if(b==UINT32_MAX) return UINT32_MAX;
+    if(region==COH_REGION_RAMWORKS) return b+(uint32_t)(bank&63)*0x2000u+(addr-COH_RW_WINDOW_LO);
+    if(region==COH_REGION_LC1||region==COH_REGION_LC2) return b+(addr-0xD000u);
+    (void)lc; return b+addr;
+}
+uint32_t coh_reactive_cost(uint16_t len){ return 3u*(uint32_t)len+40u; }
+uint32_t coh_spec_cost(uint16_t len){ return (uint32_t)len+20u; }
+uint32_t coh_commit_cost(void){ return 12u; }
+
+static uint32_t crc_tab(uint8_t v, uint32_t c){
+    static const uint32_t t[16]={0,0x77073096u,0xEE0E612Cu,0x990951BAu,0x076DC419u,0x706AF48Fu,0xE963A535u,0x9E6495A3u,0x0EDB8832u,0x79DCB8A4u,0xE0D5E91Eu,0x97D2D988u,0x09B64C2Bu,0x7EB17CBDu,0xE7B82DCCu,0x90BF1D91u};
+    c^=v; return (c>>8)^t[c&15];
+}
+void coh_digest_sw(const uint8_t *p, unsigned len, coh_digest_t *out){
+    uint32_t crc=0xFFFFFFFFu, fnv=2166136261u, first=0;
+    for(unsigned i=0;i<len;i++){
+        uint8_t c=p?p[i]:0;
+        crc=crc_tab((uint8_t)(crc&255u), crc>>8); /* nibble step x2 below keeps table use simple */
+        crc=crc_tab((uint8_t)(crc&255u), crc>>8);
+        fnv=(fnv^c)*16777619u;
+        if(i<4) first|=((uint32_t)c)<<(8*i);
+    }
+    out->crc32=crc^0xFFFFFFFFu; out->fnv1a=fnv; out->mul32=first*0x9E3779B1u;
+}
+/* NOTE crc above is a deterministic digest function defined by this
+ * code (two nibble steps/byte); host tests compare against this same
+ * reference recomputed from current memory, which is the coherence
+ * oracle, not a zlib claim. */
+
+int coh_offload_enabled(const wpu_coh_t *s){ return s && !s->no_offload; }
+void coh_init(wpu_coh_t *s, uint8_t *mem, size_t mem_len){
+    memset(s,0,sizeof(*s)); s->mem=mem; s->mem_len=mem_len; s->generation=1;
+}
+void coh_init_from_env(wpu_coh_t *s, uint8_t *mem, size_t mem_len){
+    coh_init(s,mem,mem_len);
+    const char *a=getenv("WOZIX_NO_OFFLOAD"); const char *b=getenv("WOZIX_OFFLOAD");
+    if((a&&a[0]=='1')||(b&&b[0]=='0')) s->no_offload=1;
+}
+void coh_set_ramrd(wpu_coh_t *s,int on){ s->ramrd=!!on; s->generation++; }
+void coh_set_ramwrt(wpu_coh_t *s,int on){ s->ramwrt=!!on; s->generation++; }
+void coh_set_altzp(wpu_coh_t *s,int on){ s->altzp=!!on; s->generation++; }
+void coh_set_80store(wpu_coh_t *s,int on){ s->store80=!!on; s->generation++; }
+void coh_set_lcbank2_read(wpu_coh_t *s,int on){ s->lc_read_bank2=!!on; s->generation++; }
+void coh_set_lcbank2_write(wpu_coh_t *s,int on){ s->lc_write_bank2=(!on?0:1); s->generation++; }
+void coh_banksel(wpu_coh_t *s,uint8_t bank){ s->ramworks_bank=bank&63; s->ramworks_active=1; s->generation++; }
+
+int coh_translate(const wpu_coh_t *s,uint16_t addr,int is_write,uint8_t *region_out,uint8_t *bank_out,uint8_t *lc_out,uint32_t *phys_out){
+    if(!s||!s->mem) return -1;
+    uint8_t region,bank=s->ramworks_bank,lc=0;
+    if(addr>=0xC000u && addr<0xD000u) region=COH_REGION_IO;
+    else if(addr>=0xD000u){ uint8_t b2=is_write?s->lc_write_bank2:s->lc_read_bank2; region=b2?COH_REGION_LC2:COH_REGION_LC1; lc=b2?2:1; }
+    else if(s->ramworks_active && addr>=COH_RW_WINDOW_LO && addr<COH_RW_WINDOW_HI) region=COH_REGION_RAMWORKS;
+    else if(addr<0x200u && s->altzp) region=COH_REGION_AUX;
+    else if(s->store80){
+        /* 80STORE: RAMRD/RAMWRT select main/aux for >=$0200 */
+        region=is_write?(s->ramwrt?COH_REGION_AUX:COH_REGION_MAIN):(s->ramrd?COH_REGION_AUX:COH_REGION_MAIN);
+    } else region=COH_REGION_MAIN;
+    uint32_t phys=coh_phys_offset(region,bank,lc,addr);
+    if(phys==UINT32_MAX||phys>=s->mem_len) return -1;
+    if(region_out) *region_out=region;
+    if(bank_out) *bank_out=bank;
+    if(lc_out) *lc_out=lc;
+    if(phys_out) *phys_out=phys;
+    return 0;
+}
+static void freq_touch(wpu_coh_t *s,uint32_t phys){
+    unsigned i=(phys>>4)%COH_FREQ_DEPTH; s->freq_keys[i]=phys; if(s->freq_count[i]<255)s->freq_count[i]++;
+}
+static uint32_t freq_get(const wpu_coh_t *s,uint32_t phys){
+    unsigned i=(phys>>4)%COH_FREQ_DEPTH; return s->freq_keys[i]==phys?s->freq_count[i]:0;
+}
+static int overlapped_write_since(const wpu_coh_t *s,const coh_entry_t *e){
+    for(unsigned i=0;i<COH_WRITE_LOG;i++){
+        const coh_wlog_t *w=&s->wlog[i]; if(!w->valid||w->seq<=e->write_seq_snapshot) continue;
+        if(w->region!=e->region) continue;
+        if(w->phys_base < e->phys_base+e->phys_len && e->phys_base < w->phys_base+w->phys_len) return 1;
+    }
+    return 0;
+}
+static int entry_valid_now(wpu_coh_t *s,const coh_entry_t *e,int count_abort){
+    /* Returns 1 valid, 0 abort (with stats if count_abort). */
+    if(!coh_offload_enabled(s)){ if(count_abort)s->stats.aborts_disabled++; return 0; }
+    if(e->generation!=s->generation){ if(count_abort)s->stats.aborts_epoch++; return 0; }
+    uint8_t r,b,lc; uint32_t phys;
+    /* addr may not be in state dictating its old region; check region key */
+    if(coh_translate(s,e->addr,0,&r,&b,&lc,&phys)!=0 || r!=e->region || (r==COH_REGION_RAMWORKS&&b!=e->bank) || ((r==COH_REGION_LC1||r==COH_REGION_LC2)&&lc!=e->lc_bank)){
+        if(count_abort) s->stats.aborts_bank++;
+        return 0;
+    }
+    if(overlapped_write_since(s,e)){ if(count_abort)s->stats.aborts_write++; return 0; }
+    return 1;
+}
+static void train_conf(wpu_coh_t *s,uint16_t addr,uint8_t region){
+    if(s->last_read_valid && s->last_region==region){
+        int32_t stride=(int32_t)addr-(int32_t)s->last_read_addr;
+        if(stride==s->last_stride && stride!=0){ if(s->stride_conf<7)s->stride_conf++; }
+        else if(stride!=0){ s->last_stride=stride; if(s->stride_conf>0)s->stride_conf--; s->stats.mispredicts++; }
+    }
+    s->last_read_addr=addr; s->last_read_valid=1; s->last_region=region;
+    if(s->throttle_cooldown>0) s->throttle_cooldown--;
+    s->abort_window_reads++;
+    if(s->abort_window_reads>=32){ /* hysteresis window reset */
+        if(s->abort_window>=4 && s->throttle_cooldown==0) s->throttle_cooldown=32;
+        s->abort_window=0; s->abort_window_reads=0;
+    }
+}
+int coh_observe_read(wpu_coh_t *s,uint16_t addr){
+    if(!s) return -1;
+    uint8_t r,b,lc; uint32_t phys;
+    if(coh_translate(s,addr,0,&r,&b,&lc,&phys)!=0) return -1;
+    if(r==COH_REGION_IO) return 0;
+    train_conf(s,addr,r); freq_touch(s,phys);
+    /* Hint next block along established stride when confident. */
+    int conf_ok = s->stride_conf>=3 || (freq_get(s,phys)>=4 && s->stride_conf>=1);
+    if(conf_ok && coh_offload_enabled(s) && s->throttle_cooldown==0 && s->last_stride!=0){
+        int32_t nxt=(int32_t)s->last_read_addr+s->last_stride*16;
+        if(nxt>=0 && nxt<=0xFFFF){
+            /* bounded: only in same region's translate */
+            uint8_t r2; if(coh_translate(s,(uint16_t)nxt,0,&r2,NULL,NULL,NULL)==0 && r2==r){
+                if(coh_speculate(s,(uint16_t)nxt,64)==0) s->stats.hints_emitted++;
+                else if(coh_speculate(s,(uint16_t)nxt,64)==-3) s->stats.hints_suppressed_conf++;
+            }
+        }
+    } else if(!conf_ok) s->stats.hints_suppressed_conf++;
+    else if(s->throttle_cooldown>0) s->stats.hints_suppressed_throttle++;
+    return 0;
+}
+int coh_observe_softswitch(wpu_coh_t *s,uint16_t addr,uint8_t data,int is_write){
+    if(!s) return -1;
+    if(is_write && addr==0xC073u){ coh_banksel(s,data&63); return 0; }
+    if(addr==0xC01E){ coh_set_ramrd(s,1); return 0; } if(addr==0xC01F){ coh_set_ramrd(s,0); return 0; }
+    if(addr==0xC01A){ coh_set_ramrd(s,0); return 0; }
+    if(addr>=0xC000u&&addr<0xD000u) return 0; /* other IO: no data effect */
+    if(is_write) return coh_observe_write(s,addr,NULL,1);
+    return coh_observe_read(s,addr);
+}
+int coh_observe_write(wpu_coh_t *s,uint16_t addr,const uint8_t *data,uint16_t len){
+    if(!s||len==0||len>COH_BLOCK_MAX) return -1;
+    uint8_t r,b,lc; uint32_t phys;
+    if(coh_translate(s,addr,1,&r,&b,&lc,&phys)!=0) return -1;
+    if(r==COH_REGION_IO) return 0;
+    if(len==1 && addr==0xC073u){ coh_banksel(s,(data?data[0]:b)); return 0; }
+    if(data) memcpy(s->mem+phys,data,len);
+    s->write_seq++;
+    coh_wlog_t *w=&s->wlog[s->wlog_next]; s->wlog_next=(s->wlog_next+1)%COH_WRITE_LOG;
+    w->phys_base=phys; w->phys_len=len; w->seq=s->write_seq; w->region=r; w->bank=b; w->lc_bank=lc; w->valid=1;
+    /* Confidence collapse on writes into streaming region: fast hysteresis down. */
+    if(r==s->last_region){ if(s->stride_conf>=2)s->stride_conf-=2; else s->stride_conf=0; }
+    return 0;
+}
+int coh_speculate(wpu_coh_t *s,uint16_t addr,uint16_t len){
+    if(!s||len==0||len>COH_BLOCK_MAX) return -1;
+    if(!coh_offload_enabled(s)) return -3;
+    if(s->throttle_cooldown>0) return -3;
+    uint8_t r,b,lc; uint32_t phys;
+    if(coh_translate(s,addr,0,&r,&b,&lc,&phys)!=0||r==COH_REGION_IO) return -1;
+    if(phys+len>s->mem_len) return -1;
+    if(s->q_count>=COH_QUEUE_DEPTH) return -2;
+    /* dedupe: valid committed cache entry already covers this block */
+    for(unsigned i=0;i<COH_CACHE_DEPTH;i++){
+        coh_entry_t *ce=&s->cache[i];
+        if(ce->state==COH_JOB_COMMITTED && ce->phys_base==phys && ce->phys_len==len && entry_valid_now(s,ce,0)) return 0;
+    }
+    /* dedupe queued same key */
+    for(unsigned i=0;i<s->q_count;i++) if(s->queue[i].phys_base==phys&&s->queue[i].phys_len==len&&s->queue[i].generation==s->generation) return 0;
+    coh_entry_t *e=&s->queue[s->q_count++];
+    memset(e,0,sizeof(*e)); e->phys_base=phys; e->phys_len=len; e->addr=addr; e->len=len;
+    e->region=r; e->bank=b; e->lc_bank=lc; e->generation=s->generation;
+    e->write_seq_snapshot=s->write_seq; e->state=COH_JOB_QUEUED;
+    return 0;
+}
+unsigned coh_queued(const wpu_coh_t *s){ return s?s->q_count:0; }
+unsigned coh_pump(wpu_coh_t *s,unsigned max_jobs){
+    if(!s) return 0;
+    unsigned done=0;
+    while(s->q_count>0 && done<max_jobs){
+        coh_entry_t e=s->queue[0];
+        memmove(&s->queue[0],&s->queue[1],(s->q_count-1)*sizeof(e)); s->q_count--;
+        done++; s->stats.speculation_cycles+=coh_spec_cost(e.len);
+        if(!entry_valid_now(s,&e,1)){
+            s->abort_window++; e.state=COH_JOB_ABORTED; continue;
+        }
+        coh_digest_sw(s->mem+e.phys_base,e.len,&e.digest); e.state=COH_JOB_COMMITTED;
+        s->cache[s->cache_next]=e; s->cache_next=(s->cache_next+1)%COH_CACHE_DEPTH;
+    }
+    return done;
+}
+int coh_demand(wpu_coh_t *s,uint16_t addr,uint16_t len,coh_digest_t *out){
+    if(!s||!out||len==0||len>COH_BLOCK_MAX) return -1;
+    uint8_t r,b,lc; uint32_t phys;
+    if(coh_translate(s,addr,0,&r,&b,&lc,&phys)!=0||r==COH_REGION_IO) return -1;
+    int served=0;
+    if(coh_offload_enabled(s)){
+        for(unsigned i=0;i<COH_CACHE_DEPTH;i++){
+            coh_entry_t *e=&s->cache[i]; if(e->state!=COH_JOB_COMMITTED) continue;
+            if(e->phys_base==phys&&e->phys_len==len){
+                if(entry_valid_now(s,e,1)){
+                    coh_digest_t cur; coh_digest_sw(s->mem+phys,len,&cur);
+                    if(cur.crc32!=e->digest.crc32||cur.fnv1a!=e->digest.fnv1a||cur.mul32!=e->digest.mul32){
+                        s->stats.false_commits++; /* unreachable if valid; fallback below */
+                    } else { *out=e->digest; s->stats.hits++; s->stats.commit_cycles+=coh_commit_cost(); return 1; }
+                }
+                e->state=COH_JOB_ABORTED; break;
+            }
+        }
+    } else s->stats.aborts_disabled++;
+    /* Reactive fallback: always recompute from current memory. */
+    coh_digest_sw(s->mem+phys,len,out);
+    s->stats.misses++; s->stats.reactive_computes++; s->stats.reactive_cycles+=coh_reactive_cost(len);
+    (void)served; return 0;
+}
+uint32_t coh_net_savings(const wpu_coh_t *s){ (void)s; return 0; }
+int32_t coh_predicted_savings(const wpu_coh_t *s){
+    /* 64B-block model: hits save reactive-(spec+commit); aborted
+     * speculation is already charged in speculation_cycles, so this
+     * helper reports the hit-only gross saving. Bench computes net. */
+    int32_t per=(int32_t)coh_reactive_cost(64)-(int32_t)coh_spec_cost(64)-(int32_t)coh_commit_cost();
+    return (int32_t)s->stats.hits*per;
+}

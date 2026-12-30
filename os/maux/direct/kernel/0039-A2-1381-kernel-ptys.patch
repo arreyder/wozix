@@ -1,0 +1,988 @@
+From 4b1084b8634b66b3c36c297a99b82b0d0e345016 Mon Sep 17 00:00:00 2001
+From: a2-agent-5 <a2-agent-5@ci.invalid>
+Date: Sat, 26 Dec 2026 16:23:00 -0600
+Subject: [PATCH] A2-1381: kernel PTYs /dev/pty0..3 + /dev/ptym0..3 (Step 1)
+
+Four fixed pairs over the ordinary pipe machinery: /dev/ptyN is
+the slave, /dev/ptymN the master, each end an OFT_PTYM/OFT_PTYS
+object over two pipe slots (PTY_S2M/PTY_M2S) allocated at first
+open. The slave is a tty for isatty/FDSTAT and SYS_TTYGEO
+(80x24 default) / SYS_TTYMODE; canonical input (commit on
+CR/LF or mid-line ^D, erase, echo) is processed on the master's
+writes, ^C SIGINTs the SYS_TCSETFG foreground pid in every mode,
+^D at an empty line is the one-shot EOF. Placement by budget:
+open + master-write discipline in the LC bank 1 island
+(vectors $D021/$D024), slave read + close flat, ^C delivery in
+KSEG. HOST-only step; inetd/getty wiring is Step 2.
+---
+ inc/mm.annex2.equ       |   8 +++
+ inc/sc.devfd.equ        |  18 +++++
+ inc/sc.proc.equ         |   9 +++
+ src/kernel/kdevblk.s    | 145 +++++++++++++++++++++++++++++++++++++++-
+ src/kernel/procdev.s    |  37 ++++++++++
+ src/kernel/procdevs.s   |  14 ++++
+ src/kernel/process.s    |  53 +++++++++++++++
+ src/kernel/procfd2.s    | 104 ++++++++++++++++++++++++++++
+ src/kernel/procfile3.s  |  20 +++++-
+ src/kernel/procfile5.s  |  28 ++++++++
+ src/kernel/procmli.s    | 107 ++++++++++++++++++++++++++++-
+ src/kernel/procmli3.s   |  26 ++++++-
+ src/kernel/procpoll.s   |  55 +++++++++++++++
+ src/kernel/procspawn2.s |  37 ++++++++--
+ 14 files changed, 647 insertions(+), 14 deletions(-)
+
+diff --git a/inc/mm.annex2.equ b/inc/mm.annex2.equ
+index eb789a1..408b8da 100644
+--- a/inc/mm.annex2.equ
++++ b/inc/mm.annex2.equ
+@@ -203,6 +203,14 @@ OFT_VFS     equ   5                ;OFT_TYPE tag: Minix VFS file
+ OFT_SOCK    equ   6                ;OFT_TYPE tag: a chip socket (A2-982)
+                                    ;(lab 0018); REFNUM = VFS ref
+                                    ;+$80, EOF in the slot's mark
++* -- A2-1498: 6 is OFT_SOCK (A2-982).  The tags must differ: a
++* -- chip socket was dispatched as a PTY master, so its reads and
++* -- writes never reached the driver and its close never freed the
++* -- OFT entry (the fd table exhausted after four sockets).
++OFT_PTYM    equ   7                ;OFT_TYPE tag: PTY master end
++                                   ;(A2-1381); OFT_PIPE = pair 0..3
++OFT_PTYS    equ   8                ;OFT_TYPE tag: PTY slave end
++                                   ;(A2-1381); OFT_PIPE = pair 0..3
+ OFT_BLK     equ   4                ;OFT_TYPE tag: /dev/sNdM
+                                    ;block device -- docs/KSEG.md
+                                    ;"Cells and equates"
+diff --git a/inc/sc.devfd.equ b/inc/sc.devfd.equ
+index 27e5b37..36dab39 100644
+--- a/inc/sc.devfd.equ
++++ b/inc/sc.devfd.equ
+@@ -37,3 +37,21 @@ FD_NULL     equ   $84
+ * -- per GNO's .TTYA[0-9,A-F] serial-line convention. Sits
+ * -- above FD_NULL -- it is neither a console nor the sink.
+ FD_SER0     equ   $85
++
++* -- /dev/ptym0..3 (master) and /dev/pty0..3 (slave) -- A2-1381.
++* -- These bytes are NEVER stored in a PCB fd slot: a PTY open
++* -- allocates an OFT_PTYM/OFT_PTYS object (mm.annex2.equ) and
++* -- stores ITS index, exactly like a pipe end. The bytes exist so
++* -- PRC_OPEN can tell "device handle, store raw" from "PTY open,
++* -- allocate" (procfile3.s :devfd), so PRC_FDSTAT can hand a PTY
++* -- slot back its FD_PTY* byte (the high bit IS the isatty answer
++* -- for the slave), and so PDEV_TAB has a handle to name. Pair
++* -- index = byte - the pair base, for either direction.
++FD_PTYM0    equ   $86
++FD_PTYM1    equ   $87
++FD_PTYM2    equ   $88
++FD_PTYM3    equ   $89
++FD_PTYS0    equ   $8A
++FD_PTYS1    equ   $8B
++FD_PTYS2    equ   $8C
++FD_PTYS3    equ   $8D
+diff --git a/inc/sc.proc.equ b/inc/sc.proc.equ
+index 6dbd691..16af6aa 100644
+--- a/inc/sc.proc.equ
++++ b/inc/sc.proc.equ
+@@ -186,6 +186,11 @@ FDST_FILE   equ   3
+ * -- KSEG.md "Cells and equates".
+ FDST_BLK    equ   4
+ FDST_VFS    equ   5                ;Minix VFS file (lab 0018)
++* -- A2-1381 PTYs: SYS_FDSTAT does NOT return a tag for a PTY slot.
++* -- It returns the FD_PTYM0+n / FD_PTYS0+n DEVICE byte (sc.devfd.equ,
++* -- >= FD_DEV_BASE), like a console handle, so isatty() is 1 on
++* -- both ends and the direction/pair ride in the byte:
++* -- $86-$89 master 0-3, $8A-$8D slave 0-3.
+ 
+ * -- ttymode(fd, newflags) = SYS_TTYMODE -- src/kernel/tty7.s
+ * -- PRC_TTYMODE. SET the target console's mode flags, RETURN
+@@ -206,6 +211,10 @@ FDST_VFS    equ   5                ;Minix VFS file (lab 0018)
+ * -- intercepted upstream of the ring (tty3.s TTY_KEYIN), never
+ * -- gated by any of these bits. Same fd rules as SYS_TTYGEO:
+ * -- >= FD_DEV_BASE and <= FD_TTY3, else ERR_INVAL.
++* -- A2-1381: a PTY fd (either end, OFT_PTYM/OFT_PTYS) is also
++* -- accepted -- the flags are the pair's discipline (the slave's
++* -- line discipline is what ICANON/ECHO steer). A PTYGEO on a PTY
++* -- fd reports the pair's stored cols/rows (default 80x24).
+ TMD_ICANON  equ   1
+ TMD_ECHO    equ   2
+ TMD_OPOST   equ   4
+diff --git a/src/kernel/kdevblk.s b/src/kernel/kdevblk.s
+index aa1a004..672f5bf 100644
+--- a/src/kernel/kdevblk.s
++++ b/src/kernel/kdevblk.s
+@@ -1077,7 +1077,7 @@ PRC_TTYMD_SEG
+             bcc   :objok
+             rts
+ :objok      cmp   #FD_DEV_BASE
+-            bcc   :inval
++            bcc   :ptymd
+             cmp   #FD_TTY3+1
+             bcs   :inval
+             sec
+@@ -1100,6 +1100,36 @@ PRC_TTYMD_SEG
+ :inval      lda   #ERR_INVAL
+             jsr   PRC_FAIL_A
+             rts
++* -- A2-1381: a PTY fd (either end) sets the PAIR's discipline --
++* -- ICANON/ECHO/OPOST steer the slave's line discipline in
++* -- PTY_WRMS_SG. Going raw commits everything pending (CMT :=
++* -- BYTES, the TTK_CARRY rule for the console); going canonical
++* -- leaves CMT alone (committed lines stay readable, the
++* -- forming tail stays uncommitted). Returns the OLD flags.
++:ptymd      tax
++            lda   OFT_TYPE,x
++            cmp   #OFT_PTYM
++            beq   :ptyd
++            cmp   #OFT_PTYS
++            bne   :inval
++:ptyd       lda   OFT_PIPE,x
++            sta   PTY_PAIR
++            tax
++            lda   PTY_MODE,x
++            pha
++            lda   PRC_PARM+1
++            and   #7
++            sta   PTY_MODE,x
++            and   #TMD_ICANON
++            bne   :ptyret
++            lda   PTY_M2S,x
++            tay
++            lda   PIPE_BYTES,y
++            ldx   PTY_PAIR
++            sta   PTY_CMT,x
++:ptyret     pla
++            jsr   PRC_RET_OK_A
++            rts
+ 
+ TTK_CARRY
+             lda   VC_RAW_TL
+@@ -1160,7 +1190,7 @@ PRC_TTYGEO_SG
+             bcc   :objok
+             rts
+ :objok      cmp   #FD_DEV_BASE
+-            bcc   :inval
++            bcc   :ptygeo
+             cmp   #FD_TTY3+1
+             bcs   :inval
+             sec
+@@ -1175,10 +1205,30 @@ PRC_TTYGEO_SG
+             sta   GEO_BUF+2
+             lda   TTY_DISC
+             sta   GEO_BUF+3
+-            bra   :out
++            jmp   :out              ;was bra (A2-1381 PTY block)
+ :inval      lda   #ERR_INVAL
+             jsr   PRC_FAIL_A
+             rts
++* -- A2-1381: a PTY fd reports its pair's stored geometry --
++* -- cols, rows, backend 0 (no glass), discipline = the pair's
++* -- TMD flags. Default 80x24, set at pair allocation.
++:ptygeo     tax
++            lda   OFT_TYPE,x
++            cmp   #OFT_PTYM
++            beq   :ptyg
++            cmp   #OFT_PTYS
++            bne   :inval
++:ptyg       lda   OFT_PIPE,x
++            tax
++            lda   PTY_COLS,x
++            sta   GEO_BUF
++            lda   PTY_ROWS,x
++            sta   GEO_BUF+1
++            lda   #0
++            sta   GEO_BUF+2
++            lda   PTY_MODE,x
++            sta   GEO_BUF+3
++            jmp   :out
+ :slot       tax                   ;background console
+             phx                   ;VC_MASK_X counts X down
+             jsr   VC_MASK_X
+@@ -1256,3 +1306,92 @@ PRC_TTYGEO_SG
+ :ok         jsr   PRC_RET_OK0
+             rts
+ 
++*---------------------------------------------------------------
++* A2-1381 PTYs (Step 1): /dev/pty0..3 slaves + /dev/ptym0..3
++* masters, four fixed pairs over the ordinary pipe machinery.
++* Placement (measured, A2-1381): the segment window held only
++* 1,058 B against ~2,200 B of PTY bodies, so the open and the
++* master-write discipline live in the LC bank 1 island
++* (os/maux/direct/bank1_pty.inc, vectors $D021/$D024), the slave
++* read and the close are flat (procmli.s PRC_PTY_RD, procfd2.s
++* PRC_PTY_DEC), and only ^C delivery stays HERE -- it selects
++* BANKSEL, which the island may not touch.
++*
++* A pair is two pipe slots: PTY_S2M (slave->master) and PTY_M2S
++* (master->slave), allocated at the first open of either end
++* and freed when the last OFT end's refcount falls to zero.
++* EOF/EPIPE are the pipes' own zero-refcount tests, mirrored
++* by PRC_PTY_SYNC from PTY_MREF/PTY_SREF (open OFT ends, dup
++* and fork included -- PRC_INC_OBJ_A is their increment side).
++*
++* Canonical discipline (the master's writes are the keyboard):
++* bytes are appended to the M2S ring as they are accepted, and
++* PTY_CMT counts how many of them a canonical slave read may
++* take -- a CR/LF commits everything pending, a mid-line ^D
++* commits, a ^D at an empty line posts PTY_EOF, erase removes
++* the last uncommitted ring byte, ^C signals the pair's
++* foreground pid and flushes the uncommitted tail. Raw mode
++* (-ICANON) passes every byte but ^C through untouched, shot
++* for shot like the console (tty7.s: "^C stays a signal in
++* EVERY mode"). ECHO paints accepted bytes (and ^C / rubouts)
++* back into the S2M ring for the master to read.
++*---------------------------------------------------------------
++
++PTYW_PID     ds 1                ;^C target pid
++PTYW_PAR     ds 1                ;its parent (for the wake)
++
++* -- PTY_SIGINT_SG -- ^C on a pair: SIGINT to PTY_FG[pair] with
++* -- PRC_KILL's disposition rules (IGN drops it, CATCH pends it
++* -- through PRC_SIG_SND, DFL is PRC_DIE $82 + adopt + wake the
++* -- parent), refused for an unused/zombie/root-tier target.
++* -- The pair is PTY_PAIR. Clobbers the usual kernel scratch.
++PTY_SIGINT_SG
++            ldx   PTY_PAIR
++            lda   PTY_FG,x
++            beq   :none
++            sta   PTYW_PID
++            jsr   PCB_PTR_FOR
++            stz   BANKSEL
++            lda   #PCB_STATE
++            ldx   #4
++            jsr   PCB_RD_FIELDS
++            lda   K_PCB_SCRATCH
++            beq   :none               ;unused slot
++            cmp   #PCB_ZOMBIE
++            beq   :none               ;already dead
++            lda   K_PCB_SCRATCH+3
++            beq   :none               ;root tier: refused
++            sta   PTYW_PAR
++* -- disposition, the PRC_SIG_DSP test inlined: DSP proper is a
++* -- jmp into the bank 1 island that only works with bank 1
++* -- steady-state selected (procsig2.s), and this body runs in
++* -- bank 2 by construction. SIGBIT(2) loads the masks, SIG_RD
++* -- loads the row, and the four ANDs are DSP's own branches.
++            lda   #2
++            jsr   PRC_SIGBIT
++            lda   PTYW_PID
++            jsr   PRC_SIG_RD
++            lda   K_PCB_SCRATCH+2
++            and   K_SIGB_LO
++            bne   :none
++            lda   K_PCB_SCRATCH+3
++            and   K_SIGB_HI
++            bne   :none
++            lda   K_PCB_SCRATCH+0
++            and   K_SIGB_LO
++            bne   :catch
++            lda   K_PCB_SCRATCH+1
++            and   K_SIGB_HI
++            beq   :force
++:catch      lda   PTYW_PID
++            ldx   #2
++            jsr   PRC_SIG_SND
++            rts
++:force      ldx   #$82
++            lda   PTYW_PID
++            jsr   PRC_DIE
++            jsr   PRC_ADOPT
++            lda   PTYW_PAR
++            jsr   SCH_WAKEUP
++:none       rts
++
+diff --git a/src/kernel/procdev.s b/src/kernel/procdev.s
+index 298a0e4..f816df8 100644
+--- a/src/kernel/procdev.s
++++ b/src/kernel/procdev.s
+@@ -942,3 +942,40 @@ PRC_TTYGEO
+             jsr   KSEG_CALL
+             da    PRC_TTYGEO_SG
+             rts
++
++* -- A2-1381 PTY trampolines. OPEN and the master-write line
++* -- discipline live in the LC bank 1 island (A2-1381: the KSEG
++* -- window filled first -- segment bodies measured 2,214 B
++* -- against 1,058 B free), reached through B1_CALL at the two
++* -- appended island vectors; the slave read (procmli.s
++* -- PRC_PTY_RD) and the close (procfd2.s PRC_PTY_DEC) are flat.
++* -- PRC_PTY_SIGINT stays a KSEG_CALL into kdevblk.s because the
++* -- island may not touch $C073 (check-bank1-map RULES) and the
++* -- ^C path liveness read selects BANKSEL 0.
++* -- OPEN: IN A = FD_PTYM0+n / FD_PTYS0+n, OUT carry clear + A =
++* -- OFT index, or carry set with the error posted. The write
++* -- arm jmps PRC_PTY_WRMS (never jsr): the body's copyback and
++* -- error tails rts through B1_CALL's resume pair back to the
++* -- syscall entry.
++B1_PTY_OPEN  equ   $D021
++B1_PTY_WRMS  equ   $D024
++B1_PTY_SYNC  equ   $D027
++PRC_PTY_OPEN
++            sta   PTY_WHDL        ;B1_CALL clobbers A on entry --
++            jsr   B1_CALL         ;the handle rides a cell instead
++            da    B1_PTY_OPEN
++            rts
++PRC_PTY_WRMS
++            jsr   B1_CALL
++            da    B1_PTY_WRMS
++            rts
++PRC_PTY_SIGINT
++            jsr   KSEG_CALL
++            da    PTY_SIGINT_SG
++            rts
++* -- PRC_PTY_SYNC (A2-1381): flat refcount-mirror callers
++* -- (PRC_INC_OBJ_A, PRC_PTY_DEC) reach b1_pty_sync through here.
++PRC_PTY_SYNC
++            jsr   B1_CALL
++            da    B1_PTY_SYNC
++            rts
+diff --git a/src/kernel/procdevs.s b/src/kernel/procdevs.s
+index f78b109..406abe1 100644
+--- a/src/kernel/procdevs.s
++++ b/src/kernel/procdevs.s
+@@ -135,6 +135,20 @@ PRC_ONLINE  lda   #ERR_NOSYS
+ PRC_TTYMODE
+ PRC_TTYGEO  jmp   PRC_DEVLIST        ;ERR_NOSYS, shared
+ 
++* -- A2-1381 PTY stubs (same segment-less contract): a PTY open
++* -- refuses ERR_NOSYS posted (PRC_OPEN's :devfail exit), and no
++* -- PTY object can exist to read, write or close.
++PRC_PTY_OPEN
++            lda   #ERR_NOSYS
++            jsr   PRC_FAIL_A
++            sec
++            rts
++PRC_PTY_SYNC  rts
++PRC_PTY_WRMS
++PRC_PTY_SIGINT
++            lda   #ERR_NOSYS
++            jmp   PRC_FAIL_A
++
+ * -- CSEG_CUT -- SYS_CUTOVER's stub twin (A2-707, docs/CSEG.md):
+ * -- the real body is LC-common-resident (cutseg.s, playtest.s
+ * -- only); every other manifest answers ERR_NOSYS through the
+diff --git a/src/kernel/process.s b/src/kernel/process.s
+index 8940799..4199369 100644
+--- a/src/kernel/process.s
++++ b/src/kernel/process.s
+@@ -194,6 +194,44 @@ PIPE_BYTES   ds PIPE_COUNT+1
+ PIPE_RREFS   ds PIPE_COUNT+1
+ PIPE_WREFS   ds PIPE_COUNT+1
+ 
++* -- A2-1381 PTY pairs (Step 1 of P1-FIRSTCLASS-REMOTE-TERMINALS):
++* -- four FIXED pairs. Each pair owns two ordinary pipe slots --
++* -- PTY_S2M (slave writes, master reads) and PTY_M2S (master
++* -- writes, slave reads) -- allocated lazily at the pair's first
++* -- open and freed when the last OFT end closes (kdevblk.s
++* -- PTY_OPEN_SG / PTY_DEC_SG). The rings, BYTES/RDP/WRP and the
++* -- block/wake channels are the PIPE_* machinery unchanged; only
++* -- the refcounts are DERIVED here (PTY_MREF/PTY_SREF count live
++* -- OFT ends and PTY_SYNC_SG mirrors "any master open" into the
++* -- pipes' WREFS/RREFS zero tests, which is all the bulk pipe
++* -- read/write arms ever ask). 0 in PTY_S2M = pair unallocated.
++PTY_S2M      ds 4
++PTY_M2S      ds 4
++PTY_MREF     ds 4
++PTY_SREF     ds 4
++PTY_MODE     ds 4                 ;TMD_* bits (sc.proc.equ)
++PTY_COLS     ds 4                 ;default 80
++PTY_ROWS     ds 4                 ;default 24
++PTY_CMT      ds 4                 ;bytes of PTY_M2S committed to
++                                   ;the slave reader (canonical
++                                   ;line discipline: a newline or
++                                   ;a mid-line ^D commits)
++PTY_EOF      ds 4                 ;^D at an empty line: the slave's
++                                   ;next canonical read returns 0
++PTY_FG       ds 4                 ;foreground pid for ^C SIGINT
++                                   ;(SYS_TCSETFG on an fd0 slave)
++PTY_CAP      ds 1                 ;pipe-read cap for the canonical
++                                   ;slave read: pair+1, 0 = none
++PTY_CAPN     ds 1                 ;... and its byte limit
++PTY_PAIR     ds 1                 ;scratch: pair being serviced
++PTY_DIR      ds 1                 ;scratch: OFT_PTYM/OFT_PTYS tag
++PTY_WOFT     ds 1                 ;island open: the OFT index
++PTY_WHDL     ds 1                 ;island open: handle in (B1_CALL eats A)
++PTY_WB       ds 1                 ;island write: one byte in flight
++PTY_WPIPE    ds 1                 ;island write: append target pipe
++PTY_WIDX     ds 2                 ;island write: input cursor
++PTY_WN       ds 2                 ;island write: bytes consumed
++
+ * -- 14, not 12: SET_FILE_INFO's caller-input struct (param_
+ * -- count + path ptr(2) + access + file_type + aux_type(2) +
+ * -- null_field(3, TRM: "preserve symmetry between this and
+@@ -502,6 +540,21 @@ PRC_INIT
+             inx
+             cpx   #PIPE_COUNT+1
+             bne   :pipel
++            ldx   #0
++:ptylp      stz   PTY_S2M,x
++            stz   PTY_M2S,x
++            stz   PTY_MREF,x
++            stz   PTY_SREF,x
++            stz   PTY_MODE,x
++            stz   PTY_COLS,x
++            stz   PTY_ROWS,x
++            stz   PTY_CMT,x
++            stz   PTY_EOF,x
++            stz   PTY_FG,x
++            inx
++            cpx   #4
++            bne   :ptylp
++            stz   PTY_CAP
+ *-- KFIX11: the annex is aux bank 0, $0800-$BEFF, and its
+ *-- power-on contents are nobody's (a real RamWorks powers up
+ *-- with a pattern; the emulators that zero-fill hid every
+diff --git a/src/kernel/procfd2.s b/src/kernel/procfd2.s
+index c7f03b7..3a7a91a 100644
+--- a/src/kernel/procfd2.s
++++ b/src/kernel/procfd2.s
+@@ -116,9 +116,34 @@ PRC_INC_OBJ_A
+             bcs   :done
+             tax
+             inc   OFT_REFCNT,x
++* -- A2-1381: a PTY end shares its pair's derived refcount
++* -- (PTY_MREF/PTY_SREF), re-mirrored by PTY_SYNC_SG in the
++* -- segment. OFT_REFCNT above already counts this fd.
++            lda   OFT_TYPE,x
++            cmp   #OFT_PTYM
++            beq   :ptyinc
++            cmp   #OFT_PTYS
++            beq   :ptyinc
+             lda   OFT_PIPE,x
+             tay
+             lda   OFT_TYPE,x
++            bra   :ptyok
++:ptyinc     pha                           ;the type tag
++            phx                           ;the OFT index
++            lda   OFT_PIPE,x
++            tax                           ;X = pair
++            pla
++            cmp   #OFT_PTYS
++            beq   :ptyincs
++            inc   PTY_MREF,x
++            bra   :ptyincd
++:ptyincs    inc   PTY_SREF,x
++:ptyincd    jsr   PRC_PTY_SYNC
++            plx
++            lda   OFT_TYPE,x
++            tay
++            bra   :done
++:ptyok
+             cmp   #OFT_PIPE_R
+             bne   :w
+             lda   PIPE_RREFS,y
+@@ -134,14 +159,93 @@ PRC_INC_OBJ_A
+             sta   PIPE_WREFS,y
+ :done       rts
+ 
++* -- PRC_PTY_DEC -- a PTY end's whole close (PRC_DEC_OBJ's :isobj
++* -- hands off here; A2-1381 moved this body flat from the
++* -- segment when the KSEG window filled). IN: P_OBJ = the OFT index. OUT:
++* -- rts; the entry is freed at OFT_REFCNT 0, the pair's pipes
++* -- at both pair refcounts 0. Every sleeper on either pipe is
++* -- woken: after the sync a reader must re-test EOF and a
++* -- writer EPIPE, and a spurious wake only re-checks.
++PRC_PTY_DEC
++            ldx   P_OBJ
++            lda   OFT_TYPE,x
++            sta   PTY_DIR
++            lda   OFT_PIPE,x
++            sta   PTY_PAIR
++            dec   OFT_REFCNT,x
++            pha                           ;the entry's own verdict
++            ldx   PTY_PAIR
++            lda   PTY_DIR
++            cmp   #OFT_PTYS
++            beq   :slv
++            dec   PTY_MREF,x
++            bra   :sync
++:slv        dec   PTY_SREF,x
++:sync       jsr   PRC_PTY_SYNC
++            ldx   PTY_PAIR
++            lda   PTY_S2M,x
++            clc
++            adc   #PIPE_RD_CHAN
++            jsr   SCH_WAKEUP
++            ldx   PTY_PAIR
++            lda   PTY_S2M,x
++            clc
++            adc   #PIPE_WR_CHAN
++            jsr   SCH_WAKEUP
++            ldx   PTY_PAIR
++            lda   PTY_M2S,x
++            clc
++            adc   #PIPE_RD_CHAN
++            jsr   SCH_WAKEUP
++            ldx   PTY_PAIR
++            lda   PTY_M2S,x
++            clc
++            adc   #PIPE_WR_CHAN
++            jsr   SCH_WAKEUP
++            pla
++            bne   :rts
++            ldx   P_OBJ
++            stz   OFT_TYPE,x
++            stz   OFT_PIPE,x
++            stz   OFT_REFCNT,x
++            stz   OFT_REFNUM,x
++            stz   OFT_IOBUF,x
++            ldx   PTY_PAIR
++            lda   PTY_MREF,x
++            ora   PTY_SREF,x
++            bne   :rts
++            ldy   PTY_S2M,x
++            lda   #0
++            sta   PIPE_USED,y
++            ldy   PTY_M2S,x
++            sta   PIPE_USED,y
++            stz   PTY_S2M,x
++            stz   PTY_M2S,x
++            stz   PTY_CMT,x
++            stz   PTY_EOF,x
++            stz   PTY_FG,x
++:rts        rts
++
+ PRC_DEC_OBJ
+             lda   P_OBJ
+             cmp   #FD_DEV_BASE
+             bcc   :isobj
+             rts                        ;a device fd -- no object
+ :isobj      ldx   P_OBJ
++* -- A2-1381: a PTY end's close is the derived-refcount sync in
++* -- the segment (PTY_DEC_SG: PTY_MREF/PTY_SREF--, pipe refs
++* -- re-mirrored, pair freed at zero, reader/writer woken). It
++* -- owns the whole close, OFT entry included, and rts's here.
++            lda   OFT_TYPE,x
++            cmp   #OFT_PTYM
++            beq   :ptydec
++            cmp   #OFT_PTYS
++            beq   :ptydec
+             lda   OFT_PIPE,x
+             tay
++            bra   :notpty
++:ptydec     jmp   PRC_PTY_DEC
++:notpty
+             lda   OFT_TYPE,x
+             cmp   #OFT_PIPE_R
+             bne   :notr
+diff --git a/src/kernel/procfile3.s b/src/kernel/procfile3.s
+index caf6e1c..a49301b 100644
+--- a/src/kernel/procfile3.s
++++ b/src/kernel/procfile3.s
+@@ -367,11 +367,25 @@ PRC_OPEN
+             jsr   PRC_FND_FR_FD
+             bcc   :devfd
+             rts
++* -- A2-1381: a PTY handle (>= FD_PTYM0 in P_TMP2) is NOT stored
++* -- raw like a console: it ALLOCATES an OFT_PTYM/OFT_PTYS end
++* -- (the trampoline in procdev.s; body PTY_OPEN_SG in kdevblk.s)
++* -- and the OFT index takes the slot instead. Entry here: A =
++* -- the free fd PRC_FND_FR_FD just found, P_TMP2 = the handle.
++* -- The fd goes to P_FD first (the KSEG_CALL trampoline clobbers
++* -- P_TMP/P_TMP2, never P_FD); the handle goes in A; the OFT
++* -- index comes back in A with carry clear.
+ :devfd      sta   P_FD
+-            lda   K_CURPID
++            lda   P_TMP2
++            cmp   #FD_PTYM0
++            bcc   :devgo
++            jsr   PRC_PTY_OPEN
++            bcs   :devfail        ;error already posted
++            sta   P_TMP2          ;the OFT index is the obj now
++:devgo      lda   K_CURPID
+             sta   P_PID
+-            jsr   PRC_SET_FDOBJ   ;no OFT entry, no io_buffer,
+-            jmp   PRDOP_RETFD     ;and no MLI call at all
++            jsr   PRC_SET_FDOBJ
++            jmp   PRDOP_RETFD     ;no MLI call at all
+ :devfail    rts
+ :isfile     jsr   VR_XLATE_P     ;virtual -> physical
+             bcc   :xlated
+diff --git a/src/kernel/procfile5.s b/src/kernel/procfile5.s
+index 4ae7c49..ca8975b 100644
+--- a/src/kernel/procfile5.s
++++ b/src/kernel/procfile5.s
+@@ -236,6 +236,34 @@ PDEV_TAB    dfb   3
+             dfb   5
+             asc   'TTYA0'
+             dfb   FD_SER0
++* -- A2-1381 PTYs: PTY0..3 are the SLAVES, PTYM0..3 the masters.
++* -- The handle bytes are allocation markers, never stored in an
++* -- fd slot (sc.devfd.equ): PRC_OPEN intercepts >= FD_PTYM0 and
++* -- allocates an OFT_PTYM/OFT_PTYS end instead (PTY_OPEN_SG).
++            dfb   4
++            asc   'PTY0'
++            dfb   FD_PTYS0
++            dfb   4
++            asc   'PTY1'
++            dfb   FD_PTYS1
++            dfb   4
++            asc   'PTY2'
++            dfb   FD_PTYS2
++            dfb   4
++            asc   'PTY3'
++            dfb   FD_PTYS3
++            dfb   5
++            asc   'PTYM0'
++            dfb   FD_PTYM0
++            dfb   5
++            asc   'PTYM1'
++            dfb   FD_PTYM1
++            dfb   5
++            asc   'PTYM2'
++            dfb   FD_PTYM2
++            dfb   5
++            asc   'PTYM3'
++            dfb   FD_PTYM3
+             dfb   0
+ 
+ *-- THE NAMES ARE ONE-BASED, THE HANDLES ARE ZERO-BASED, and
+diff --git a/src/kernel/procmli.s b/src/kernel/procmli.s
+index bfa0af0..b91675f 100644
+--- a/src/kernel/procmli.s
++++ b/src/kernel/procmli.s
+@@ -286,8 +286,9 @@ PRC_READ
+             cmp   #FD_TTY3+1
+             bcc   :istty
+             cmp   #FD_NULL        ;/dev/null is always at EOF --
+-            beq   :eof            ;:eof already reports 0 read
+-            cmp   #FD_SER0
++            bne   :notnull
++            jmp   :eof            ;:eof already reports 0 read
++:notnull    cmp   #FD_SER0
+             beq   :isser
+             jmp   PRC_FAILINVAL
+ :isser      jmp   SER_READ
+@@ -297,6 +298,15 @@ PRC_READ
+             jmp   TTY_READ     ;one it was
+ :oftobj     tax
+             lda   OFT_TYPE,x
++* -- A2-1381: a PTY master reads the slave->master pipe raw (the
++* -- slave's output needs no discipline); a PTY slave goes through
++* -- the segment wrapper PTY_RD_SG (canonical committed-bytes cap,
++* -- ^D EOF, block/EOF arbitration), which ends in this same pipe
++* -- read below. OFT_PIPE,x is the pair in both arms.
++            cmp   #OFT_PTYM
++            beq   :ptymr
++            cmp   #OFT_PTYS
++            beq   :ptysr
+             cmp   #OFT_PIPE_R
+             beq   :ispipe
+             cmp   #OFT_FILE
+@@ -310,6 +320,20 @@ PRC_READ
+             jmp   PRC_FAILINVAL
+ :issock     clc
+             jmp   SK_IO
++:ptymr      lda   PRC_PARM+MLI_REQLO
++            ora   PRC_PARM+MLI_REQHI
++            beq   :ptymrz
++            lda   OFT_PIPE,x
++            tax
++            lda   PTY_S2M,x
++            sta   P_PIPE
++            jmp   PRC_PIPE_WANT
++:ptymrz     stz   PRC_PARM+MLI_TRANSLO
++            stz   PRC_PARM+MLI_TRANSHI
++            jmp   PCPO_MLIPARM
++:ptysr      lda   OFT_PIPE,x
++            sta   PTY_PAIR
++            jmp   PRC_PTY_RD
+ :isblk      jsr   PRC_BLK_RD_G
+             rts
+ :isfile     jmp   PRC_FILE_READ
+@@ -321,6 +345,10 @@ PRC_READ
+             stz   PRC_PARM+MLI_TRANSLO
+             stz   PRC_PARM+MLI_TRANSHI
+             jmp   PCPO_MLIPARM
++* -- the pipe-read want/block/bulk body with P_PIPE already set
++* -- (the A2-1381 entry trampoline PRC_PIPE_WANT is at this
++* -- routine's tail -- a global label HERE would re-scope every
++* -- local below it and orphan PRC_READ's own :eof).
+ :want       ldx   P_PIPE
+             lda   PIPE_BYTES,x
+             bne   :hasdata
+@@ -348,6 +376,27 @@ PRC_READ
+             lda   P_COUNT
+ :ravail     sta   P_TMP             ;P_TMP = N, bytes this call
+                                     ;transfers (1..255)
++* -- A2-1381 canonical slave cap: PTY_RD_SG set PTY_CAP = pair+1
++* -- and PTY_CAPN = committed bytes before entering here. Trim N
++* -- to the cap and debit the pair's committed count by what
++* -- actually transfers. (The run computation below reloads
++* -- LDX from P_PIPE, so X is free to borrow.)
++            lda   PTY_CAP
++            beq   :nocap
++            cmp   P_TMP
++            bcc   :capset
++            lda   P_TMP
++            bra   :capgo
++:capset     lda   PTY_CAPN
++            sta   P_TMP
++:capgo      ldx   PTY_CAP
++            dex
++            lda   PTY_CMT,x
++            sec
++            sbc   P_TMP
++            sta   PTY_CMT,x
++            stz   PTY_CAP
++:nocap
+ 
+ * -- RUN1 = MIN(N, 256-RDP), RUN2 = N-RUN1 (0 unless this
+ * -- transfer crosses the ring's $xx00 wrap boundary).
+@@ -461,6 +510,60 @@ PRC_READ
+             jsr   SCH_WAKEUP
+             jmp   PRC_SEL_CRBNK
+ 
++* -- A2-1381: the PTY master arm (above) and PTY_RD_SG (segment)
++* -- enter the pipe-read want/block/bulk body with P_PIPE set.
++* -- A tail trampoline, not a label at :want -- see the note
++* -- there. jsr entry: the body's PRC_SEL_CRBNK tail rts's back.
++PRC_PIPE_WANT jmp   :want
++
++* -- PRC_PTY_RD -- the slave read wrapper (procmli.s :ptysr jmps
++* -- here; A2-1381: flat, from the segment, for KSEG room). IN: PTY_PAIR set, PRC_PARM copied. Raw mode is
++* -- the plain pipe read. Canonical mode reads only what a
++* -- newline or a mid-line ^D committed (PTY_CMT, handed to the
++* -- bulk arm as the PTY_CAP trim at its :ravail), returns the
++* -- ^D-at-empty-line EOF once, EOF when the master is gone, and
++* -- blocks on the M2S read channel while lines are forming.
++PRC_PTY_RD
++            lda   PRC_PARM+MLI_REQLO
++            ora   PRC_PARM+MLI_REQHI
++            beq   :zero
++            ldx   PTY_PAIR
++            lda   PTY_MODE,x
++            and   #TMD_ICANON
++            beq   :raw
++            lda   PTY_CMT,x
++            bne   :commit
++            lda   PTY_EOF,x
++            bne   :eof
++            ldy   PTY_M2S,x
++            lda   PIPE_WREFS,y
++            beq   :eof                ;master gone: plain EOF
++            lda   PTY_M2S,x
++            clc
++            adc   #PIPE_RD_CHAN
++            jmp   PRC_BLCK_RTRY       ;re-dispatches PRC_READ
++:commit     lda   PTY_PAIR
++            inc   a
++            sta   PTY_CAP
++            ldx   PTY_PAIR
++            lda   PTY_CMT,x
++            sta   PTY_CAPN
++            lda   PTY_M2S,x
++            sta   P_PIPE
++            jsr   PRC_PIPE_WANT
++            rts
++:raw        ldx   PTY_PAIR
++            lda   PTY_M2S,x
++            sta   P_PIPE
++            jsr   PRC_PIPE_WANT
++            rts
++:eof        ldx   PTY_PAIR
++            stz   PTY_EOF,x           ;the EOF is delivered once
++:zero       stz   PRC_PARM+MLI_TRANSLO
++            stz   PRC_PARM+MLI_TRANSHI
++            jsr   PCPO_MLIPARM
++            rts
++
+ *---------------------------------------------------------------
+ * PRC_RAMDIS -- reads the /RAM aux-ownership protocol (TRM
+ * 5.2.2.3, TN #8, TN #26; learning:01KW1GTYH4NRG0F8M7AAT6EG9Z)
+diff --git a/src/kernel/procmli3.s b/src/kernel/procmli3.s
+index 8bffb1f..95c381a 100644
+--- a/src/kernel/procmli3.s
++++ b/src/kernel/procmli3.s
+@@ -46,6 +46,14 @@ PRC_WRITE
+             jmp   PCPO_MLIPARM
+ :oftobj     tax
+             lda   OFT_TYPE,x
++* -- A2-1381: a PTY slave writes the slave->master pipe raw (its
++* -- output); a PTY master writes go through the segment line
++* -- discipline PTY_WRMS_SG (canonical editing, echo, ^C/^D),
++* -- which appends into the master->slave pipe itself.
++            cmp   #OFT_PTYS
++            beq   :ptysw
++            cmp   #OFT_PTYM
++            beq   :ptymw
+             cmp   #OFT_PIPE_W
+             beq   :ispipe
+             cmp   #OFT_FILE
+@@ -63,9 +71,20 @@ PRC_WRITE
+             rts
+ :isfile     jsr   LZ_DIRTY         ;first write: drop the tag
+             jmp   PRC_FILE_WR
++:ptysw      lda   OFT_PIPE,x
++            tax
++            lda   PTY_S2M,x
++            sta   P_PIPE
++            jmp   PRC_PIPEW_WANT
++:ptymw      lda   OFT_PIPE,x
++            sta   PTY_PAIR
++            jmp   PRC_PTY_WRMS
+ :ispipe     lda   OFT_PIPE,x
+             sta   P_PIPE
+-            ldx   P_PIPE
++* -- the pipe-write want/block/bulk body with P_PIPE already set
++* -- (A2-1381 entry trampoline PRC_PIPEW_WANT at this routine's
++* -- tail; a global label here would re-scope the locals below).
++:pwant      ldx   P_PIPE
+             lda   PIPE_RREFS,x
+             bne   :readers
+             lda   #ERR_PIPE
+@@ -216,6 +235,11 @@ PRC_WRITE
+             jsr   SCH_WAKEUP
+             jmp   PRC_SEL_CRBNK
+ 
++* -- A2-1381: the PTY slave arm (above) enters the pipe-write
++* -- want/block/bulk body with P_PIPE set (tail trampoline; see
++* -- the note at :pwant).
++PRC_PIPEW_WANT jmp  :pwant
++
+ PRC_FAIL_A
+             sta   K_RESULT
+             lda   #1
+diff --git a/src/kernel/procpoll.s b/src/kernel/procpoll.s
+index 20a3625..e7f715d 100644
+--- a/src/kernel/procpoll.s
++++ b/src/kernel/procpoll.s
+@@ -74,9 +74,20 @@ POLL_SYSCALL
+             bne   :ready
+             bra   :next
+ :oft        tax                       ;A2-961 (lseg2.s): carry = ready
++* -- A2-1381: PTY ends are answered here (PRC_POLL_PTY below),
++* -- not by PIPE_POLL (their readiness is the pair's discipline,
++* -- not the ring's byte count alone).
++            lda   OFT_TYPE,x
++            cmp   #OFT_PTYS
++            beq   :pty
++            cmp   #OFT_PTYM
++            beq   :pty
+             jsr   KSEG_CALL
+             da    PIPE_POLL
+             bcc   :next
++            bra   :ready
++:pty        jsr   PRC_POLL_PTY      ;carry = readable
++            bcc   :next
+ :ready      ldx   PL_FD
+             lda   PL_BIT,x
+             ora   PL_READY
+@@ -137,3 +148,47 @@ POLL_SYSCALL
+             jmp   PRC_BLCK_RTRY
+ :nosys      lda   #ERR_NOSYS
+             jmp   PRC_FAIL_A
++
++* -- PRC_POLL_PTY (A2-1381) -- IN: X = OFT_PTYM/OFT_PTYS index.
++* -- OUT: carry SET if readable (the slave: a canonical line
++* -- committed, ^D EOF pending, or the master gone; raw slave:
++* -- any ring byte or master gone. The master: slave output
++* -- waiting, or the slave gone). A subroutine only to keep the
++* -- POLL_SYSCALL branch spans in range.
++PRC_POLL_PTY
++            lda   OFT_TYPE,x
++            cmp   #OFT_PTYS
++            beq   :s
++            lda   OFT_PIPE,x
++            tax
++            lda   PTY_S2M,x
++            tax
++            lda   PIPE_BYTES,x
++            bne   :yes
++            lda   PIPE_WREFS,x
++            beq   :yes
++            clc
++            rts
++:s          lda   OFT_PIPE,x
++            tax
++            lda   PTY_MODE,x
++            and   #TMD_ICANON
++            beq   :raw
++            lda   PTY_CMT,x
++            bne   :yes
++            lda   PTY_EOF,x
++            bne   :yes
++            lda   PTY_MREF,x
++            beq   :yes
++            clc
++            rts
++:raw        lda   PTY_M2S,x
++            tax
++            lda   PIPE_BYTES,x
++            bne   :yes
++            lda   PIPE_WREFS,x
++            beq   :yes
++            clc
++            rts
++:yes        sec
++            rts
+diff --git a/src/kernel/procspawn2.s b/src/kernel/procspawn2.s
+index 48df0ef..f44d0ca 100644
+--- a/src/kernel/procspawn2.s
++++ b/src/kernel/procspawn2.s
+@@ -729,13 +729,28 @@ PRC_TCSETFG
+             stz   P_FD
+             jsr   PRC_GET_FDOBJ          ;fd 0's object byte
+             cmp   #FD_DEV_BASE
+-            bcc   :inval
++            bcc   :ptchk
+             cmp   #FD_TTY3+1
+-            bcs   :inval
+-            sec
++            bcc   :conok
++            jmp   :inval
++:conok      sec
+             sbc   #FD_DEV_BASE
+             sta   PTF_CON
+-            lda   PRC_PARM+0
++            lda   #$FF
++            sta   PTF_PTY                ;console: no PTY pair
++            bra   :docount
++* -- A2-1381: fd 0 a PTY slave names the pair's foreground pid
++* -- (PTY_FG) instead of a console row -- the ^C that arrives on
++* -- that pair's master then SIGINTs it (PTY_SIGINT_SG). The
++* -- set-time hardening below (count bound, self-or-child) is
++* -- shared unchanged; only the store at :store differs.
++:ptchk      tax
++            lda   OFT_TYPE,x
++            cmp   #OFT_PTYS
++            bne   :inval
++            lda   OFT_PIPE,x
++            sta   PTF_PTY
++:docount    lda   PRC_PARM+0
+             cmp   #TCSETFG_MAX+1
+             bcs   :inval
+             sta   PTF_PID                ;the count, flag-free
+@@ -765,7 +780,10 @@ PRC_TCSETFG
+             stz   PRC_PARM+1,x
+             inx
+             bra   :zero
+-:store      lda   PTF_CON
++:store      lda   PTF_PTY
++            cmp   #$FF
++            bne   :storepty
++            lda   PTF_CON
+             asl
+             asl
+             clc
+@@ -783,12 +801,21 @@ PRC_TCSETFG
+             bne   :wr
+             sta   RAMWRTMAIN
+             jmp   PRC_RET_OK0
++* -- A2-1381: the pair's single foreground pid (pid 0 of the set,
++* -- already zeroed by :zero when count is 0 -- ^C then signals
++* -- nobody). A multi-pid pipeline names only its first stage;
++* -- the PTY ^C sweep is pid-granular in Step 1 (see PTY_SIGINT_SG).
++:storepty   tax
++            lda   PRC_PARM+1
++            sta   PTY_FG,x
++            jmp   PRC_RET_OK0
+ :inval      jmp   PRC_FAILINVAL
+ 
+ PRC_FG_SET   ds VC_FGJ_STRIDE
+ PRC_FG_DEPTH ds 1
+ PTF_CON      ds 1
+ PTF_PID      ds 1
++PTF_PTY      ds 1
+ 
+ *---------------------------------------------------------------
+ * PRC_TMD_RST -- crash-safety backstop (stty seed, 2026-09-02):
+-- 
+2.53.0
+

@@ -1,0 +1,19 @@
+From: apple2-lab (local port patch, not upstream)
+Subject: [PATCH] utf.h: use int32_t for Rune on 16-bit int targets (65C02)
+
+sbase assumes 32-bit int for Rune (Runeerror=0xFFFD, Runemax=0x10FFFF).
+On LLVM-MOS (16-bit int), typedef int32_t Rune preserves full range.
+---
+--- a/utf.h
++++ b/utf.h
+@@ -19,8 +19,9 @@
+  * DEALINGS IN THE SOFTWARE.
+  */
+ #include <stdio.h>
++#include <stdint.h>
+ 
+-typedef int Rune;
++typedef int32_t Rune;
+ 
+ enum {
+ 	UTFmax    = 6,       /* maximum bytes per rune */

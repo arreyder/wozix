@@ -1,0 +1,15 @@
+{
+  "name": "file-at1",
+  "steps": [
+    {"name": "ping", "type": 1, "expect_type": 129, "expect_status": 0},
+    {"name": "load_begin", "type": 32, "module_id": 84, "total_len": 11, "expect_status": 0},
+    {"name": "load_chunk", "type": 33, "module_id": 84, "offset": 0, "data_ascii": "crc32.wpu!!", "expect_status": 0},
+    {"name": "load_end", "type": 34, "expect_status": 0},
+    {"name": "exec_123456789", "type": 35, "module_id": 84, "data_ascii": "123456789",
+     "expect_status": 0, "expect_crc32": "0xCBF43926", "expect_payload_hex": "2639f4cb"},
+    {"name": "unload", "type": 36, "module_id": 84, "expect_status": 0},
+    {"name": "exec_after_unload", "type": 35, "module_id": 84, "data_ascii": "123456789",
+     "expect_type": 240, "expect_status": 3},
+    {"name": "soft_reset", "op": "soft_reset"}
+  ]
+}

@@ -1,0 +1,180 @@
+From fb84afe144b413c7d49dcb02b856504dc4411793 Mon Sep 17 00:00:00 2001
+From: apple2-lab <apple2-lab@wozix.invalid>
+Date: Sun, 13 Dec 2026 22:44:35 -0600
+Subject: [PATCH] A2-1023 transpose the direct kernel descriptor table
+
+---
+ inc/direct.equ         |  2 ++
+ src/kernel/procfd.s    | 50 +++++++++++++++++++++++++++++-------------
+ src/kernel/prockstat.s | 41 +++++++++++-----------------------
+ src/kernel/sched.s     | 14 +++++++-----
+ 4 files changed, 59 insertions(+), 48 deletions(-)
+
+diff --git a/inc/direct.equ b/inc/direct.equ
+index 117c711..16b1e10 100644
+--- a/inc/direct.equ
++++ b/inc/direct.equ
+@@ -2,5 +2,7 @@
+ *-- (os/maux/direct in apple2-lab). A2-879.
+ DV_REBOOT   equ   $101C     ;resident glue: reboot through the card
+ DV_BOOTMSG  equ   $A803     ;__init: print the boot messages
++FD_COLS     equ   $B400     ;aux bank 0, eight columns at a 64-byte stride
++FD_COL_READ equ   $E0AC     ;common LC, before the socket mailbox
+ COPYIN_LC   equ   $E000     ;A2-909: COPYIN_ENTRY's long copy, in the card
+                               ;(os/maux/direct/copyin.s; __init puts it there)
+diff --git a/src/kernel/procfd.s b/src/kernel/procfd.s
+index 1f068b5..d5f6c89 100644
+--- a/src/kernel/procfd.s
++++ b/src/kernel/procfd.s
+@@ -387,29 +387,49 @@ PRDPAR_FIELD
+             ldx   #1
+             jmp   PCB_RD_FIELDS
+
++* X = index in one of two pages, carry selects the page.
++FD_COL_INDEX
++            lda   P_FD
++            lsr   a
++            ror   a
++            ror   a
++            ora   P_PID
++            tax
++            rts
++
+ PRC_GET_FDOBJ
+-            lda   P_PID
+-            jsr   PCB_PTR_FOR
+             stz   BANKSEL
+-            clc
+-            lda   #PCB_FDTABLE
+-            adc   P_FD
+-            ldx   #1
+-            jsr   PCB_RD_FIELDS
++            jsr   FD_COL_INDEX
++            bit   RDLCRAM
++            bpl   :rom
++            jmp   FD_COL_READ
++:rom        stx   K_CPY_PROC
++            lda   #>FD_COLS
++            adc   #0
++            sta   K_CPY_PROC+1
++            lda   #<K_PCB_SCRATCH
++            sta   K_CPY_MAIN
++            lda   #>K_PCB_SCRATCH
++            sta   K_CPY_MAIN+1
++            lda   #1
++            sta   K_CPY_LEN
++            jsr   COPYIN_ENTRY
+             lda   K_PCB_SCRATCH
+             rts
+
+ PRC_SET_FDOBJ
+-            lda   P_PID
+-            jsr   PCB_PTR_FOR
++            phx
++            jsr   FD_COL_INDEX
+             jsr   PCB_ANX_ON
+-            clc
+-            lda   #PCB_FDTABLE
+-            adc   P_FD
+-            tay
+             lda   P_TMP2
+-            sta   (K_PCB_PTR),y
+-            sta   RAMWRTMAIN
++            bcc   :lo
++            sta   FD_COLS+$100,x
++            bra   :done
++:lo         sta   FD_COLS,x
++:done       sta   RAMWRTMAIN
++            plx
++            ora   #0
++            clc
+             rts
+
+ PRC_CUR_FDOBJ
+diff --git a/src/kernel/prockstat.s b/src/kernel/prockstat.s
+index d1d9195..d78f3f8 100644
+--- a/src/kernel/prockstat.s
++++ b/src/kernel/prockstat.s
+@@ -290,26 +290,6 @@ KST_OPPROC  lda   PRC_PARM+1
+             lda   #PCB_PID
+             ldx   #7
+             jsr   PCB_RD_FIELDS
+-            ; Read PCB_BRK (7) + PCB_FDTABLE (8..15) into OUT+12
+-            lda   #BC_KIND_BANK
+-            sta   K_BC_SRCKIND
+-            stz   K_BC_SRCBANK
+-            clc
+-            lda   K_PCB_PTR
+-            adc   #PCB_BRK
+-            sta   K_BC_SRCADDR
+-            lda   K_PCB_PTR+1
+-            adc   #0
+-            sta   K_BC_SRCADDR+1
+-            lda   #BC_KIND_MAIN
+-            sta   K_BC_DSTKIND
+-            lda   #<KST_OUT+12
+-            sta   K_BC_DSTADDR
+-            lda   #>KST_OUT+12
+-            sta   K_BC_DSTADDR+1
+-            lda   #9
+-            jsr   BC_LENZ
+-            jsr   BankCopy
+             ; Assemble 12-byte maux_kstat_proc in KST_OUT
+             lda   K_PCB_SCRATCH+0       ;pid
+             sta   KST_OUT+0
+@@ -321,17 +301,22 @@ KST_OPPROC  lda   PRC_PARM+1
+             sta   KST_OUT+3
+             lda   K_PCB_SCRATCH+2       ;wchan
+             sta   KST_OUT+4
+-            lda   KST_OUT+12            ;brk_pages
++            lda   #PCB_BRK
++            ldx   #1
++            jsr   PCB_RD_FIELDS
++            lda   K_PCB_SCRATCH
+             sta   KST_OUT+5
+-            ; Count nonzero bytes in KST_OUT+13..20
+-            ldy   #0
+-            ldx   #8
+-:fdl        lda   KST_OUT+12,x
++            lda   KST_SLOT
++            sta   P_PID
++            stz   KST_OUT+6
++            stz   P_FD
++:fdl        jsr   PRC_GET_FDOBJ
+             beq   :fdn
+-            iny
+-:fdn        dex
++            inc   KST_OUT+6
++:fdn        inc   P_FD
++            lda   P_FD
++            cmp   #8
+             bne   :fdl
+-            sty   KST_OUT+6             ;open_fds
+             stz   KST_OUT+7             ;reserved
+             ; Per-PID 32-bit CPU ticks (atomic snapshot)
+             ldx   KST_SLOT
+diff --git a/src/kernel/sched.s b/src/kernel/sched.s
+index 1a79e06..9499264 100644
+--- a/src/kernel/sched.s
++++ b/src/kernel/sched.s
+@@ -478,11 +478,15 @@ SCH_CREATE
+             sta   (K_PCB_PTR),y
+             ldy   #PCB_BRK
+             sta   (K_PCB_PTR),y
+-            ldy   #PCB_FDTABLE
+-:fdclr      sta   (K_PCB_PTR),y
+-            iny
+-            cpy   #PCB_FDTABLE+8
+-            bne   :fdclr
++            ldx   K_SW_INPID
++            sta   FD_COLS+$000,x
++            sta   FD_COLS+$040,x
++            sta   FD_COLS+$080,x
++            sta   FD_COLS+$0C0,x
++            sta   FD_COLS+$100,x
++            sta   FD_COLS+$140,x
++            sta   FD_COLS+$180,x
++            sta   FD_COLS+$1C0,x
+             sta   RAMWRTMAIN                   ;A=0 here,
+                                                ;irrelevant
+ *-- zero the pid's SIG_TBL row (SIGNALS.md). After PCB writes.

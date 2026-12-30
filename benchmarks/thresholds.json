@@ -1,0 +1,7 @@
+{
+  "cycles_pct": 0.5,
+  "min_cycles": 20,
+  "instructions_pct": 0,
+  "stack_bytes": 0,
+  "fn_bytes": 16
+}

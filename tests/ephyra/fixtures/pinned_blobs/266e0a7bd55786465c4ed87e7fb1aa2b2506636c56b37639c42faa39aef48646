@@ -1,0 +1,278 @@
+From 214a30de0b9549e6f2b8e8d47fe21e42efa5216f Mon Sep 17 00:00:00 2001
+From: apple2-lab <apple2-lab@wozix.invalid>
+Date: Thu, 17 Dec 2026 09:15:34 -0600
+Subject: [PATCH] A2-1490: reclaim the dead loop/vroot cluster (382 B)
+
+The A2-1391 SYS_VROOT rewrite (0039) removed VR_BUSY's and LP_DETACH's
+only callers but left both routines behind, with VR_SAMEVOL (called
+only from VR_BUSY) and LP_DET0/LP_CLOSE (called only from LP_DETACH
+and the allowlisted-dead LP_BYEDET, whose only caller kbye.s left the
+build in A2-1081).  The A2-1484 dead-code audit flagged the cluster at
+326 B; removing it takes LP_BYEDET too (56 B), because it is the last
+remaining reference to LP_DET0/LP_CLOSE.  Total: 382 B.
+
+  procdev.s  VR_SAMEVOL  50 B, VR_BUSY 138 B
+  loopseg.s  LP_HBUSY    17 B, LP_DETACH 28 B, LP_DET0 74 B,
+             LP_CLOSE   19 B, LP_BYEDET 56 B
+
+Measured on the patched tree (check-kernel-budget.py build/direct/maux):
+
+  MAUXPLAY.SYSTEM  34222 -> 34034 B   flat $A5AE -> $A4F2
+  MAUXPLAY_LSEG     2048 ->  1792 B
+  flat free         570  ->   758 B (PT_HOLD $A7E8)
+  KSEG/LSEG2 sizes unchanged; 0 VFS-reservation references
+
+check-dead-code.py then reports PASS (0 dead routines) once its
+trampoline fix is in; the loopseg.s docs list loses the LP_DETACH and
+LP_HBUSY entries.
+---
+ src/kernel/loopseg.s | 108 -------------------------------------------
+ src/kernel/procdev.s |  99 ---------------------------------------
+ 2 files changed, 207 deletions(-)
+
+diff --git a/src/kernel/loopseg.s b/src/kernel/loopseg.s
+index dd26123..3f56bd9 100644
+--- a/src/kernel/loopseg.s
++++ b/src/kernel/loopseg.s
+@@ -15,8 +15,6 @@
+ *              the host unit the tool resolved)
+ *  LP_CLASS    SYS_VROOT op 5 (KFIX9): does a path name /, /dev
+ *              or /mnt once cwd, "." and ".." are resolved?
+-*  LP_DETACH   SYS_VROOT op 2 on unit $B0
+-*  LP_HBUSY    VR_BUSY's "is this unit the loop's host"
+ *
+ * The index block IS the block map: physical = lo : hi from the
+ * index block for loop block >> 8, indexed by the low byte. The
+@@ -341,20 +339,6 @@ LP_HOSTC    lda   LP_HOST
+             sta   $43
+             jmp   $FF00
+ 
+-*---------------------------------------------------------------
+-* LP_HBUSY -- carry SET if unit PRC_PARM+3 is the host of the
+-* attached loop (umount of the host volume is busy).
+-*---------------------------------------------------------------
+-LP_HBUSY    lda   LP_ATT
+-            beq   :no
+-            lda   PRC_PARM+3
+-            cmp   LP_HOST
+-            bne   :no
+-            sec
+-            rts
+-:no         clc
+-            rts
+-
+ *---------------------------------------------------------------
+ * LP_RD -- READ_BLOCK LP_DB from the host into PMLI_XFER_BUF.
+ * Carry set = failed. Leaves the kernel's LC bank selected.
+@@ -727,98 +711,6 @@ LP_INST     lda   LP_HOST
+             plp
+             jmp   PRC_RET_OK0
+ 
+-*---------------------------------------------------------------
+-* LP_DETACH -- the inverse, then ON_LINE on $B0 (expect $28) to
+-* free the VCB, then CLOSE the image. The caller has already
+-* run VR_BUSY.
+-*---------------------------------------------------------------
+-LP_DETACH   lda   LP_ATT
+-            beq   :nodev
+-            jsr   LP_DET0
+-            jsr   PCASE_BANK        ;back to the kernel's bank
+-            jsr   LP_CLOSE
+-            lda   LP_WFAIL          ;the result: writes lost
+-            stz   LP_WFAIL
+-            jmp   PRC_RET_OK_A
+-:nodev      lda   #$28
+-            jmp   PRC_FAIL_A
+-
+-*-- the unit out of DEVLST and DEVADR, the saved $FF00 bytes
+-*-- back,
+-*-- the bitmap buffer discarded, ON_LINE to free the VCB
+-LP_DET0     php
+-            sei
+-            ldx   RD_DEVCNT
+-:f          lda   RD_DEVLST,x
+-            and   #$F0
+-            cmp   #RD_RAMUNIT
+-            beq   :got
+-            dex
+-            bpl   :f
+-            bra   :tail
+-:got        cpx   RD_DEVCNT
+-            beq   :dec
+-            lda   RD_DEVLST+1,x
+-            sta   RD_DEVLST,x
+-            inx
+-            bra   :got
+-:dec        dec   RD_DEVCNT
+-:tail       lda   RD_NODEV
+-            sta   RD_RAMSLT
+-            lda   RD_NODEV+1
+-            sta   RD_RAMSLT+1
+-            ldx   #12
+-:rs         lda   LP_SAVE,x
+-            sta   $FF00,x
+-            dex
+-            bpl   :rs
+-            stz   LP_ATT
+-            plp
+-            jsr   LP_DISC           ;before the VCB goes
+-            lda   #RD_RAMUNIT
+-            sta   RDS_PARMS+1
+-            jmp   PMLI_ONLN_CL      ;expect $28: frees the VCB
+-
+-LP_CLOSE    lda   LP_REF
+-            jsr   PCLS_RAWREF_A
+-            lda   LP_IBF
+-            jsr   PRC_FR_IBF_A
+-            stz   LP_RO
+-            stz   LP_2M
+-            rts
+-
+-*---------------------------------------------------------------
+-* LP_BYEDET -- `bye`, from the cold segment, after its last way
+-* to fail (docs/LOOP-S2.md S4): leave the record that lets the
+-* `bye` tool re-attach this image, then detach -- the stock /RAM
+-* body back at $FF00 BEFORE PRC_RAMRECONN hands /RAM to the
+-* tenant. No PCASE_BANK: this runs under the cold segment's bank
+-* and must come back to it.
+-*---------------------------------------------------------------
+-LP_BYEDET   lda   LP_ATT
+-            beq   :none
+-            lda   #'L'
+-            sta   LP_RECM
+-            lda   #'P'
+-            sta   LP_RECM+1
+-            lda   LP_HOST
+-*-- the -r bit; a .2mg is ro anyway
+-            ora   LP_RO
+-            sta   LP_RECU
+-            ldy   LP_PATH
+-:pc         lda   LP_PATH,y
+-            sta   LP_RECP,y
+-            dey
+-            bpl   :pc
+-            jsr   LP_DET0
+-            lda   LCBANK1_RAM       ;the cold segment's bank, as
+-            lda   LCBANK1_RAM       ;PRC_BYE reselects it
+-            jsr   LP_CLOSE
+-            stz   LP_WFAIL
+-            rts
+-:none       stz   LP_RECM           ;no loop, no record: stale
+-            rts                     ;bytes may spell 'LP'
+-
+ *---------------------------------------------------------------
+ * LP_2IMGP -- LP_FILL's last step. A 2IMG container is read-
+ * only.
+diff --git a/src/kernel/procdev.s b/src/kernel/procdev.s
+index 0002e40..263558e 100644
+--- a/src/kernel/procdev.s
++++ b/src/kernel/procdev.s
+@@ -786,105 +786,6 @@ VR_OTHER
+             stz   K_NOSWITCH
+             jmp   PRC_RET_MLI_A
+ 
+-*-- VR_SAMEVOL -- is the first component of the path at (P_PTR1)
+-*-- (length-prefixed, '/' first) the volume named by PRC_PATHBUF
+-*-- ("/NAME")? Carry set = yes. Clobbers A, Y, P_TMP.
+-VR_SAMEVOL
+-            lda   (P_PTR1)
+-            cmp   PRC_PATHBUF
+-            bcc   :no               ;shorter than the name
+-            ldy   #1
+-:c          iny
+-            lda   (P_PTR1),y
+-            jsr   PDEV_FOLD
+-            sta   P_TMP
+-            lda   PRC_PATHBUF,y
+-            jsr   PDEV_FOLD
+-            cmp   P_TMP
+-            bne   :no
+-            cpy   PRC_PATHBUF
+-            bne   :c
+-            lda   (P_PTR1)
+-            cmp   PRC_PATHBUF
+-            beq   :yes              ;exactly "/NAME"
+-            iny
+-            lda   (P_PTR1),y
+-            cmp   #"/"+$80
+-            beq   :yes              ;"/NAME/..."
+-:no         clc
+-            rts
+-:yes        sec
+-            rts
+-
+-*-- VR_BUSY -- is "/NAME" (PRC_PATHBUF) or unit PRC_PARM+3 in
+-*-- use? Carry set = busy.
+-VR_BUSY
+-            jsr   LP_HBUSY          ;the loop's host volume
+-            bcc   :nh
+-            rts
+-:nh
+-            lda   #<PRC_PFXSAVE     ;the boot volume never goes
+-            sta   P_PTR1
+-            lda   #>PRC_PFXSAVE
+-            sta   P_PTR1+1
+-            jsr   VR_SAMEVOL
+-            bcs   :rts
+-            ldx   #1                ;open files: a saved (parked
+-:oft        cpx   #OFT_COUNT        ;or resident absolute) path
+-            beq   :cwds             ;on NAME, or a block device
+-            lda   OFT_TYPE,x        ;open on the unit. A pinned
+-            cmp   #OFT_BLK          ;file is on the boot volume
+-            bne   :nb
+-            lda   OFT_UNIT,x
+-            cmp   PRC_PARM+3
+-            beq   :yes
+-            bra   :on
+-:nb         cmp   #OFT_FILE
+-            bne   :on
+-            jsr   PRC_OFT_SLOTP
+-            lda   (P_PTR3)
+-            beq   :on
+-            lda   P_PTR3
+-            sta   P_PTR1
+-            lda   P_PTR3+1
+-            sta   P_PTR1+1
+-            phx
+-            jsr   VR_SAMEVOL
+-            plx
+-            bcs   :yes
+-:on         inx
+-            bra   :oft
+-:cwds       lda   #<K_CWD_BUF
+-            sta   P_PTR1
+-            lda   #>K_CWD_BUF
+-            sta   P_PTR1+1
+-            lda   #1
+-            sta   VR_N              ;pid
+-:cw         lda   VR_N
+-            cmp   #PCB_COUNT
+-            beq   :no
+-            jsr   PCB_PTR_FOR
+-            stz   BANKSEL
+-            lda   #PCB_STATE
+-            ldx   #1
+-            jsr   PCB_RD_FIELDS
+-            lda   K_PCB_SCRATCH
+-            beq   :cn               ;unused
+-            cmp   #PCB_ZOMBIE
+-            beq   :cn
+-            lda   VR_N
+-            jsr   CWD_READ
+-            lda   K_CWD_BUF+1
+-            bmi   :cn               ;a synthetic cwd, or none
+-            jsr   VR_SAMEVOL
+-            bcs   :yes
+-:cn         inc   VR_N
+-            bra   :cw
+-:no         clc
+-:rts        rts
+-:yes        sec
+-            rts
+-
+ * -- PRC_TTYMODE -- SYS_TTYMODE, a bare trampoline (2026-10-07,
+ * -- docs/TTY-TYPEAHEAD-BELL.md: the body moved out of tty7.s to
+ * -- buy flat headroom, and carries the edit buffer into the raw
+-- 
+2.53.0
+

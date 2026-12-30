@@ -1,0 +1,94 @@
+; bulkio_bench.s -- A2-1057: deterministic a2emu65 microbenchmark for the
+; A2-1003 bulk copy engine (os/maux/direct/bulkio.s) and its pre-flip
+; callers. One copy operation per run; the host preloads both buffers and
+; reads them back with --dump. The ABI cells and entry addresses are the
+; production ones, so the same driver measures the baseline page and an
+; optimized page.
+;
+; Parameters (host --load main:0x0010:params.bin, 4 bytes):
+;   $10  length low byte
+;   $11  length high byte (full 256-byte pages; file calls only)
+;   $12  kind: 0 vfs read-aux (bank -> main), 1 vfs write-aux
+;         (main -> bank), 2 file write (bank -> main, X=0),
+;         3 file read (main -> bank, X=2)
+;   $13  auxiliary bank number for the bank side (59 in the A2-1057
+;        runs; any 0..63 exercises the RamWorks $C073 cross-bank path)
+; The host verifies the copied bytes; $14 records the call returned.
+; $52/$53 (A2-1108) are seeded here: $53 = A2K_TMPFS_NONE ($FF) so the
+; tmpfs fast path can never answer X=0/2 (it once hijacked every vfs
+; case when these cells were left zero), and $52 = the live bulk bank.
+
+BENCH_LEN   = $10
+BENCH_HIGH  = $11
+BENCH_KIND  = $12
+BENCH_BANK  = $13
+BENCH_MARK  = $14
+
+; ABI cells come from the generated kernel bindings (K_CURBANK and
+; K_PRC_USER_PTR have moved before; the hardcoded copies this file once
+; carried made file cases read a stale address and copy zeros -- A2-1539).
+        .include "kbind.inc"
+        .include "../bulkio.inc"
+        .include "../../vfs/vfsp1.inc"
+
+RAMRDMAIN  = $C002
+LCBANK1RAM = $C083
+
+AUXSRC     = $4000
+MAINDST    = $B800
+HALT       = $0500
+
+        .segment "CODE"
+start:
+        sei
+        ldx #$FF
+        txs
+        stz BENCH_MARK
+        bit LCBANK1RAM          ; LC RAM read + write-enable, bank 2
+        bit LCBANK1RAM
+        lda #$FF
+        sta $53                 ; A2K_TMPFS_NONE: never the tmpfs branch
+        lda BENCH_BANK
+        sta $52                 ; the live bulk bank vfs_copy selects
+        lda BENCH_KIND
+        cmp #2
+        bcc @vfs
+; file calls: K_PRC_USER_PTR is the caller's bank buffer, K_CPY_MAIN is
+; K_PMLI_XFER_BUF ($B800); X selects the direction (0 = bank->main,
+; 2 = main->bank), A:Y the 16-bit count.
+        lda #<AUXSRC
+        sta K_PRC_USER_PTR
+        lda #>AUXSRC
+        sta K_PRC_USER_PTR+1
+        lda BENCH_BANK
+        sta K_CURBANK
+        ldx #0
+        lda BENCH_KIND
+        cmp #2
+        beq @filego
+        ldx #2
+@filego: lda BENCH_HIGH
+        ldy BENCH_LEN
+        jsr BULK_FILE
+        bra @done
+; vfs calls: the VFS layer leaves the two pointers and the length in the
+; A2-1003 cells; X = 0 reads the bank, X = 2 writes it.
+@vfs:   lda #<AUXSRC
+        sta K_CPY_PROC
+        lda #>AUXSRC
+        sta K_CPY_PROC+1
+        lda #<MAINDST
+        sta K_CPY_MAIN
+        lda #>MAINDST
+        sta K_CPY_MAIN+1
+        lda BENCH_LEN
+        sta K_CPY_LEN
+        ldx #0
+        lda BENCH_KIND
+        beq @vfsgo
+        ldx #2
+@vfsgo:  jsr BULK_VFS
+@done:  lda #$A5
+        sta BENCH_MARK
+        jmp HALT
+        .assert * <= HALT, lderror, "bench driver grows into its halt page"

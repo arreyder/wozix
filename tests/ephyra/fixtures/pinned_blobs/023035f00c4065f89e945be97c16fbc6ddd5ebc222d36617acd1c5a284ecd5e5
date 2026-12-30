@@ -1,0 +1,619 @@
+/* tinyfmt.h -- unbuffered small-buffer output for maux tools (A2-672).
+ *
+ * A tool that only prints numbers and short strings does not need <stdio.h>:
+ * pulling in printf/mini-stdio costs several KiB. These helpers write straight
+ * through the SDK's write(2) and pull in nothing else, so a tool that uses them
+ * instead of printf shrinks. Header-only and static inline: a non-caller pays
+ * 0 B, and both toolchains (cc65 and llvm-mos) compile it unchanged.
+ *
+ * Every helper returns 0 on success and -1 when the write fails (a short write
+ * is a failure here: these are single-digit or whole-string writes). The caller
+ * owns the descriptor; nothing is buffered, which is what makes them safe to
+ * use before the console or a pipe is ready.
+ */
+#ifndef MAUX_TINYFMT_H
+#define MAUX_TINYFMT_H
+
+#include <stdarg.h>             /* va_list: the A2-1715 formatter */
+#include <unistd.h>             /* write(2): the SDK's on the target */
+
+static inline int tf_putc(int fd, char c)
+{
+    return write(fd, &c, 1) == 1 ? 0 : -1;
+}
+
+static inline int tf_write(int fd, const char *s, unsigned n)
+{
+    return n == 0 ? 0 : (write(fd, s, n) == (int)n ? 0 : -1);
+}
+
+static inline int tf_puts(int fd, const char *s)
+{
+    unsigned n = 0;
+
+    if (!s)
+        return -1;
+    while (s[n])
+        n++;
+    return tf_write(fd, s, n);
+}
+
+static inline int tf_nl(int fd)
+{
+    return tf_putc(fd, '\n');
+}
+
+/* Decimal, unsigned. 0 prints as "0". */
+static inline int tf_u32(int fd, unsigned long v)
+{
+    char b[12];
+    int i = 0;
+
+    if (v == 0)
+        return tf_putc(fd, '0');
+    while (v > 0 && i < (int)sizeof b) {
+        b[i++] = (char)('0' + (int)(v % 10UL));
+        v /= 10UL;
+    }
+    while (i > 0)
+        if (tf_putc(fd, b[--i]) != 0)
+            return -1;
+    return 0;
+}
+
+/* Decimal, signed. */
+static inline int tf_i32(int fd, long v)
+{
+    if (v < 0) {
+        if (tf_putc(fd, '-') != 0)
+            return -1;
+        return tf_u32(fd, (unsigned long)(-(v + 1)) + 1UL);   /* avoids LONG_MIN overflow */
+    }
+    return tf_u32(fd, (unsigned long)v);
+}
+
+/* Two lowercase hex digits. */
+static inline int tf_hex8(int fd, unsigned v)
+{
+    static const char h[] = "0123456789abcdef";
+
+    if (tf_putc(fd, h[(v >> 4) & 0x0F]) != 0)
+        return -1;
+    return tf_putc(fd, h[v & 0x0F]);
+}
+
+/* Four lowercase hex digits. */
+static inline int tf_hex16(int fd, unsigned v)
+{
+    if (tf_hex8(fd, (v >> 8) & 0xFF) != 0)
+        return -1;
+    return tf_hex8(fd, v & 0xFF);
+}
+
+/* Two uppercase hex digits (the printf("%02X") form). */
+static inline int tf_hex8u(int fd, unsigned v)
+{
+    static const char h[] = "0123456789ABCDEF";
+
+    if (tf_putc(fd, h[(v >> 4) & 0x0F]) != 0)
+        return -1;
+    return tf_putc(fd, h[v & 0x0F]);
+}
+
+/* Left-justified field: writes s, then pads with spaces to width (never
+ * truncates). This replaces printf("%-Ns", ...) without pulling in printf. */
+static inline int tf_pad(int fd, const char *s, unsigned width)
+{
+    unsigned n = 0;
+
+    if (!s)
+        return -1;
+    while (s[n])
+        n++;
+    if (tf_write(fd, s, n) != 0)
+        return -1;
+    while (n < width) {
+        if (tf_putc(fd, ' ') != 0)
+            return -1;
+        n++;
+    }
+    return 0;
+}
+
+/* Dotted-quad IPv4, e.g. 10.77.0.2. */
+static inline int tf_ip4(int fd, unsigned a, unsigned b, unsigned c, unsigned d)
+{
+    if (tf_u32(fd, a) != 0 || tf_putc(fd, '.') != 0 ||
+        tf_u32(fd, b) != 0 || tf_putc(fd, '.') != 0 ||
+        tf_u32(fd, c) != 0 || tf_putc(fd, '.') != 0)
+        return -1;
+    return tf_u32(fd, d);
+}
+
+/* ------------------------------------------------------------------ *
+ * A2-1715: bounded formatter, the printf-family replacement.
+ *
+ * tf_snprintf/tf_vsnprintf mirror C99 snprintf: they write at most
+ * cap-1 bytes plus a NUL and return the length the full output would
+ * have had, so `tf_snprintf(...) >= cap` is the overflow test pkg uses.
+ * tf_fmt/tf_vfmt write to a descriptor and return 0, or -1 on a write
+ * error (the return contract of the fprintf sites they replace).
+ *
+ * Supported conversions: %s %d %i %u %x %X %c %% with the `-` left-align
+ * and `0` flags, a decimal width and a `.precision` (strings: maximum bytes;
+ * integers: minimum digits, zero padded).  No `+`/space/# flags, no
+ * length modifier other than `l`, no floating point -- the callers do
+ * not use them, and the differential oracle pins the supported subset
+ * against the host libc byte for byte.  A NULL %s prints "(null)".
+ * ------------------------------------------------------------------ */
+
+typedef struct {
+    int fd;                     /* >= 0: descriptor sink; -1: buffer sink */
+    char *dst;
+    size_t cap;                 /* buffer sink: capacity including the NUL */
+    size_t n;                   /* characters produced (would-be length) */
+    char buf[48];               /* descriptor sink: flush buffer */
+    unsigned bn;
+    int err;
+} tf_sink;
+
+static inline void tf_sink_c(tf_sink *s, char c)
+{
+    if (s->fd >= 0) {
+        s->buf[s->bn++] = c;
+        if (s->bn == sizeof s->buf) {
+            if (write(s->fd, s->buf, s->bn) != (int)s->bn)
+                s->err = 1;
+            s->bn = 0;
+        }
+    } else if (s->cap > 0 && s->n < s->cap - 1) {
+        s->dst[s->n] = c;
+    }
+    s->n++;
+}
+
+static inline void tf_sink_m(tf_sink *s, const char *p, size_t len)
+{
+    while (len--)
+        tf_sink_c(s, *p++);
+}
+
+static inline int tf_sink_done(tf_sink *s)
+{
+    if (s->fd >= 0) {
+        if (s->bn && write(s->fd, s->buf, s->bn) != (int)s->bn)
+            s->err = 1;
+        s->bn = 0;
+        return s->err ? -1 : 0;
+    }
+    if (s->cap > 0)
+        s->dst[s->n < s->cap ? s->n : s->cap - 1] = '\0';
+    return (int)s->n;
+}
+
+static inline void tf_emit_s(tf_sink *s, const char *p, unsigned width,
+                             unsigned prec, int have_prec, int left)
+{
+    size_t len = 0;
+    unsigned pad;
+
+    if (!p)
+        p = have_prec ? "" : "(null)";   /* glibc: precision turns NULL empty */
+    while (p[len] && !(have_prec && len >= prec))
+        len++;
+    pad = width > len ? width - (unsigned)len : 0;
+    if (!left)
+        while (pad--)
+            tf_sink_c(s, ' ');
+    tf_sink_m(s, p, len);
+    if (left)
+        while (pad--)
+            tf_sink_c(s, ' ');
+}
+
+static inline void tf_emit_n(tf_sink *s, unsigned long v, int neg,
+                             unsigned base, int upper, unsigned width,
+                             unsigned prec, int have_prec, int left, int zero)
+{
+    char b[24];
+    unsigned i = 0, zeros = 0, total, pad;
+
+    if (v == 0) {
+        if (!(have_prec && prec == 0))
+            b[i++] = '0';
+    } else {
+        while (v) {
+            unsigned d = (unsigned)(v % base);
+            b[i++] = (char)(d < 10 ? '0' + d : (upper ? 'A' : 'a') + d - 10);
+            v /= base;
+        }
+    }
+    if (have_prec && prec > i)
+        zeros = prec - i;
+    total = (neg ? 1u : 0u) + zeros + i;
+    pad = width > total ? width - total : 0;
+    if (!left && !(zero && !have_prec))
+        while (pad--)
+            tf_sink_c(s, ' ');   /* space padding goes before the sign */
+    if (neg)
+        tf_sink_c(s, '-');
+    if (!left && zero && !have_prec)
+        while (pad--)
+            tf_sink_c(s, '0');   /* zero padding goes after the sign */
+    while (zeros--)
+        tf_sink_c(s, '0');
+    while (i)
+        tf_sink_c(s, b[--i]);
+    if (left)
+        while (pad--)
+            tf_sink_c(s, ' ');
+}
+
+static inline void tf_fmt_core(tf_sink *s, const char *fmt, va_list ap)
+{
+    while (*fmt) {
+        unsigned width = 0, prec = 0;
+        int left = 0, have_prec = 0, is_long = 0, zero = 0;
+        char c;
+
+        if (*fmt != '%') {
+            tf_sink_c(s, *fmt++);
+            continue;
+        }
+        fmt++;
+        if (*fmt == '%') {
+            tf_sink_c(s, '%');
+            fmt++;
+            continue;
+        }
+        for (;;) {
+            if (*fmt == '-') {
+                left = 1;
+                fmt++;
+            } else if (*fmt == '0') {
+                zero = 1;
+                fmt++;
+            } else {
+                break;
+            }
+        }
+        while (*fmt >= '0' && *fmt <= '9') {
+            width = width * 10 + (unsigned)(*fmt - '0');
+            fmt++;
+        }
+        if (*fmt == '.') {
+            fmt++;
+            have_prec = 1;
+            while (*fmt >= '0' && *fmt <= '9') {
+                prec = prec * 10 + (unsigned)(*fmt - '0');
+                fmt++;
+            }
+        }
+        if (*fmt == 'l') {
+            is_long = 1;
+            fmt++;
+        }
+        c = *fmt;
+        if (c)
+            fmt++;
+        switch (c) {
+        case 's': {
+            const char *p = va_arg(ap, const char *);
+            tf_emit_s(s, p, width, prec, have_prec, left);
+            break;
+        }
+        case 'c': {
+            char ch = (char)va_arg(ap, int);
+            unsigned pad = width > 1 ? width - 1 : 0;
+            if (!left)
+                while (pad--)
+                    tf_sink_c(s, ' ');
+            tf_sink_c(s, ch);
+            if (left)
+                while (pad--)
+                    tf_sink_c(s, ' ');
+            break;
+        }
+        case 'd':
+        case 'i': {
+            long v = is_long ? va_arg(ap, long) : (long)va_arg(ap, int);
+            unsigned long u = v < 0 ? (unsigned long)(-(v + 1)) + 1UL
+                                    : (unsigned long)v;
+            tf_emit_n(s, u, v < 0, 10, 0, width, prec, have_prec, left, zero);
+            break;
+        }
+        case 'u': {
+            unsigned long u = is_long ? va_arg(ap, unsigned long)
+                                      : (unsigned long)va_arg(ap, unsigned);
+            tf_emit_n(s, u, 0, 10, 0, width, prec, have_prec, left, zero);
+            break;
+        }
+        case 'x':
+        case 'X': {
+            unsigned long u = is_long ? va_arg(ap, unsigned long)
+                                      : (unsigned long)va_arg(ap, unsigned);
+            tf_emit_n(s, u, 0, 16, c == 'X', width, prec, have_prec, left, zero);
+            break;
+        }
+        default:
+            tf_sink_c(s, '%');
+            if (c)
+                tf_sink_c(s, c);
+            break;
+        }
+    }
+}
+
+static inline int tf_vfmt(int fd, const char *fmt, va_list ap)
+{
+    tf_sink s;
+
+    if (fd < 0)
+        return -1;
+    s.fd = fd;
+    s.dst = 0;
+    s.cap = 0;
+    s.n = 0;
+    s.bn = 0;
+    s.err = 0;
+    tf_fmt_core(&s, fmt, ap);
+    return tf_sink_done(&s);
+}
+
+static inline int tf_fmt(int fd, const char *fmt, ...)
+{
+    va_list ap;
+    int r;
+
+    va_start(ap, fmt);
+    r = tf_vfmt(fd, fmt, ap);
+    va_end(ap);
+    return r;
+}
+
+static inline int tf_vsnprintf(char *dst, size_t cap, const char *fmt, va_list ap)
+{
+    tf_sink s;
+
+    s.fd = -1;
+    s.dst = dst;
+    s.cap = cap;
+    s.n = 0;
+    s.bn = 0;
+    s.err = 0;
+    tf_fmt_core(&s, fmt, ap);
+    return tf_sink_done(&s);
+}
+
+static inline int tf_snprintf(char *dst, size_t cap, const char *fmt, ...)
+{
+    va_list ap;
+    int r;
+
+    va_start(ap, fmt);
+    r = tf_vsnprintf(dst, cap, fmt, ap);
+    va_end(ap);
+    return r;
+}
+
+
+/* ------------------------------------------------------------------ *
+ * A2-1727: buffer-building and octal primitives.
+ *
+ * tf_buf writes a NUL-terminated, truncated string into a caller
+ * buffer -- the tools' frame/page/line builders need that, and the
+ * fd-only tf_* set above cannot serve them.  Every base has its own
+ * constant-divisor loop on purpose: a variable base pulls in the
+ * 443 B __udivmodsi4 helper at -Oz.  tf_oct is the fd octal emitter
+ * (printf "%o").  Header-only and static inline: a non-caller pays 0 B.
+ * ------------------------------------------------------------------ */
+
+typedef struct {
+    char *p;
+    unsigned cap;               /* capacity including the NUL */
+    unsigned n;                 /* bytes produced (would-be length) */
+} tf_buf;
+
+static inline void tf_buf_init(tf_buf *b, char *dst, unsigned cap)
+{
+    b->p = dst;
+    b->cap = cap;
+    b->n = 0;
+    if (cap > 0)
+        dst[0] = '\0';
+}
+
+static inline void tf_buf_putc(tf_buf *b, char c)
+{
+    if (b->cap > 0 && b->n < b->cap - 1) {
+        b->p[b->n] = c;
+        b->p[b->n + 1] = '\0';
+    }
+    b->n++;
+}
+
+static inline void tf_buf_puts(tf_buf *b, const char *s)
+{
+    while (*s)
+        tf_buf_putc(b, *s++);
+}
+
+static inline void tf_buf_u32w(tf_buf *b, unsigned long v, unsigned width, char fill)
+{
+    char t[12];
+    unsigned i = 0, d;
+
+    if (v == 0)
+        t[i++] = '0';
+    while (v) {
+        t[i++] = (char)('0' + (unsigned)(v % 10UL));
+        v /= 10UL;
+    }
+    for (d = i; d < width; d++)
+        tf_buf_putc(b, fill);
+    while (i)
+        tf_buf_putc(b, t[--i]);
+}
+
+static inline void tf_buf_i32w(tf_buf *b, long v, unsigned width, char fill)
+{
+    unsigned long u = (v < 0) ? (unsigned long)(-(v + 1)) + 1UL : (unsigned long)v;
+    char t[12];
+    unsigned i = 0, d, total;
+
+    if (u == 0)
+        t[i++] = '0';
+    while (u) {
+        t[i++] = (char)('0' + (unsigned)(u % 10UL));
+        u /= 10UL;
+    }
+    total = i + ((v < 0) ? 1u : 0u);
+    if (v < 0 && fill == '0')
+        tf_buf_putc(b, '-');
+    for (d = total; d < width; d++)
+        tf_buf_putc(b, fill);
+    if (v < 0 && fill != '0')
+        tf_buf_putc(b, '-');
+    while (i)
+        tf_buf_putc(b, t[--i]);
+}
+
+static inline void tf_buf_octw(tf_buf *b, unsigned long v, unsigned width, char fill)
+{
+    char t[24];
+    unsigned i = 0, d;
+
+    if (v == 0)
+        t[i++] = '0';
+    while (v) {
+        t[i++] = (char)('0' + (unsigned)(v & 7UL));
+        v >>= 3;
+    }
+    for (d = i; d < width; d++)
+        tf_buf_putc(b, fill);
+    while (i)
+        tf_buf_putc(b, t[--i]);
+}
+
+static inline void tf_buf_hexw(tf_buf *b, unsigned long v, unsigned width, char fill, int upper)
+{
+    char t[16];
+    unsigned i = 0, d;
+
+    if (v == 0)
+        t[i++] = '0';
+    while (v) {
+        d = (unsigned)(v & 15UL);
+        t[i++] = (char)(d < 10 ? '0' + d : (upper ? 'A' : 'a') + d - 10);
+        v >>= 4;
+    }
+    for (d = i; d < width; d++)
+        tf_buf_putc(b, fill);
+    while (i)
+        tf_buf_putc(b, t[--i]);
+}
+
+/* Left-justified text in a width field (printf "%-Ns"). */
+static inline void tf_buf_lstr(tf_buf *b, const char *s, unsigned width)
+{
+    unsigned d = 0;
+
+    while (s[d]) {
+        tf_buf_putc(b, s[d]);
+        d++;
+    }
+    while (d < width) {
+        tf_buf_putc(b, ' ');
+        d++;
+    }
+}
+
+/* fd right-justified text in a width field (printf "%Ns"). */
+static inline int tf_rstr(int fd, const char *s, unsigned width)
+{
+    unsigned len = 0, pad;
+
+    while (s[len])
+        len++;
+    pad = (width > len) ? width - len : 0;
+    while (pad--) {
+        if (tf_putc(fd, ' ') < 0)
+            return -1;
+    }
+    return tf_puts(fd, s);
+}
+
+/* fd left-justified text in a width field (printf "%-Ns"). */
+static inline int tf_lstr(int fd, const char *s, unsigned width)
+{
+    unsigned len = 0;
+    int r;
+
+    while (s[len])
+        len++;
+    r = tf_puts(fd, s);
+    while (len < width) {
+        if (tf_putc(fd, ' ') < 0)
+            return -1;
+        len++;
+    }
+    return r;
+}
+
+/* fd wrappers over the buffer helpers: width/fill/hex without the
+ * formatter (a small stack buffer per call; these are not hot paths). */
+static inline int tf_u32w(int fd, unsigned long v, unsigned width, char fill)
+{
+    char t[12];
+    tf_buf b;
+
+    tf_buf_init(&b, t, sizeof t);
+    tf_buf_u32w(&b, v, width, fill);
+    return tf_write(fd, t, b.n);
+}
+
+static inline int tf_octw(int fd, unsigned long v, unsigned width, char fill)
+{
+    char t[24];
+    tf_buf b;
+
+    tf_buf_init(&b, t, sizeof t);
+    tf_buf_octw(&b, v, width, fill);
+    return tf_write(fd, t, b.n);
+}
+
+static inline int tf_hexw(int fd, unsigned long v, unsigned width, char fill, int upper)
+{
+    char t[16];
+    tf_buf b;
+
+    tf_buf_init(&b, t, sizeof t);
+    tf_buf_hexw(&b, v, width, fill, upper);
+    return tf_write(fd, t, b.n);
+}
+
+/* fd hex without a fixed width (printf "%x"). */
+static inline int tf_hex(int fd, unsigned long v, int upper)
+{
+    return tf_hexw(fd, v, 0, ' ', upper);
+}
+
+/* fd octal (printf "%o"). */
+static inline int tf_oct(int fd, unsigned long v)
+{
+    char b[24];
+    int i = 0;
+
+    if (v == 0)
+        return tf_putc(fd, '0');
+    while (v > 0 && i < (int)sizeof b) {
+        b[i++] = (char)('0' + (unsigned)(v & 7UL));
+        v >>= 3;
+    }
+    while (i > 0)
+        if (tf_putc(fd, b[--i]) != 0)
+            return -1;
+    return 0;
+}
+
+#endif /* MAUX_TINYFMT_H */

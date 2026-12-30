@@ -1,0 +1,44 @@
+/* A2-1671 (GitHub #15): shared UOV target-file digest contract.
+ *
+ * One contract, used identically by the guest /bin/uovverify and
+ * the host uov-sign tool, so signatures made by one verify in the
+ * other:
+ *   UOV_HASH_AUTO (default): o <= 32 -> SHA-256(file)[0..o);
+ *                            o > 32  -> SHAKE256(file, o)
+ *   UOV_HASH_SHA256:         SHA-256(file)[0..o), o <= 32 only
+ *   UOV_HASH_SHAKE256:       SHAKE256(file, o), o <= 64
+ * The file streams through the hasher in 512 B reads; no size cap
+ * and no whole-message buffer. */
+#ifndef UOV_HASH_H
+#define UOV_HASH_H
+
+#include <stdint.h>
+#include <stddef.h>
+#include <stdio.h>
+#include "wpu_uov_client.h"
+
+#define UOV_HASH_AUTO 0
+#define UOV_HASH_SHA256 1
+#define UOV_HASH_SHAKE256 2
+
+/* Hash stream f (from its current position) into out[0..o).
+ * kind is one of the UOV_HASH_* values (AUTO resolves per o).
+ * Returns 0 ok, -1 bad args (incl. o/kind mismatch), -2 on IO error. */
+int uov_hash_file(FILE *f, unsigned o, int kind, uint8_t *out);
+
+/* A2-1672: transport-aware form. When the resolved hash is
+ * SHAKE256 and tp is usable, the message streams to the WPU
+ * SHAKE256 offload (ops 13/14/15); absent device (or any offload
+ * failure before completion) falls back transparently to the
+ * 65C02 software shake256 by rewinding the stream — the digest
+ * is deterministic, so the fallback result is bit-identical.
+ * Offload requires a seekable stream (regular files); on
+ * unseekable streams it is skipped. SHA-256 always runs in
+ * software. tp == NULL is exactly uov_hash_file. Same returns. */
+int uov_hash_file_tp(FILE *f, unsigned o, int kind, uint8_t *out,
+                     const wpu_uov_transport_t *tp);
+
+/* Parse "sha256" / "shake256" / "auto" -> UOV_HASH_*; -1 unknown. */
+int uov_hash_parse(const char *name);
+
+#endif /* UOV_HASH_H */

@@ -1,0 +1,66 @@
+{
+ "blocks": 4,
+ "host_state": "8bc1deda590af116f1b057eefafcad581363096991cfca666fc2397cf4a7ec33",
+ "rows": [
+  {
+   "build": "cc65 -Oirs",
+   "variant": "ref",
+   "cycles_per_block": 1374638,
+   "state_ok": true
+  },
+  {
+   "build": "cc65 -Oirs",
+   "variant": "opt",
+   "cycles_per_block": 1317500,
+   "state_ok": true
+  },
+  {
+   "build": "llvm-mos -Os",
+   "variant": "ref",
+   "cycles_per_block": 146932,
+   "state_ok": true
+  },
+  {
+   "build": "llvm-mos -Os",
+   "variant": "opt",
+   "cycles_per_block": 133205,
+   "state_ok": true
+  },
+  {
+   "build": "llvm-mos -O2",
+   "variant": "ref",
+   "cycles_per_block": 144842,
+   "state_ok": true
+  },
+  {
+   "build": "llvm-mos -O2",
+   "variant": "opt",
+   "cycles_per_block": 131947,
+   "state_ok": true
+  },
+  {
+   "build": "llvm-mos -O3",
+   "variant": "ref",
+   "cycles_per_block": 144314,
+   "state_ok": true
+  },
+  {
+   "build": "llvm-mos -O3",
+   "variant": "opt",
+   "cycles_per_block": 132507,
+   "state_ok": true
+  },
+  {
+   "build": "llvm-mos -Oz",
+   "variant": "ref",
+   "cycles_per_block": 141807,
+   "state_ok": true
+  },
+  {
+   "build": "llvm-mos -Oz",
+   "variant": "opt",
+   "cycles_per_block": 131561,
+   "state_ok": true
+  }
+ ]
+}

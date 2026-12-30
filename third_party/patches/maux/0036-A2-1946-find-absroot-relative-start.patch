@@ -1,0 +1,148 @@
+From 200f7b9ad94092d6848ef29d65ffa560de8e07fc Mon Sep 17 00:00:00 2001
+From: agent-5 <agent-5@wozix.invalid>
+Date: Sat, 19 Dec 2026 01:00:43 -0600
+Subject: [PATCH] find: absolutize a plain relative starting point (A2-1946,
+ F6)
+
+find tarin exited rc=1 with nothing printed on Wozix (A2-1928 F6):
+PARSE copied argv[1] verbatim, MKPATH absolutizes only leading
+dot runs, and the plain relative name reached SC_GFI/OPENDIR
+unchanged, where the direct-boot VFS probe refuses non-absolute
+paths. ABSROOT prepends the GET_PREFIX answer for plain relative
+starting points so the whole walk is absolute (same shape as the
+SDK chmod fix, A2-1942 F8). Absolute paths, dot idioms (owned by
+MKP_DOT), failed/empty prefixes, and over-long results keep the
+exact previous behavior.
+---
+ src/bin/find.s    |  6 ++++
+ src/bin/findtop.s | 83 +++++++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 89 insertions(+)
+
+diff --git a/src/bin/find.s b/src/bin/find.s
+index 005a8c0..d8ef36a 100644
+--- a/src/bin/find.s
++++ b/src/bin/find.s
+@@ -251,6 +251,9 @@ FPMINSZ     equ   MLI_PTH_MAXLN+17
+ *  - MLIPATH: written by MKPATHBUF before OPENDIR/SC_GFI (which
+ *    patches GFIPARM_PATH, a real initialized parmlist declared
+ *    OUTSIDE this arena -- see the Data section above) read it.
++*  - PFXBUF/ABSPARM/ABSN: written by ABSROOT (the GET_PREFIX
++*    parmlist built, its count-prefixed answer, and the usable
++*    prefix length) before ABSROOT reads them back.
+ *  - FULLPATH: written whole (NUL-terminated) by BUILDCHILD
+ *    before WALK's main loop reads it. FP_BUFLEN bytes -- sized
+ *    to BUILDCHILD's own worst case (see its header), so the
+@@ -310,6 +313,9 @@ FPGAP1      equ   *-FULLPATH+1
+ * -- arena-end tripwire below.
+             err   FPMINSZ/FPGAP1
+ MLIPATH     ds    MLI_PTH_MAXLN+1
++PFXBUF      ds    MLI_PTH_MAXLN+1
++ABSPARM     ds    3
++ABSN        ds    1
+ 
+ BN_LAST     ds    1
+ AF_ISDIR    ds    1
+diff --git a/src/bin/findtop.s b/src/bin/findtop.s
+index b4428ee..4595b46 100644
+--- a/src/bin/findtop.s
++++ b/src/bin/findtop.s
+@@ -41,6 +41,7 @@ PARSE       lda   ARGC
+             sta   PTR1+1
+             jsr   STRCPY
+             sta   PATHLEN
++            jsr   ABSROOT
+             jsr   TOKENIZE
+             jsr   VALIDATE
+             lda   CLOCKNEED
+@@ -48,6 +49,88 @@ PARSE       lda   ARGC
+             jsr   GETNOW
+ :pdone      rts
+ 
++*---------------------------------------------------------------
++* ABSROOT -- absolutize a plain relative starting point.
++*
++* `find tarin` failed rc=1 with nothing printed (A2-1928 F6 on
++* Wozix): PARSE copied argv[1] verbatim into PATHBUF, MKPATH
++* absolutizes only LEADING DOT runs (liba mli.s MKP_DOT), and
++* the plain relative name reached SC_GFI/OPENDIR unchanged --
++* where the direct-boot VFS probe refuses non-absolute paths.
++* Prepend the GET_PREFIX answer (count-prefixed, 7-bit, always
++* trailing '/') so the whole walk -- root and every BUILDCHILD
++* descendant -- is absolute, the same shape the SDK's chmod
++* took for A2-1942 F8. Printed paths for relative operands
++* become absolute and still name the operand.
++*
++* Left untouched, by design: absolute paths (first char '/'),
++* leading-dot idioms ('.'/'..' -- MKP_DOT owns those, and
++* prepending would strand the dot mid-path where nothing
++* resolves it), a failed/empty GET_PREFIX, a prefix not
++* starting '/', and any result that would exceed
++* MLI_PTH_MAXLN (PATHBUF's own bound) -- those keep the exact
++* pre-ABSROOT behavior, loud error downstream included.
++*
++* IN: PATHBUF/PATHLEN (liba string, STRCPY just wrote them).
++* OUT: PATHBUF/PATHLEN rewritten absolute, or unchanged.
++* CLOBBERS: A, X, Y, PTR0, PTR1 (PARSE sets its own pointers
++* afresh in TOKENIZE; MKPATHBUF clobbers PTR0-PTR2 anyway).
++*---------------------------------------------------------------
++ABSROOT     lda   PATHBUF
++            cmp   #$AF               ;'/' high-bit: already abs
++            beq   :done
++            cmp   #$AE               ;'.' high-bit: MKP_DOT's
++            beq   :done              ;idiom, not ours to prepend
++            lda   #1
++            sta   ABSPARM
++            lda   #<PFXBUF
++            sta   ABSPARM+1
++            lda   #>PFXBUF
++            sta   ABSPARM+2
++            lda   #<ABSPARM
++            ldx   #>ABSPARM
++            jsr   SC_GETPFX
++            bcs   :done
++            lda   PFXBUF
++            beq   :done
++            sta   ABSN
++            lda   PFXBUF+1
++            cmp   #$2F               ;'/' 7-bit: a real prefix?
++            bne   :done
++            lda   PATHLEN
++            clc
++            adc   ABSN
++            cmp   #MLI_PTH_MAXLN+1
++            bcs   :done              ;would overflow: keep orig
++            lda   #<PATHBUF
++            sta   PTR0
++            lda   #>PATHBUF
++            sta   PTR0+1
++            clc
++            lda   PTR0
++            adc   ABSN
++            sta   PTR1
++            lda   PTR0+1
++            adc   #0
++            sta   PTR1+1
++            ldy   PATHLEN
++:shift      lda   (PTR0),y
++            sta   (PTR1),y
++            dey
++            bpl   :shift
++            ldy   #0
++:copy       lda   PFXBUF+1,y
++            ora   #$80               ;7-bit -> liba hi-bit
++            sta   PATHBUF,y
++            iny
++            cpy   ABSN
++            bcc   :copy
++            lda   PATHLEN
++            clc
++            adc   ABSN
++            sta   PATHLEN
++:done       rts
++
+ *---------------------------------------------------------------
+ * WALK -- iterative DFS over PATHBUF's tree. Visits PATHBUF
+ * itself first (classic find behavior: the starting point is
+-- 
+2.53.0
+

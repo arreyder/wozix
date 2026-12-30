@@ -1,0 +1,156 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: apple2-lab <apple2-lab@wozix.invalid>
+Date: Fri, 11 Dec 2026 19:06:11 -0600
+Subject: [PATCH] A2-902: direct boot: banks and file slots kept for root, a
+ console wake runs first
+
+PRC_ALLC_BANK leaves ROOT_RESV (3) free banks to uid 0: another user at or
+under that can only reclaim a held one. OFT_SCAN, the one scan for both
+object allocators, hands slots OFT_COUNT-ROOT_RESV and above to root alone.
+PRC_RESV, which both use, says what the caller may not take.
+
+A process woken from a console or serial read goes to the FRONT of the run
+queue (RUNQ_PUSHF), not behind every CPU hog: the user at the keyboard is
+not stuck for a quantum per runnable process.
+---
+ inc/proc.const.equ     |  1 +
+ src/kernel/procfd2.s   | 42 +++++++++++++++++++++++++++---------------
+ src/kernel/procspawn.s |  7 ++++---
+ src/kernel/sched.s     |  9 +++++++++
+ src/kernel/sched2.s    | 11 +++++++++--
+ 5 files changed, 50 insertions(+), 20 deletions(-)
+
+diff --git a/inc/proc.const.equ b/inc/proc.const.equ
+index 3e1a24d..202a023 100644
+--- a/inc/proc.const.equ
++++ b/inc/proc.const.equ
+@@ -32,6 +32,7 @@ PIPE_WR_CHAN  equ  $90
+ TTY_RD_CHAN   equ  $A0
+ SER_RD_CHAN   equ  $A4    ;serial RX (ser.s); $A0-$A3
+                           ;are TTY_RD_CHAN+console 0..3
++ROOT_RESV    equ  3     ;A2-902: banks + OFT slots kept for uid 0
+ SLP_CHAN      equ  $B0    ;SYS_SLEEPUNTIL (procfile3.s)
+ LDR_CHAN      equ  $C0    ;loader lock: process2.s, procfork.s
+ PPP_RNG_BASE equ $0C00
+diff --git a/src/kernel/procfd2.s b/src/kernel/procfd2.s
+index 717fbc1..84870a7 100644
+--- a/src/kernel/procfd2.s
++++ b/src/kernel/procfd2.s
+@@ -44,14 +44,9 @@ PALOBJ_W
+             lda   #OFT_PIPE_W
+ PALOBJ_TYPED
+             sta   P_TMP
+-            ldx   #1
+-:loop       cpx   #OFT_COUNT
+-            beq   :none
+-            lda   OFT_TYPE,x
+-            beq   :found
+-            inx
+-            bra   :loop
+-:found      lda   P_TMP
++            jsr   OFT_SCAN
++            bcs   :none
++            lda   P_TMP
+             sta   OFT_TYPE,x
+             lda   P_PIPE
+             sta   OFT_PIPE,x
+@@ -75,15 +70,32 @@ PALOBJ_TYPED
+             rts
+ :none       bra   PALOBJ_AGAIN        ;A2-735: shared AGAIN tail
+ 
+-PALOBJ_FILE
+-            ldx   #1
+-:loop       cpx   #OFT_COUNT
+-            beq   :none
+-            lda   OFT_TYPE,x
++* A2-902: OFT_SCAN -- X = the first free slot, carry clear; carry set
++* = none free. The top ROOT_RESV slots are root's: anyone else is
++* refused them. One scan for both allocators.
++OFT_SCAN    ldx   #1
++:loop       lda   OFT_TYPE,x
+             beq   :found
+             inx
+-            bra   :loop
+-:found      lda   #OFT_FILE
++            cpx   #OFT_COUNT
++            bne   :loop
++:ret        rts                        ;carry set: none free
++:found      cpx   #OFT_COUNT-ROOT_RESV
++            bcc   :ret                 ;a slot anyone may have
++* PRC_RESV -- A = the banks/slots the CALLER may not take (0 for
++* uid 0, else ROOT_RESV); carry set = not root. Clobbers Y.
++PRC_RESV    ldy   K_CURPID
++            lda   K_UID_LO,y
++            ora   K_UID_HI,y
++            beq   :r
++            lda   #ROOT_RESV
++:r          cmp   #1
++            rts
++
++PALOBJ_FILE
++            jsr   OFT_SCAN
++            bcs   :none
++            lda   #OFT_FILE
+             sta   OFT_TYPE,x
+             stz   OFT_PIPE,x
+             stz   LZ_OFTARM,x      ;not armed (lazyfree.s)
+diff --git a/src/kernel/procspawn.s b/src/kernel/procspawn.s
+index 5732c5f..3cef7dc 100644
+--- a/src/kernel/procspawn.s
++++ b/src/kernel/procspawn.s
+@@ -206,9 +206,10 @@ PRC_ALLC_BANK
+                                        ;caller can never inherit
+             jsr   LZ_TRY_WARM          ;a stale preference
+             bcc   :out
+-:nowarm     lda   PRC_FREE_CNT
+-            bne   :have
+-            jsr   LZ_RECLAIM
++:nowarm     jsr   PRC_RESV             ;A2-902: a user other than root
++            cmp   PRC_FREE_CNT         ;leaves ROOT_RESV banks free;
++            bcc   :have                ;at or under that it can only
++            jsr   LZ_RECLAIM           ;reclaim a held one
+             bcc   :have
+             lda   #ERR_NOMEM
+             jmp   PRC_FAIL_S
+diff --git a/src/kernel/sched.s b/src/kernel/sched.s
+index 88a6262..1a79e06 100644
+--- a/src/kernel/sched.s
++++ b/src/kernel/sched.s
+@@ -420,6 +420,15 @@ RUNQ_PUSH   ldx   RUNQ_TAIL
+             stz   RUNQ_TAIL
+ :nowrap     rts
+ 
++* A2-902: RUNQ_PUSHF (A = pid) -- the head of the queue, not its tail.
++RUNQ_PUSHF  ldx   RUNQ_HEAD
++            bne   :n
++            ldx   #RUNQ_CAP
++:n          dex
++            stx   RUNQ_HEAD
++            sta   RUNQ,x
++            rts
++
+ RUNQ_POP    lda   RUNQ_HEAD
+             cmp   RUNQ_TAIL
+             beq   :empty
+diff --git a/src/kernel/sched2.s b/src/kernel/sched2.s
+index c641dca..890c2a2 100644
+--- a/src/kernel/sched2.s
++++ b/src/kernel/sched2.s
+@@ -197,8 +197,15 @@ SCH_WAKE1
+             inc   K_WAKE_COUNT
+             phx                                   ;RUNQ_PUSH
+             txa                                   ;clobbers X
+-            jsr   RUNQ_PUSH
+-            pla
++            ldy   K_SW_CHAN                       ;A2-902: a console
++            cpy   #TTY_RD_CHAN                    ;or serial read
++            bcc   :tail                           ;wake goes to the
++            cpy   #SER_RD_CHAN+1                  ;FRONT of the run
++            bcs   :tail                           ;queue: the user
++            jsr   RUNQ_PUSHF                      ;at the keyboard
++            bra   :queued                         ;is not stuck
++:tail       jsr   RUNQ_PUSH                       ;behind a CPU hog
++:queued     pla
+             clc
+             adc   #WSHD_BIAS               ;pid -> biased X
+             tax

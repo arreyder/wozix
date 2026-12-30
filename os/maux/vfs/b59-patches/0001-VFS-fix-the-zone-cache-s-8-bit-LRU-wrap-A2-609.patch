@@ -1,0 +1,78 @@
+From ca846a508bfeb7ee7e3d0acccd69839796b766c0 Mon Sep 17 00:00:00 2001
+From: Agent 3 <agent-3@wozix.invalid>
+Date: Tue, 8 Dec 2026 08:30:23 -0600
+Subject: [PATCH 1/2] VFS: fix the zone cache's 8-bit LRU wrap (A2-609)
+
+---
+ os/maux/vfs/minix_ro.c | 34 +++++++++++++++++++++++++++++++---
+ 1 file changed, 31 insertions(+), 3 deletions(-)
+
+diff --git a/os/maux/vfs/minix_ro.c b/os/maux/vfs/minix_ro.c
+index 8ccc8fa..512a48d 100644
+--- a/os/maux/vfs/minix_ro.c
++++ b/os/maux/vfs/minix_ro.c
+@@ -43,6 +43,34 @@ int mx_flush(mx_fs_t *fs)
+     return rc;
+ }
+ 
++/* A2-609: lru_tick and the slot ages are 8-bit. Before this fix the tick
++ * wrapped every 256 cache touches, after which the slot just touched carried
++ * the SMALLEST age and was the next victim: a 256 B sequential read of a
++ * double-indirect file (dbl, sub, data, inode zones all live) thrashed the
++ * 4-slot cache, re-reading index zones on almost every call. Renumber the
++ * slots by age order (1..N, LRU first) when the tick would wrap. */
++static void mx_touch(mx_fs_t *fs, mx_cache_slot_t *t)
++{
++    if (++fs->lru_tick == 0) {
++        /* rank the other slots oldest-first as 1..N-1 (ties by index) */
++        uint8_t rank[MX_CACHE_SLOTS];
++        unsigned i, j;
++        for (i = 0; i < MX_CACHE_SLOTS; ++i) {
++            uint8_t r = 1;
++            for (j = 0; j < MX_CACHE_SLOTS; ++j)
++                if (&fs->cache[j] != t && j != i &&
++                    (fs->cache[j].age < fs->cache[i].age ||
++                     (fs->cache[j].age == fs->cache[i].age && j < i)))
++                    ++r;
++            rank[i] = r;
++        }
++        for (i = 0; i < MX_CACHE_SLOTS; ++i)
++            fs->cache[i].age = rank[i];
++        fs->lru_tick = (uint8_t)MX_CACHE_SLOTS;
++    }
++    t->age = fs->lru_tick;
++}
++
+ static int mx_pick_victim(mx_fs_t *fs)
+ {
+     int i, victim = -1;
+@@ -74,7 +102,7 @@ static int mx_evict(mx_fs_t *fs, int victim, uint32_t zone)
+     s->zone = zone;
+     s->valid = 1;
+     s->dirty = 0;
+-    s->age = ++fs->lru_tick;
++    mx_touch(fs, s);
+     fs->cache_misses++;
+     return MX_OK;
+ }
+@@ -86,7 +114,7 @@ const uint8_t *mx_cache_get(mx_fs_t *fs, uint32_t zone)
+     mx_cache_slot_t *s = fs->cache; /* pointer walk: no i*sizeof indexing */
+     for (i = 0; i < (int)MX_CACHE_SLOTS; ++i, ++s) {
+         if (s->valid && s->zone == zone) {
+-            s->age = ++fs->lru_tick;
++            mx_touch(fs, s);
+             fs->cache_hits++;
+             return s->data;
+         }
+@@ -106,7 +134,7 @@ uint8_t *mx_cache_get_mut(mx_fs_t *fs, uint32_t zone)
+     mx_cache_slot_t *s = fs->cache;
+     for (i = 0; i < (int)MX_CACHE_SLOTS; ++i, ++s) {
+         if (s->valid && s->zone == zone) {
+-            s->age = ++fs->lru_tick;
++            mx_touch(fs, s);
+             s->dirty = 1;
+             fs->cache_hits++;
+             return s->data;
+-- 
+2.53.0
+

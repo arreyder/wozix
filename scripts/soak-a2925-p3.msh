@@ -1,0 +1,20 @@
+# A2-926 phase C: concurrent serial IRQ + disk I/O through the host a2netgw
+# on the live profile's SSC.  Staged at /root/soak-a2925-p3.msh.
+# The shell's `>` writes carry the console bit-7/CR encoding, so each download
+# is also copied to /root with `cp` (raw syscalls, exact) for the host to
+# compare byte-for-byte; that byte check is stronger than a guest cksum, so
+# no cksum line is spent here.  The mock port must stay under 32768: httpget
+# keeps its port in a 16-bit int, so a larger one formats negative into the
+# URL and the gateway refuses it (StInvalidDevspec).
+ping -c 2 127.0.0.1
+echo PING-RC=$?
+httpget http://127.0.0.1:@MOCKPORT@/a2925.bin > /tmp/dl1
+echo HTTP1-RC=$?
+cp /tmp/dl1 /root/dl1.bin
+httpget http://127.0.0.1:@MOCKPORT@/a2925.bin > /tmp/dl2
+echo HTTP2-RC=$?
+cp /tmp/dl2 /root/dl2.bin
+rm /tmp/dl1 /tmp/dl2
+echo NET-DONE
+sscstat
+echo SSC-DONE

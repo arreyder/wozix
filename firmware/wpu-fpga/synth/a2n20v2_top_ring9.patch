@@ -1,0 +1,156 @@
+--- hdl/top.sv
++++ hdl/top.sv
+@@ -140,6 +140,13 @@
+ 
+     wire irq_n_w;
+ 
++    /* A2-4176: unified Slot-4 coprocessor shim wires (NON-DEPLOYABLE;
++     * injected by synth/run_a2n20v2_ring9_gowin.tcl against a temp copy). */
++    wire mb_irq_n;
++    wire [7:0] coproc_rdata_w;
++    wire coproc_rd_en_w;
++    wire coproc_irq_n_w;
++
+     wire data_out_en_w;
+     wire [7:0] data_out_w;
+ 
+@@ -350,6 +357,12 @@
+         assign ssp_apple_b_w      = vgc_vga_b;
+         assign ssp_apple_active_w = apple_vga_active;
+ 
++        /* A2-4176: legacy path leaves the coprocessor inert (USE_PIXEL_STREAM=1
++         * is the integrated profile's required hookup). */
++        assign coproc_rdata_w    = 8'h00;
++        assign coproc_rd_en_w    = 1'b0;
++        assign coproc_irq_n_w    = mb_irq_n;
++
+     end else begin : gen_pixel_stream_video
+ 
+         // -----------------------------------------------------------------
+@@ -361,12 +374,28 @@
+         // is CDC'd back to clk_pixel for the SuperSprite compositor.
+         // -----------------------------------------------------------------
+ 
+-        // CDC HDMI raster counters into clk_logic (synchronous 2:1 clocks)
++        // CDC HDMI raster counters into clk_logic (synchronous 2:1 clocks).
++        // A2-4182: advance hdmi_x/hdmi_y by a 1-pixel (2 clk_logic) lookahead
++        // when the overlay rasterizer is enabled, compensating the overlay's
++        // 2-stage pixel pipeline so base video and overlay land on the
++        // current HDMI pixel.  ENABLE_RASTER=0 is a 0-cycle combinational
++        // bypass in a2fpga_hdmi_overlay, so the lookahead is disabled there.
++        localparam COPROC_ENABLE_RASTER = 1'b1;
++        localparam integer COPROC_RING_AW = 10;
++        localparam [9:0] HDMI_FRAME_W_LAST = 10'd857;
++        localparam [9:0] HDMI_FRAME_H_LAST = 10'd524;
++        wire [9:0] hdmi_x_lookahead = (hdmi_x == HDMI_FRAME_W_LAST) ?
++                                      10'd0 : (hdmi_x + 10'd1);
++        wire [9:0] hdmi_y_lookahead = (hdmi_x == HDMI_FRAME_W_LAST) ?
++                                      ((hdmi_y == HDMI_FRAME_H_LAST) ?
++                                       10'd0 : (hdmi_y + 10'd1)) : hdmi_y;
+         reg [9:0] hdmi_x_logic_r;
+         reg [9:0] hdmi_y_logic_r;
+         always @(posedge clk_logic_w) begin
+-            hdmi_x_logic_r <= hdmi_x;
+-            hdmi_y_logic_r <= hdmi_y;
++            hdmi_x_logic_r <= COPROC_ENABLE_RASTER ?
++                              hdmi_x_lookahead : hdmi_x;
++            hdmi_y_logic_r <= COPROC_ENABLE_RASTER ?
++                              hdmi_y_lookahead : hdmi_y;
+         end
+ 
+         // Border color: 4-bit palette index -> RGB444 (Apple II + IIgs palettes)
+@@ -500,20 +529,57 @@
+         wire [7:0] ps_b_w      = use_vgc_r ? dd_vgc_b_w : dd_apple_b_w;
+         wire       ps_active_w = use_vgc_r ? vgc_ps.active : apple_ps.active;
+ 
++        /* A2-4176: Slot-4 coprocessor + HDMI scanout overlay shim.
++         * NON-DEPLOYABLE until vendor gw_sh full-card signoff and separate
++         * owner flashing approval.  Taps a2bus_if read-only and Slot-4
++         * DEVSEL; supports Bank 0 passive ring (RING_AW=9 or 10), Bank 1
++         * proactive predictor and Bank 2 rasterizer.  COPROC_RING_AW and
++         * COPROC_ENABLE_RASTER are patched by the A2-4196 Tcl harness.  ENABLE_RASTER=1
++         * advances hdmi_x/y by 1 pixel (2 clk_logic) to compensate the
++         * overlay's 2-stage pipeline; ENABLE_RASTER=0 is a 0-cycle
++         * combinational base-video bypass with lookahead disabled. */
++        wire [7:0] coproc_video_r_w;
++        wire [7:0] coproc_video_g_w;
++        wire [7:0] coproc_video_b_w;
++        wire       coproc_video_active_w;
++        a2n20v2_coproc_shim #(
++            .RING_AW(COPROC_RING_AW),
++            .ENABLE_RASTER(COPROC_ENABLE_RASTER),
++            .SRC_W(280),
++            .SRC_H(192)
++        ) u_coproc_shim (
++            .clk_logic_w(clk_logic_w),
++            .reset_n(system_reset_n_w),
++            .a2bus_if(a2bus_if),
++            .slot_if(slot_if),
++            .hdmi_x(hdmi_x_logic_r),
++            .hdmi_y(hdmi_y_logic_r),
++            .video_active_i(ps_active_w),
++            .video_r_i(ps_r_w),
++            .video_g_i(ps_g_w),
++            .video_b_i(ps_b_w),
++            .video_active_o(coproc_video_active_w),
++            .video_r_o(coproc_video_r_w),
++            .video_g_o(coproc_video_g_w),
++            .video_b_o(coproc_video_b_w),
++            .rdata_o(coproc_rdata_w),
++            .rd_en_o(coproc_rd_en_w),
++            .mb_irq_n_i(mb_irq_n),
++            .mb_irq_n_o(coproc_irq_n_w)
++        );
++
+         // Register the composited pixel in clk_logic first, so the clk_pixel
+         // sampler below captures a clean single-FF source rather than a deep
+         // combinational chain (palette LUT -> active/border mux in
+-        // direct_display -> Apple/SHR mux here). Collapsing the cross-domain
+-        // launch path to a flop removes the per-pixel CDC timing hazard that
+-        // produced faint flicker on high-spatial-frequency content (80-column
+-        // text); lower-frequency content such as SHR masked it.
++        // direct_display -> Apple/SHR mux -> coprocessor overlay here).
++        // This remains the existing last-clk_logic CDC launch register.
+         reg [7:0] ps_r_logic_r, ps_g_logic_r, ps_b_logic_r;
+         reg       ps_active_logic_r;
+         always @(posedge clk_logic_w) begin
+-            ps_r_logic_r      <= ps_r_w;
+-            ps_g_logic_r      <= ps_g_w;
+-            ps_b_logic_r      <= ps_b_w;
+-            ps_active_logic_r <= ps_active_w;
++            ps_r_logic_r      <= coproc_video_r_w;
++            ps_g_logic_r      <= coproc_video_g_w;
++            ps_b_logic_r      <= coproc_video_b_w;
++            ps_active_logic_r <= coproc_video_active_w;
+         end
+ 
+         // CDC clk_logic -> clk_pixel (synchronous 2:1 clocks)
+@@ -607,7 +673,6 @@
+ 
+     wire [7:0] mb_d_w;
+     wire mb_rd;
+-    wire mb_irq_n;
+     wire [9:0] mb_audio_l;
+     wire [9:0] mb_audio_r;
+ 
+@@ -659,16 +724,17 @@
+ 
+     // Data output
+ 
+-    assign data_out_en_w = ssp_rd || mb_rd || ssc_rd;
++    assign data_out_en_w = ssp_rd || mb_rd || ssc_rd || coproc_rd_en_w;
+ 
+     assign data_out_w = ssc_rd ? ssc_d_w :
+         ssp_rd ? ssp_d_w : 
+         mb_rd ? mb_d_w : 
++        coproc_rd_en_w ? coproc_rdata_w :
+         a2bus_if.data;
+ 
+-    // Interrupts
++    // Interrupts: coproc_irq_n_w is the shim's unmodified mb_irq_n pass-through.
+ 
+-    assign irq_n_w = mb_irq_n && vdp_irq_n && ssc_irq_n;
++    assign irq_n_w = coproc_irq_n_w && vdp_irq_n && ssc_irq_n;
+ 
+     // Audio
+ 

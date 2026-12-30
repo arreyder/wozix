@@ -1,0 +1,76 @@
+From 7ae8e2571a6eebb01f4b2488f3b43552a5843ead Mon Sep 17 00:00:00 2001
+From: Agent 7 <agent-7@wozix.invalid>
+Date: Sun, 20 Dec 2026 19:37:29 -0600
+Subject: [PATCH] A2-2800: GET_FILE_INFO passes the caller's 12 to the direct
+ VFS
+
+PRC_GFI passes the caller's parameter count straight to the direct VFS (pdos.c accepts 10, 11 and now 12; anything else gets its parameter error). A 12-parameter caller asks for the EOF overlay and the real Minix mode in bytes +18..+19; the kernel copies 17 result bytes for a 12-parameter call and the old 15 otherwise, and PML_GFI_PARMS / MLI_GFI_RLEN grow by two bytes. Direct flat kernel 34,268 B -> 34,277 B (+9 B), 515 B free below PT_HOLD (floor 512).
+---
+ inc/proc.const.equ     |  5 +++--
+ src/kernel/process.s   |  1 +
+ src/kernel/procfile4.s | 15 +++++++++------
+ 3 files changed, 13 insertions(+), 8 deletions(-)
+
+diff --git a/inc/proc.const.equ b/inc/proc.const.equ
+index 202a023..9ebfd27 100644
+--- a/inc/proc.const.equ
++++ b/inc/proc.const.equ
+@@ -100,8 +100,9 @@ MLI_GFI_ACC  equ 3
+ MLI_GFI_ATYPE equ 5
+ MLI_GFI_MDATE equ 10
+ MLI_GFI_MTIME equ 12
+-MLI_GFI_RLEN  equ 15  ;bytes from MLI_GFI_ACC..MLI_GFI_CTIME+1
+-                        ;inclusive (offsets 3..17) -- the whole
++MLI_GFI_RLEN  equ 17  ;bytes from MLI_GFI_ACC..mode+1 inclusive
++                        ;(offsets 3..19; A2-2800 added +18..+19
++                        ;for a 12-parameter caller) -- the whole
+                         ;RESULT half of the parmlist, everything
+                         ;after param_count+pathname_ptr
+ MLI_SFI_NULL  equ 7   ;3 bytes: offsets 7,8,9
+diff --git a/src/kernel/process.s b/src/kernel/process.s
+index c348ca2..e80b3f3 100644
+--- a/src/kernel/process.s
++++ b/src/kernel/process.s
+@@ -469,6 +469,7 @@ PML_GFI_RES                       ;A2-2465: +MLI_GFI_ACC, the results
+             da    0
+             da    0
+             da    0
++            da    0               ;A2-2800: +18..+19 mode (12-param)
+ 
+ ANX_CLR_PG0  equ   $08          ;annex clear: first page
+ ANX_CLR_END  equ   $BF          ;first page above the span; the
+diff --git a/src/kernel/procfile4.s b/src/kernel/procfile4.s
+index ce61227..215df7f 100644
+--- a/src/kernel/procfile4.s
++++ b/src/kernel/procfile4.s
+@@ -60,10 +60,8 @@ PRC_GFI
+ :novfs      jsr   VR_XLATE_P
+             bcc   :real
+             rts
+-:real       lda   PRC_PARM          ;A2-2465: the caller's count,
+-            and   #1                ;10 or 11 (odd): 11 asks the
+-            ora   #10               ;direct VFS for the EOF in the
+-            sta   PML_GFI_PARMS     ;create date/time (pdos.c)
++:real       lda   PRC_PARM          ;A2-2465: the caller's count:
++            sta   PML_GFI_PARMS     ;10, 11 or (A2-2800) 12 (pdos.c)
+             lda   #<PRC_PATHBUF
+             sta   PML_GFI_PARMS+MLI_PATHLO
+             lda   #>PRC_PATHBUF
+@@ -78,8 +76,13 @@ PRC_GFI
+             lda   K_PARMHI
+             adc   #0
+             sta   PRC_USER_PTR+1
+-            lda   #MLI_GFI_RLEN
+-            jsr   BC_LENZ
++            lda   PRC_PARM          ;A2-2800: a 12-parameter caller
++            cmp   #12               ;also gets the mode at +18..+19,
++            beq   :glen17           ;so copy 17 result bytes back;
++            lda   #15               ;10/11 (and synthetic paths) copy
++            bra   :glen             ;the old 15
++:glen17     lda   #MLI_GFI_RLEN
++:glen       jsr   BC_LENZ
+             lda   #>PML_GFI_RES
+             ldx   #<PML_GFI_RES
+             jsr   PRC_BC_OUT
+-- 
+2.53.0

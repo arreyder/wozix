@@ -1,0 +1,112 @@
+# WPU Bus-Snooped Coherence — Proactive Computation Protocol (A2-1677, GitHub #13)
+
+HOST research model in `firmware/wpu-research/` (`wpu_coh.h/.c`). No guest/kernel
+bytes: this is the coherence and prediction layer model that a real snoop
+observer (A2FPGA passive trace / RP2350 bus monitor) would implement. It is
+disjoint from `firmware/wpu-rp2350/wpu_predict.*` (reactive predictor, A2-1657)
+and `wpu_snoop.*` (trace classifier, A2-1659): this layer adds overlapping-write
+invalidation, per-region bank keys, confidence hysteresis, and commit-or-abort
+semantics on top of the same digest-service idea.
+
+## Coherence state machine
+
+```
+                 speculate()                coh_pump()
+   EMPTY -----------------------> QUEUED ---------------> INFLIGHT
+                                                              |
+                              valid at pump+demand time       |  any check fails
+                              -------------------------------- -----------
+                              |                                 v
+                              v                              ABORTED (counted,
+                           COMMITTED (cache)               never delivered)
+                              |
+                   coh_demand() revalidates; on any doubt -> reactive fallback
+```
+
+An entry carries `(phys_base, phys_len, region, bank, lc_bank, generation,
+write_seq_snapshot)`. Delivery requires ALL of:
+
+1. `generation == current generation` (any softswitch/bank change bumps it);
+2. region/bank/LC key re-translates to the same key now;
+3. no write-log entry with `seq > write_seq_snapshot` overlaps the physical
+   range in the same region (bounded ring, `COH_WRITE_LOG=64`);
+4. offload enabled (`WOZIX_NO_OFFLOAD=1` / `WOZIX_OFFLOAD=0` force fallback).
+
+Any failure aborts and recomputes reactively from current memory. Demand also
+recomputes the digest and compares before serving a hit; a mismatch increments
+`false_commits` and falls back. Measured `false_commits = 0` in every trace.
+
+## Apple //e mapping snooped by the model
+
+| Region | Selection |
+|---|---|
+| Main | default; `80STORE=0`, or reads with `RAMRD=0` / writes with `RAMWRT=0` |
+| Aux | `80STORE=1` + `RAMRD`/`RAMWRT`; zero page `$0000-$01FF` when `ALTZP=1` |
+| LC1/LC2 | `$D000-$FFFF` per `LCBANK1`/`LCBANK2` read/write-bank state |
+| RamWorks | window `$4000-$5FFF` (model window) after `BANKSEL $C073`, 64 banks × 8 KiB |
+| IO | `$C000-$CFFF` softswitches (never cached as data) |
+
+Caveats: the RamWorks window and LC enable semantics are the documented
+research-model abstractions of the real softswitches, sufficient to prove the
+coherence protocol; a hardware observer must use the exact //e decode.
+
+## Predictor and hysteresis
+
+- Stride predictor: saturating confidence 0..7, `+1` per repeated stride,
+  `-2` on same-region writes, reset-ish `-1` + mispredict count on stride break.
+- Frequency predictor: 32-slot table; frequent blocks can hint only while
+  stride confidence has not collapsed (`>=1`), so frequency alone cannot
+  resurrect speculation under thrash.
+- Hints enqueue the block `16*stride` ahead (bounded queue 8, cache 8).
+- Hysteresis throttle: `>=4` aborts in a 32-read window sets a 32-read
+  suppression cooldown; explicit `coh_speculate()` also honours it.
+- `WOZIX_NO_OFFLOAD=1` (or `WOZIX_OFFLOAD=0`): no speculation, always reactive.
+
+## Cycle model and break-even
+
+64-byte blocks: reactive `3*len+40 = 232`; speculative compute `len+20 = 84`
+(worker runs in bus-idle cycles, charged); commit `12`. A hit nets
+`232-84-12 = 136` saved; a wasted speculation loses `84`. Break-even hit rate
+(accounting one speculation per demand) is `84/(136+84) = 38%` at 64 B.
+Larger blocks amortise the fixed costs and break even at lower hit rates.
+
+## Matched A/B results (HOST, deterministic, `make -C firmware/wpu-research test`)
+
+Reactive baseline = every demand computed on the 65C02 model. Proactive =
+reactive fallbacks + speculation + commits. `false=0` everywhere.
+
+```
+thrash: mispredicts=299 suppressed=300 hints=0 aborts_w=159
+a-sequential-scan            demands=64 hits=63 hit%=98.4 aborts(w/b/e/d)=0/0/0/0 false=0 baseline=14848 proactive=11320 net=3528 (23.8%) hints=60 supp_conf=4 supp_thr=0 spec_cyc=10332 react_cyc=232
+b-write-invalidate-race      demands=64 hits=32 hit%=50.0 aborts(w/b/e/d)=32/0/0/0 false=0 baseline=14848 proactive=10580 net=4268 (28.7%) hints=0 supp_conf=64 supp_thr=0 spec_cyc=2772 react_cyc=7424
+c-ramworks-bank-switch       demands=24 hits=8 hit%=33.3 aborts(w/b/e/d)=0/0/8/0 false=0 baseline=5568 proactive=4480 net=1088 (19.5%) hints=0 supp_conf=8 supp_thr=0 spec_cyc=672 react_cyc=3712
+d-adversarial-thrash         demands=256 hits=0 hit%=0.0 aborts(w/b/e/d)=128/0/0/0 false=0 baseline=59392 proactive=70144 net=-10752 (-18.1%) hints=0 supp_conf=256 supp_thr=0 spec_cyc=10752 react_cyc=59392
+```
+
+Reading:
+
+- (a) Sequential scan: 98.4% hits, **+23.8%** net. Redundant hints (observer
+  lookahead plus next-block) still cost extra pumped jobs; cache dedupe bounds
+  it. This is the regime proactive snooping is for.
+- (b) Write-invalidate race: half the iterations write over the in-flight
+  block before pumping. All 32 are write-aborted, zero stale delivered, and
+  the clean half's hits still net **+28.7%** (64 B blocks are cheap to waste).
+- (c) RamWorks bank switch: same address, different bank — 8 epoch aborts, no
+  cross-bank hit ever, correct per-bank digests; **+19.5%** on the demands
+  that do hit (first demand per bank).
+- (d) Adversarial thrash: alternating blocks + overlapping write after every
+  speculation. Confidence collapses to 0, observer hints drop to 0, and the
+  waste is bounded at 128 aborted speculations (**-18.1%**) versus 256
+  (**-36%**) for naive always-speculate — hysteresis halves the damage but
+  cannot make a purely adversarial trace profitable; the correct behaviour
+  under sustained thrash is full suppression, approached as the window fills.
+
+## Verification
+
+- `test/test_wpu_coh.c`: 32 checks — sequential hit, overlapping-write race,
+  non-overlapping write preserved, RamWorks `BANKSEL $C073`, Main/Aux via
+  `RAMRD`/`80STORE`, `ALTZP`, LC bank 1/2, `WOZIX_NO_OFFLOAD`/`WOZIX_OFFLOAD=0`
+  (flag and env), 200-iteration race stress vs a current-memory oracle,
+  thrash hysteresis. `false_commits` asserted 0 throughout.
+- Plain and ASan/UBSan builds pass x2 with identical bench output
+  (`ASAN_OPTIONS=detect_leaks=0`; the model is zero-malloc).

@@ -1,0 +1,258 @@
+{
+ "suite": "bsort",
+ "image": "build/disks/maux-pool.po",
+ "frames": 30000,
+ "reference_versions": [
+  "gnusort"
+ ],
+ "cases": [
+  {
+   "name": "bsort-small",
+   "args": [
+    "bsort",
+    "a"
+   ],
+   "ref_args": [
+    "gnusort",
+    "a"
+   ],
+   "files": {
+    "a": {
+     "text": "pear\napple\nfig\napple\nBanana\n\nzeta x\n"
+    }
+   }
+  },
+  {
+   "name": "bsort-small-r",
+   "args": [
+    "bsort",
+    "-r",
+    "a"
+   ],
+   "ref_args": [
+    "gnusort",
+    "-r",
+    "a"
+   ],
+   "files": {
+    "a": {
+     "text": "pear\napple\nfig\napple\nBanana\n\nzeta x\n"
+    }
+   }
+  },
+  {
+   "name": "bsort-stdin",
+   "args": [
+    "bsort"
+   ],
+   "ref_args": [
+    "gnusort"
+   ],
+   "stdin": {
+    "text": "pear\napple\nfig\napple\nBanana\n\nzeta x\n"
+   }
+  },
+  {
+   "name": "bsort-empty",
+   "args": [
+    "bsort",
+    "e"
+   ],
+   "ref_args": [
+    "gnusort",
+    "e"
+   ],
+   "files": {
+    "e": {
+     "text": ""
+    }
+   }
+  },
+  {
+   "name": "bsort-missing",
+   "args": [
+    "bsort",
+    "nope"
+   ],
+   "ref_args": [
+    "gnusort",
+    "nope"
+   ]
+  },
+  {
+   "name": "bsort-31k-pool",
+   "args": [
+    "bsort",
+    "w"
+   ],
+   "ref_args": [
+    "gnusort",
+    "w"
+   ],
+   "files": {
+    "w": {
+     "file": "benchmarks/fixtures/words1k.txt"
+    }
+   }
+  },
+  {
+   "name": "bsort-31k-r",
+   "args": [
+    "bsort",
+    "-r",
+    "w"
+   ],
+   "ref_args": [
+    "gnusort",
+    "-r",
+    "w"
+   ],
+   "files": {
+    "w": {
+     "file": "benchmarks/fixtures/words1k.txt"
+    }
+   }
+  },
+  {
+   "name": "bsort-31k-disk",
+   "args": [
+    "bsort",
+    "-T",
+    "w"
+   ],
+   "ref_args": [
+    "gnusort",
+    "w"
+   ],
+   "files": {
+    "w": {
+     "file": "benchmarks/fixtures/words1k.txt"
+    }
+   }
+  },
+  {
+   "name": "lbsort-small",
+   "args": [
+    "lbsort",
+    "a"
+   ],
+   "ref_args": [
+    "gnusort",
+    "a"
+   ],
+   "files": {
+    "a": {
+     "text": "pear\napple\nfig\napple\nBanana\n\nzeta x\n"
+    }
+   }
+  },
+  {
+   "name": "lbsort-small-r",
+   "args": [
+    "lbsort",
+    "-r",
+    "a"
+   ],
+   "ref_args": [
+    "gnusort",
+    "-r",
+    "a"
+   ],
+   "files": {
+    "a": {
+     "text": "pear\napple\nfig\napple\nBanana\n\nzeta x\n"
+    }
+   }
+  },
+  {
+   "name": "lbsort-stdin",
+   "args": [
+    "lbsort"
+   ],
+   "ref_args": [
+    "gnusort"
+   ],
+   "stdin": {
+    "text": "pear\napple\nfig\napple\nBanana\n\nzeta x\n"
+   }
+  },
+  {
+   "name": "lbsort-empty",
+   "args": [
+    "lbsort",
+    "e"
+   ],
+   "ref_args": [
+    "gnusort",
+    "e"
+   ],
+   "files": {
+    "e": {
+     "text": ""
+    }
+   }
+  },
+  {
+   "name": "lbsort-missing",
+   "args": [
+    "lbsort",
+    "nope"
+   ],
+   "ref_args": [
+    "gnusort",
+    "nope"
+   ]
+  },
+  {
+   "name": "lbsort-31k-pool",
+   "args": [
+    "lbsort",
+    "w"
+   ],
+   "ref_args": [
+    "gnusort",
+    "w"
+   ],
+   "files": {
+    "w": {
+     "file": "benchmarks/fixtures/words1k.txt"
+    }
+   }
+  },
+  {
+   "name": "lbsort-31k-r",
+   "args": [
+    "lbsort",
+    "-r",
+    "w"
+   ],
+   "ref_args": [
+    "gnusort",
+    "-r",
+    "w"
+   ],
+   "files": {
+    "w": {
+     "file": "benchmarks/fixtures/words1k.txt"
+    }
+   }
+  },
+  {
+   "name": "lbsort-31k-disk",
+   "args": [
+    "lbsort",
+    "-T",
+    "w"
+   ],
+   "ref_args": [
+    "gnusort",
+    "w"
+   ],
+   "files": {
+    "w": {
+     "file": "benchmarks/fixtures/words1k.txt"
+    }
+   }
+  }
+ ]
+}

@@ -1,0 +1,319 @@
+From d7bf1265f345ede1aeb692daf7d07e3b74639b47 Mon Sep 17 00:00:00 2001
+From: Agent 8 <agent-8@wozix.invalid>
+Date: Wed, 23 Dec 2026 17:32:09 -0600
+Subject: [PATCH] A2-3525: quota-aware direct listeners and no-auto-arm accept
+
+Add NETOP_LISTEN_Q/ACCEPT_NOARM/ARM/DISARM/QUOTA to SYS_NET. A quota-aware listener starts deaf (SK_MODE at $E0FA), claims 0..3 physical sockets in OFT_REFNUM bit 7, arms only when all OFT_SOCK entries plus reserve fit in four sockets, and accepts without auto re-arm. Existing ksock_map/net ops keep auto-arm semantics.
+---
+ Makefile              |   1 +
+ inc/sc.proc.equ       |   5 +
+ src/kernel/ksockctl.s | 242 ++++++++++++++++++++++++++++++++++++++++++
+ src/kernel/lseg2.s    |   2 +-
+ src/test/playtest.s   |   1 +
+ 5 files changed, 250 insertions(+), 1 deletion(-)
+ create mode 100644 src/kernel/ksockctl.s
+
+diff --git a/Makefile b/Makefile
+index 7056d0b..ab111bd 100644
+--- a/Makefile
++++ b/Makefile
+@@ -2013,6 +2013,7 @@ PLAYTEST_DEPS    := $(SRC)/test/playtest.s $(SRC)/test/playtestb.s \
+                      $(SRC)/kernel/byelaunch.s $(SRC)/kernel/kdevblk.s \
+                     $(SRC)/kernel/kstmask.s \
+                     $(SRC)/kernel/ksthw.s \
++                    $(SRC)/kernel/ksockctl.s \
+                      $(SRC)/kernel/kbye.s $(SRC)/kernel/loopseg.s \
+                      $(SRC)/kernel/cutstage.s $(SRC)/kernel/cutseg.s \
+                      $(KERNEL_PROC_MODS)
+diff --git a/inc/sc.proc.equ b/inc/sc.proc.equ
+index 3d81436..d42a79f 100644
+--- a/inc/sc.proc.equ
++++ b/inc/sc.proc.equ
+@@ -413,6 +413,11 @@ NETOP_SOCK equ  7          ;A2-982: open a socket (lseg2.s)
+ NETOP_SSTAT equ 8          ;A2-982: a socket's readiness
+ NETOP_LISTEN equ 9         ;A2-986: a listening socket
+ NETOP_ACCEPT equ 10        ;A2-986: a connection from one (never waits)
++NETOP_LISTEN_Q equ 11      ;A2-3525: quota-aware listener (starts deaf)
++NETOP_ACCEPT_NOARM equ 12  ;A2-3525: accept without re-arming listener
++NETOP_ARM equ 13           ;A2-3525: arm a claimed listener under quota
++NETOP_DISARM equ 14        ;A2-3525: explicitly disarm listener
++NETOP_QUOTA equ 15         ;A2-3525: claim/register listener reserve
+ * -- SYS_KSTAT (apple2-lab local, patch 0008, prockstat.s):
+ * -- measured system and per-PID resource accounting.
+ SYS_KSTAT   equ   29
+diff --git a/src/kernel/ksockctl.s b/src/kernel/ksockctl.s
+new file mode 100644
+index 0000000..68d656a
+--- /dev/null
++++ b/src/kernel/ksockctl.s
+@@ -0,0 +1,242 @@
++*---------------------------------------------------------------
++* ksockctl.s -- A2-3525: quota-aware socket/listener syscalls.
++*
++* SYS_NET ops 7-15 enter here from NET_SYSCALL (KSEG_CALL).
++* Legacy 7-10 stay in LSEG2 (SK_BASE/SK_OPEN/SK_ACCEPT); the
++* new quota/open/no-arm/arm/disarm ops live here in KSEG so the
++* LSEG2 bank keeps its 249-byte reserve floor.  The driver's
++* SK_MODE byte ($E0FA) is zero except inside an explicitly
++* controlled listener call; it is cleared before every return.
++*---------------------------------------------------------------
++KSK_MODE    equ   $E0FA
++KSK_LPORT   equ   $E0E5
++
++SK_SYS      stz   KSK_MODE
++            lda   PRC_PARM
++            cmp   #NETOP_LISTEN_Q
++            beq   :openq
++            cmp   #NETOP_ACCEPT_NOARM
++            beq   :accn
++            cmp   #NETOP_ARM
++            beq   :arm
++            cmp   #NETOP_DISARM
++            beq   :disarm
++            cmp   #NETOP_QUOTA
++            beq   :quota
++            cmp   #NETOP_ACCEPT
++            beq   :accl
++            cmp   #NETOP_SSTAT
++            beq   :sstat
++* ops 7/9/10 create a descriptor: clear the socket claim byte after.
++:base       jsr   SK_BASE
++            bcs   :done
++            jsr   :clrfd
++:done       stz   KSK_MODE
++            rts
++:sstat      jmp   SK_BASE
++* A claimed listener must not re-arm outside the quota scan: legacy
++* ACCEPT on one is ACCEPT_NOARM.  Anything else keeps SK_BASE.
++:accl       jsr   :lent
++            bcs   :base
++            lda   OFT_REFNUM,x
++            bpl   :base
++            bra   :accn
++:openq      jsr   :do_openq
++            bra   :done
++:accn       jsr   :do_accn
++            bra   :done
++:arm        jsr   :do_arm
++            bra   :done
++:disarm     jsr   :do_disarm
++            bra   :done
++:quota      jsr   :do_quota
++            bra   :done
++
++* A = new fd, carry clear: clear OFT_REFNUM for that fd and return fd.
++:clrfd      sta   P_FD
++            pha
++            lda   K_CURPID
++            sta   P_PID
++            jsr   PRC_GET_FDOBJ
++            tax
++            stz   OFT_REFNUM,x
++            pla
++            clc
++            rts
++
++* Validate a listener fd in PRC_PARM+1.  X = its OFT entry; carry
++* clear, or carry set with A = ERR_INVAL.
++:lent       lda   PRC_PARM+1
++            cmp   #8
++            bcs   :bad
++            sta   P_FD
++            lda   K_CURPID
++            sta   P_PID
++            jsr   PRC_GET_FDOBJ
++            beq   :bad
++            cmp   #FD_DEV_BASE
++            bcs   :bad
++            tax
++            lda   OFT_TYPE,x
++            cmp   #OFT_SOCK
++            bne   :bad
++            lda   OFT_PIPE,x
++            cmp   #4
++            bcs   :ok
++:bad        lda   #ERR_INVAL
++            sec
++            rts
++:ok         clc
++            rts
++
++* NETOP_QUOTA: claim an unclaimed listener and store reserve|$80.
++* A2-3749 KERN-01: disarm the physical listener (driver mode 3, the
++* explicit $FE deaf state) BEFORE publishing the claim.  A legacy
++* listener left at ls_sock=$FF by socket exhaustion could otherwise
++* be auto-armed past the reserve by an ordinary STAT (mode 0); once
++* the driver listener at $FE, where ls_pending stays deaf, so a
++* mode-0 STAT can never auto-arm it; only a quota-checked NETOP_ARM
++* (mode 2) re-arms it.  A connection already
++* pending on the listener is closed by the disarm (well-defined:
++* the claimer takes ownership and must ARM to listen again).
++:do_quota   lda   PRC_PARM+2
++            cmp   #4
++            bcs   :qbad
++            jsr   :lent
++            bcs   :qout
++            lda   OFT_REFNUM,x
++            bmi   :qbad
++            stx   SK_SLOT
++            jsr   :do_disarm
++            bcs   :qout
++            ldx   SK_SLOT
++            lda   PRC_PARM+2
++            ora   #$80
++            sta   OFT_REFNUM,x
++            lda   #0
++:qout       rts
++:qbad       jmp   SK_INVAL
++
++* NETOP_ARM: explicit arm; every listener (claimed or not) is
++* quota-checked against all OFT_SOCK entries, including the listener.
++:do_arm     jsr   :lent
++            bcs   :aout
++            stx   SK_SLOT
++            lda   OFT_REFNUM,x
++            bmi   :aclaimed
++            lda   #0
++            bra   :aset
++:aclaimed   lda   OFT_REFNUM,x
++            and   #$03
++:aset       sta   P_TMP
++            ldy   #0
++            ldx   #1
++:ascan      lda   OFT_TYPE,x
++            cmp   #OFT_SOCK
++            bne   :anext
++            iny
++:anext      inx
++            cpx   #OFT_COUNT
++            bcc   :ascan
++            tya
++            clc
++            adc   P_TMP
++            cmp   #5
++            bcs   :afull
++            ldx   SK_SLOT
++            lda   OFT_PIPE,x
++            tax
++            lda   #2
++            sta   KSK_MODE
++            lda   #0
++            jsr   SK_DRV
++            bcs   :aout
++            lda   #0
++            rts
++:aout       rts
++:afull      lda   #ERR_NFILE
++            sec
++            rts
++
++* NETOP_DISARM: close the physical listener socket, keep OFT/dir.
++:do_disarm  jsr   :lent
++            bcs   :dout
++            lda   OFT_PIPE,x
++            tax
++            lda   #3
++            sta   KSK_MODE
++            lda   #0
++            jsr   SK_DRV
++            bcs   :dout
++            lda   #0
++:dout       rts
++
++* NETOP_ACCEPT_NOARM: mode 4 accepts without re-arm; clear claim byte
++* on the new connection OFT entry.
++:do_accn    lda   #4
++            sta   KSK_MODE
++            jsr   SK_ACCEPT
++            bcs   :nout
++            sta   P_FD
++            pha
++            lda   K_CURPID
++            sta   P_PID
++            jsr   PRC_GET_FDOBJ
++            tax
++            stz   OFT_REFNUM,x
++            pla
++            clc
++:nout       rts
++
++* NETOP_LISTEN_Q: validate reserve from the caller block before creating
++* anything, open a deaf listener (mode 1), then claim it.  Baseline
++* SK_OPEN does the copyin/driver/bind; PRC_PARM is presented as
++* NETOP_LISTEN so its existing LISTEN path runs, then restored.
++:do_openq   jsr   PRC_SEL_CRBNK
++            lda   PRC_PARM+2
++            sta   K_CPY_PROC
++            lda   PRC_PARM+3
++            sta   K_CPY_PROC+1
++            lda   #<KSK_LPORT
++            sta   K_CPY_MAIN
++            lda   #>KSK_LPORT
++            sta   K_CPY_MAIN+1
++            lda   #8
++            sta   K_CPY_LEN
++            jsr   COPYIN_ENTRY
++            lda   K_CPY_ERR
++            bne   :obad
++            lda   KSK_LPORT+3
++            bne   :obad
++            lda   KSK_LPORT+2
++            cmp   #4
++            bcs   :obad
++            lda   #1
++            sta   KSK_MODE
++            lda   #NETOP_LISTEN
++            sta   PRC_PARM
++            jsr   SK_OPEN
++            bcs   :ofail
++            pha
++            lda   #NETOP_LISTEN_Q
++            sta   PRC_PARM
++            pla
++            sta   P_FD
++            pha
++            lda   K_CURPID
++            sta   P_PID
++            jsr   PRC_GET_FDOBJ
++            tax
++            lda   KSK_LPORT+2
++            ora   #$80
++            sta   OFT_REFNUM,x
++            pla
++            clc
++            rts
++:ofail      pha
++            lda   #NETOP_LISTEN_Q
++            sta   PRC_PARM
++            pla
++            sec
++            rts
++:obad       jmp   SK_INVAL
+diff --git a/src/kernel/lseg2.s b/src/kernel/lseg2.s
+index d3fd7b2..b874409 100644
+--- a/src/kernel/lseg2.s
++++ b/src/kernel/lseg2.s
+@@ -106,7 +106,7 @@ SK_DRV      ldy   SK_HOOK+1
+             rts
+ 
+ * SYS_NET ops 7 and up. A = the result; carry set: A = the error.
+-SK_SYS      lda   PRC_PARM
++SK_BASE     lda   PRC_PARM
+             cmp   #NETOP_SOCK
+             beq   SK_OPEN
+             cmp   #NETOP_LISTEN
+diff --git a/src/test/playtest.s b/src/test/playtest.s
+index ba62e50..e148744 100644
+--- a/src/test/playtest.s
++++ b/src/test/playtest.s
+@@ -184,6 +184,7 @@ KSEG_LOW
+ * -- A2-1384: SYS_KSTAT op 3, the hardware capability map
+ * -- (src/kernel/ksthw.s). Same nine-rule audit there.
+             put   ../kernel/ksthw.s
++            put   ../kernel/ksockctl.s
+ KSEG_END
+ * -- CSEG (A2-707, docs/CSEG.md): the LC COMMON cutover
+ * -- segment, $E000-$FEFF, laid down CONTIGUOUSLY after the
+-- 
+2.53.0
+

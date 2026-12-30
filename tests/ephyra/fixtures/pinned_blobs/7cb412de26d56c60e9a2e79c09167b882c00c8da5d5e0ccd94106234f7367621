@@ -1,0 +1,251 @@
+/* expand -- convert tabs to spaces
+ *   expand [-i] [-t tablist] [file ...]
+ *
+ * A2-1764 optimized revision: 4 KiB block reads feed the same tab-stop
+ * walker over RAM and output goes through a 512-byte buffer, so the guest
+ * pays ~1 read()/write() per block instead of one per byte.  The baseline
+ * revision did per-byte raw I/O; output bytes and exit codes are
+ * identical.  -t parses a comma/space separated ascending list (the
+ * overflow case uses tab length 1 like sbase's sentinel).
+ */
+#include <errno.h>
+#include <fcntl.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#define INBLK 4096
+#define MAXTABS 64
+#define MAXFILES 16
+
+static int iflag;
+static size_t tablist[MAXTABS + 1];
+static size_t tablistlen;
+
+static int ifd, ipos = 1, ilen;
+static unsigned char ib[INBLK];
+
+static unsigned char obuf[512];
+static int olen;
+
+static void oflush(void)
+{
+	if (olen) {
+		(void)!write(1, obuf, (unsigned)olen);
+		olen = 0;
+	}
+}
+
+static void putc1(int c)
+{
+	if (olen == (int)sizeof obuf)
+		oflush();
+	obuf[olen++] = (unsigned char)c;
+}
+
+static void putb(const unsigned char *p, size_t n)
+{
+	if (!olen && n >= sizeof obuf) {
+		(void)!write(1, p, (unsigned)n);
+		return;
+	}
+	while (n--)
+		putc1(*p++);
+}
+
+static void estr(const char *s)
+{
+	(void)!write(2, s, (unsigned)strlen(s));
+}
+
+static void usage(void)
+{
+	estr("usage: expand [-i] [-t tablist] [file ...]\n");
+	_exit(1);
+}
+
+static void parse_tablist(const char *s)
+{
+	size_t n = 0;
+	const char *p = s;
+
+	if (!*s) {
+		estr("expand: tablist cannot be empty\n");
+		_exit(1);
+	}
+	for (;;) {
+		char *end;
+		unsigned long v;
+
+		while (*p == ' ' || *p == ',')
+			p++;
+		if (!*p)
+			break;
+		v = strtoul(p, &end, 10);
+		if (end == p || v < 1 || v > 65535) {
+			estr("expand: bad tablist\n");
+			_exit(1);
+		}
+		if (n >= MAXTABS) {
+			estr("expand: tablist too long\n");
+			_exit(1);
+		}
+		if (n && tablist[n - 1] >= v) {
+			estr("expand: tablist must be ascending\n");
+			_exit(1);
+		}
+		tablist[n++] = (size_t)v;
+		p = end;
+		if (*p && *p != ' ' && *p != ',') {
+			estr("expand: bad tablist\n");
+			_exit(1);
+		}
+	}
+	if (!n) {
+		estr("expand: tablist cannot be empty\n");
+		_exit(1);
+	}
+	tablist[n] = 1;		/* overflow sentinel */
+	tablistlen = n;
+}
+
+static void expandfile(void)
+{
+	size_t bol = 1, col = 0, i;
+	int c;
+
+	for (;;) {
+		unsigned char *p, *e;
+
+		if (ipos >= ilen) {
+			int r = (int)read(ifd, ib, INBLK);
+
+			if (r <= 0)
+				break;
+			/* A2-1782: decode maux text on file reads (bit 7 set,
+			 * 0x8D/0x0D -> LF), exactly as rw.c does for fds 0-2. */
+			for (i = 0; i < (size_t)r; ++i) {
+				unsigned char c = (unsigned char)(ib[i] & 0x7F);
+
+				ib[i] = (unsigned char)(c == '\r' ? '\n' : c);
+			}
+			ilen = r;
+			ipos = 0;
+		}
+		p = ib + ipos;
+		e = ib + ilen;
+		ipos = ilen;
+		while (p < e) {
+			c = *p;
+			if (c == '\t') {
+				if (tablistlen == 1)
+					i = 0;
+				else
+					for (i = 0; i < tablistlen; i++)
+						if (col < tablist[i])
+							break;
+				if (bol || !iflag) {
+					do {
+						col++;
+						putc1(' ');
+					} while (col % tablist[i]);
+				} else {
+					putc1('\t');
+					col = tablist[i];
+				}
+				p++;
+			} else if (c == '\b') {
+				bol = 0;
+				if (col)
+					col--;
+				putc1('\b');
+				p++;
+			} else if (c == '\n') {
+				bol = 1;
+				col = 0;
+				putc1('\n');
+				p++;
+			} else {
+				/* bulk run of ordinary bytes (spaces allowed) */
+				unsigned char *q = p;
+				int nonspace = 0;
+
+				while (p < e && *p != '\t' && *p != '\b' && *p != '\n') {
+					if (*p != ' ')
+						nonspace = 1;
+					p++;
+				}
+				col += (size_t)(p - q);
+				if (nonspace)
+					bol = 0;
+				putb(q, (size_t)(p - q));
+			}
+		}
+	}
+}
+
+int main(int argc, char *argv[])
+{
+	const char *path[MAXFILES];
+	int ret = 0, i, nfiles = 0;
+	const char *tl = "8";
+
+	iflag = 0;
+	tablistlen = 0;
+
+	for (i = 1; i < argc; i++) {
+		const char *a = argv[i];
+
+		if (a[0] == '-' && a[1] && strcmp(a, "-")) {
+			for (a++; *a; a++) {
+				if (*a == 'i') {
+					iflag = 1;
+					continue;
+				}
+				if (*a == 't') {
+					tl = a[1] ? a + 1 : (i + 1 < argc ? argv[++i] : 0);
+					if (!tl)
+						usage();
+					break;
+				}
+				usage();
+			}
+		} else {
+			if (nfiles >= MAXFILES)
+				usage();
+			path[nfiles++] = a;
+		}
+	}
+	parse_tablist(tl);
+
+	if (!nfiles) {
+		ifd = 0;
+		ipos = 1;
+		ilen = 0;
+		expandfile();
+	} else {
+		for (i = 0; i < nfiles; i++) {
+			if (!strcmp(path[i], "-")) {
+				ifd = 0;
+			} else {
+				ifd = open(path[i], O_RDONLY);
+				if (ifd < 0) {
+					estr("expand: fopen ");
+					estr(path[i]);
+					estr(": ");
+					estr(strerror(errno));
+					estr("\n");
+					ret = 1;
+					continue;
+				}
+			}
+			ipos = 1;
+			ilen = 0;
+			expandfile();
+			if (ifd != 0)
+				close(ifd);
+		}
+	}
+	oflush();
+	return ret;
+}

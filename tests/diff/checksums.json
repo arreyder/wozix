@@ -1,0 +1,27 @@
+{
+  "suite": "checksums",
+  "image": "build/disks/maux-ports.po",
+  "reference_versions": ["sha256sum", "sha1sum", "md5sum"],
+  "reference_prefix": "gnu",
+  "cases": [
+    {"name": "sha256-empty", "args": ["sha256sum", "e"], "files": {"e": {"text": ""}}},
+    {"name": "sha256-hello", "args": ["sha256sum", "a.txt"], "files": {"a.txt": {"text": "hello\n"}}},
+    {"name": "sha256-abc", "args": ["sha256sum", "abc"], "files": {"abc": {"text": "abc"}}},
+    {"name": "sha256-nist448", "args": ["sha256sum", "v"], "files": {"v": {"text": "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"}}},
+    {"name": "sha256-pad55", "args": ["sha256sum", "p"], "files": {"p": {"repeat": "a", "count": 55}}},
+    {"name": "sha256-pad56", "args": ["sha256sum", "p"], "files": {"p": {"repeat": "a", "count": 56}}},
+    {"name": "sha256-pad64", "args": ["sha256sum", "p"], "files": {"p": {"repeat": "a", "count": 64}}},
+    {"name": "sha256-pad119", "args": ["sha256sum", "p"], "files": {"p": {"repeat": "a", "count": 119}}},
+    {"name": "sha256-random3000", "args": ["sha256sum", "r"], "files": {"r": {"random": 3000, "seed": 1}}},
+    {"name": "sha256-two-files", "args": ["sha256sum", "a", "b"], "files": {"a": {"text": "one\n"}, "b": {"random": 700, "seed": 2}}},
+    {"name": "sha256-missing", "args": ["sha256sum", "nope"]},
+    {"name": "sha256-missing-and-ok", "args": ["sha256sum", "nope", "a"], "files": {"a": {"text": "x"}}},
+    {"name": "sha256-stdin", "args": ["sha256sum"], "stdin": {"text": "hello\n"}},
+    {"name": "sha256-check-ok", "args": ["sha256sum", "-c", "sums"], "files": {"a": {"text": "hello\n"}, "sums": {"text": "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03  a\n"}}},
+    {"name": "sha256-check-bad", "args": ["sha256sum", "-c", "sums"], "files": {"a": {"text": "hellO\n"}, "sums": {"text": "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03  a\n"}}},
+    {"name": "sha1-abc", "args": ["sha1sum", "abc"], "files": {"abc": {"text": "abc"}}},
+    {"name": "sha1-random2000", "args": ["sha1sum", "r"], "files": {"r": {"random": 2000, "seed": 3}}},
+    {"name": "md5-abc", "args": ["md5sum", "abc"], "files": {"abc": {"text": "abc"}}},
+    {"name": "md5-random2000", "args": ["md5sum", "r"], "files": {"r": {"random": 2000, "seed": 4}}}
+  ]
+}

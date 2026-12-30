@@ -1,0 +1,200 @@
+From d4d84089a1127bdc623c656c1df0f8e604bfe297 Mon Sep 17 00:00:00 2001
+From: a2-agent-5 <a2-agent-5@ci.invalid>
+Date: Sat, 26 Dec 2026 16:22:59 -0600
+Subject: [PATCH] Direct kernel: SYS_KSTAT op 2, the batched annex state scan 
+ (A2-1103)
+
+One pass over the 48 annex PCB state bytes (aux bank 0,
+PCB_ARRY_ADDR + 16*pid + PCB_STATE) builds the 48-bit live mask
+plus its popcount into KST_OUT (8 bytes, KST_COPYOUT's existing
+flat tail): callers no longer issue 48 x SYS_KSTAT op 1 to learn
+which slots are occupied.
+
+- src/kernel/kstmask.s: KST_MASK_K, the KSEG (LC bank 2)
+  routine. docs/KSEG.md rule 2's RAMRD flip, php/sei around the
+  aux window, ZP accumulators (ALTZP main), KST_OUT stores in
+  main; no ds/ALTZP/MLI/$D000-$D3FF, rts out.
+- src/kernel/prockstat.s: op 2 dispatches through KSEG_CALL to
+  KST_MASK_K and reuses KST_COPYOUT for the caller-bank copy.
+  Op 0/1 unchanged.
+- src/test/playtest.s + Makefile: put the module in the KSEG
+  manifest and its dependency list.
+- inc/sc.proc.equ: KSTAT_MASK = 2.
+
+The flat kernel grows 14 B (33704 -> 33718); the routine lives in
+the 1148 B of KSEG room. Hosted MAUXPLAY.SYSTEM/play.po are
+untouched (this is the direct patch stack only).
+---
+ Makefile               |  1 +
+ inc/sc.proc.equ        |  1 +
+ src/kernel/kstmask.s   | 84 ++++++++++++++++++++++++++++++++++++++++++
+ src/kernel/prockstat.s | 15 +++++++-
+ src/test/playtest.s    |  3 ++
+ 5 files changed, 103 insertions(+), 1 deletion(-)
+ create mode 100644 src/kernel/kstmask.s
+
+diff --git a/Makefile b/Makefile
+index ddcea33..60e8261 100644
+--- a/Makefile
++++ b/Makefile
+@@ -2010,6 +2010,7 @@ PLAYTEST_DEPS    := $(SRC)/test/playtest.s $(SRC)/test/playtestb.s \
+                      $(INC)/mm.lseg.equ \
+                      $(SRC)/kernel/mouse.s $(SRC)/kernel/timer.s \
+                      $(SRC)/kernel/byelaunch.s $(SRC)/kernel/kdevblk.s \
++                    $(SRC)/kernel/kstmask.s \
+                      $(SRC)/kernel/kbye.s $(SRC)/kernel/loopseg.s \
+                      $(SRC)/kernel/cutstage.s $(SRC)/kernel/cutseg.s \
+                      $(KERNEL_PROC_MODS)
+diff --git a/inc/sc.proc.equ b/inc/sc.proc.equ
+index 8dbec65..6dbd691 100644
+--- a/inc/sc.proc.equ
++++ b/inc/sc.proc.equ
+@@ -517,6 +517,7 @@ MLK_OLD     equ   1
+ MLK_NEW     equ   3
+ KSTAT_SYS   equ   0
+ KSTAT_PROC  equ   1
++KSTAT_MASK  equ   2             ;A2-1103 P4.11a: batched scan
+ 
+ * -- $1B-$64 deliberately unassigned -- room to grow without
+ * renegotiating -- MLI_RANGE_LO (src/kernel/entry.s).
+diff --git a/src/kernel/kstmask.s b/src/kernel/kstmask.s
+new file mode 100644
+index 0000000..6d23c19
+--- /dev/null
++++ b/src/kernel/kstmask.s
+@@ -0,0 +1,84 @@
++*---------------------------------------------------------------
++* kstmask.s -- SYS_KSTAT op 2: the batched per-PID state scan.
++* (A2-1103 P4.11a: one pass answers what 48 x op 1 calls did.)
++*
++* One ascending pass over the 48 annex PCB state bytes (aux
++* bank 0, PCB_ARRY_ADDR + PCB_ENT_SIZE*pid + PCB_STATE) builds:
++*   KST_OUT+0..5  48-bit live mask; bit (slot & 7) of byte
++*                 (slot >> 3) is 1 iff state != PCB_UNUSED
++*   KST_OUT+6     live count == popcount(mask)
++*   KST_OUT+7     reserved, 0
++* and returns carry clear, A = 0. The flat op-2 path then runs
++* KST_COPYOUT (8 bytes) exactly as op 1 does for 12.
++*
++* Each 8-slot group shifts right, so the FIRST slot read lands
++* on bit 0 and the eighth on bit 7: groups run 0..5, slots
++* run 0..7, and bit j of byte g is slot 8g+j -- the SDK's
++* natural mask order (maux_kstat_live).
++*
++* docs/KSEG.md's nine segment rules: this is segment code. It
++* flips RAMRD (rule 2 -- explicit: RAMRD/RAMWRT flips are legal,
++* LC fetch is ALTZP-governed), selects RamWorks bank 0 (the
++* annex -- not an LC-bank select), touches no ALTZP, no MLI, no
++* $D000-$D3FF, no self-modifying byte, keeps every datum in ZP
++* or KST_OUT (rule 4: no `ds` in this file) and returns with
++* `rts` (rule 6). The RAMRD-aux window is IRQ-masked
++* (php/sei/.../plp): an interrupt handler must never run with
++* reads pointed at aux. ZP is ALTZP-governed, so the ZP scratch
++* stays valid in the window; every KST_OUT store lands in main
++* (RAMWRT stays main), and no read-modify-write touches main
++* while RAMRD is aux. The flat caller masks IRQs too because
++* KSEG_CALL patches its own JSR.
++*
++* Clobbers A, X, Y, P_TMP, K_PCB_PTR, K_PCB_TMP, K_PCB_TMP2 --
++* all dead on this path (KSEG_CALL already consumed P_TMP; the
++* PCB_PTR_FOR/PCB_RD_FIELDS pair is not called here).
++*---------------------------------------------------------------
++KST_MASK_K
++            php
++            sei                    ;no IRQ may see RAMRD aux
++            stz   BANKSEL          ;annex: RamWorks bank 0
++            lda   #<PCB_ARRY_ADDR+PCB_STATE
++            sta   K_PCB_PTR        ;slot 0 first: each 8-slot
++            lda   #>PCB_ARRY_ADDR+PCB_STATE
++            sta   K_PCB_PTR+1      ;group fills 0..7
++            sta   RAMRDAUX         ;reads aux (A irrelevant here)
++            stz   K_PCB_TMP2       ;live count
++            stz   P_TMP            ;destination mask byte 0..5
++            ldy   #0
++:group      stz   K_PCB_TMP        ;this byte's accumulator
++            ldx   #8
++:slot       lda   (K_PCB_PTR),y    ;annex state byte, aux bank 0
++            beq   :zero
++            inc   K_PCB_TMP2       ;count it (ZP: ALTZP main)
++            lda   K_PCB_TMP
++            sec
++            ror                    ;acc = (acc >> 1) | $80
++            sta   K_PCB_TMP
++            bra   :next
++:zero       lda   K_PCB_TMP
++            clc
++            ror                    ;acc = acc >> 1
++            sta   K_PCB_TMP
++:next       clc                    ;K_PCB_PTR += PCB_ENT_SIZE
++            lda   K_PCB_PTR
++            adc   #PCB_ENT_SIZE
++            sta   K_PCB_PTR
++            bcc   :nohi
++            inc   K_PCB_PTR+1
++:nohi       dex
++            bne   :slot
++            ldx   P_TMP            ;store the byte (main) and
++            lda   K_PCB_TMP        ;advance the destination
++            sta   KST_OUT,x
++            inc   P_TMP
++            lda   P_TMP
++            cmp   #6
++            bne   :group           ;0..5
++            sta   RAMRDMAIN        ;reads back to main (A = 6)
++            lda   K_PCB_TMP2
++            sta   KST_OUT+6
++            stz   KST_OUT+7
++            plp
++            lda   #0
++            rts
+diff --git a/src/kernel/prockstat.s b/src/kernel/prockstat.s
+index ec1358a..f8c9d9c 100644
+--- a/src/kernel/prockstat.s
++++ b/src/kernel/prockstat.s
+@@ -6,6 +6,8 @@
+ * Counters are 100% measured (zero estimates):
+ *   op 0 (KSTAT_SYS):  50-byte struct maux_kstat_sys
+ *   op 1 (KSTAT_PROC): 12-byte struct maux_kstat_proc
++*   op 2 (KSTAT_MASK): 8-byte {mask[6], count, 0} batched scan
++*     (A2-1103, KSEG: src/kernel/kstmask.s)
+ * Hot paths: K_SYS_LO (9 cyc inline in entry.s), K_SW_COUNT/HI
+ * (0 extra cyc in sched.s), KSTAT_TICK (~37 cyc direct IRQ).
+ *---------------------------------------------------------------
+@@ -186,8 +188,19 @@ KSTAT_SYSCALL
+             lda   PRC_PARM+0
+             beq   :opsys
+             cmp   #KSTAT_PROC
+-            bne   :inval
++            bne   :notproc
+             jmp   KST_OPPROC
++:notproc    cmp   #KSTAT_MASK          ;A2-1103: the batched
++            bne   :inval           ;state scan, in the KSEG
++            php                    ;(LC bank 2). KSEG_CALL
++            sei                    ;patches its own JSR, so
++            jsr   KSEG_CALL        ;IRQs stay masked through
++            da    KST_MASK_K       ;the call (its own contract);
++            plp                    ;the routine masks its aux
++            lda   #8               ;window again internally.
++            jmp   KST_COPYOUT      ;8 bytes staged in KST_OUT,
++                                   ;the copyout is shared with
++                                   ;op 0/1
+ :inval      jmp   PRC_FAILINVAL
+ 
+ :opsys      ; Atomic snapshot of ticks + measured counters
+diff --git a/src/test/playtest.s b/src/test/playtest.s
+index d287378..c95fb7e 100644
+--- a/src/test/playtest.s
++++ b/src/test/playtest.s
+@@ -177,6 +177,9 @@ KSEG_LOW
+ * -- the segment 2026-09-27 -- see src/kernel/kdevblk.s's own
+ * -- header for the full audit against the nine segment rules.
+             put   ../kernel/kdevblk.s
++* -- A2-1103 P4.11a: SYS_KSTAT op 2, the batched annex state
++* -- scan (src/kernel/kstmask.s). Same nine-rule audit there.
++            put   ../kernel/kstmask.s
+ KSEG_END
+ * -- CSEG (A2-707, docs/CSEG.md): the LC COMMON cutover
+ * -- segment, $E000-$FEFF, laid down CONTIGUOUSLY after the
+-- 
+2.53.0
+

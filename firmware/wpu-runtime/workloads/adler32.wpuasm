@@ -1,0 +1,82 @@
+; adler32.wpuasm — Adler-32 buffer checksum offload module (A2-1586).
+;
+; Input (EXEC linear memory at offset 0):
+;   u32 LE payload length, then that many payload bytes.
+; Output: result u32 = Adler-32(payload) = (b << 16) | a, where
+;   a = 1 + sum(bytes) mod 65521 and b = sum of the running a mod 65521.
+;
+; Pure bytecode: no host calls, caps 0, no dynamic allocation.  The
+; 2048-byte ceiling bounds the input (<= 248 bytes over the wire) and
+; the three u32 scratch slots; a length prefix above 1024 traps
+; ERR_BOUNDS up front instead of walking the scratch region.
+;
+; Scratch: mem[1024]=a, mem[1028]=b, mem[1032]=i (u32 LE each).
+.module_id 0xA260
+.mem_ceiling 2048
+.stack_ceiling 8
+.fuel 100000
+.caps 0
+.entry 0
+
+    push 0
+    load32
+    push 1024
+    gt                      ; len > 1024
+    jnz trap
+    push 1
+    push 1024
+    store32                 ; a = 1
+    push 0
+    push 1028
+    store32                 ; b = 0
+    push 0
+    push 1032
+    store32                 ; i = 0
+loop:
+    push 1032
+    load32                  ; i
+    push 0
+    load32                  ; i, len
+    lt                      ; i < len
+    jz done
+    push 1032
+    load32
+    push 4
+    add
+    load8                   ; byte = mem[4 + i]
+    push 1024
+    load32
+    add                     ; a + byte
+    push 65521
+    mod
+    push 1024
+    store32                 ; a = (a + byte) % 65521
+    push 1028
+    load32                  ; b
+    push 1024
+    load32
+    add                     ; b + a
+    push 65521
+    mod
+    push 1028
+    store32                 ; b = (b + a) % 65521
+    push 1032
+    load32
+    push 1
+    add
+    push 1032
+    store32                 ; i = i + 1
+    jmp loop
+done:
+    push 1028
+    load32                  ; b
+    push 16
+    shl                     ; b << 16
+    push 1024
+    load32                  ; (b << 16), a
+    or
+    ret
+trap:
+    push 4096
+    load8                   ; ERR_BOUNDS: oversized length prefix
+    ret

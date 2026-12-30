@@ -1,0 +1,108 @@
+/* wozix128.ld.in -- Wozix-128 dedicated-image segment placement (A2-1155).
+ *
+ * Template for the /boot/wozix128 payload link. The builder substitutes
+ * @FLAT_ORG@/@FLAT_LEN@, @BANK1_ORG@/@BANK1_LEN@ and @KSEG_ORG@/@KSEG_LEN@
+ * with values derived from the built kernel artifacts of the same build:
+ *   flat org  = KSEG_LOW (end of the flat kernel binary in $2000-$9FFF;
+ *               length capped at the >=512 B flat reserve: PT_HOLD-512-org)
+ *   bank1 org = end of the kernel LC bank-1 island ($D000 + island size,
+ *               from bank1.map) -- the payload shares hardware Bank 1 with
+ *               the island instead of overwriting its $D000 vectors
+ *   kseg org  = page after the kernel KSEG image that __init copies in
+ *               the dedicated image (KSEG actual end rounded up to pages,
+ *               >= KSEG_END from the kernel listing) in LC bank 2
+ *   arena     = $E200 LC-high (unchanged from wozix.ld)
+ * Lengths are hard caps: an overflow fails this link, and
+ * scripts/check-wozix128-map.py re-verifies 0 overlap against the kernel
+ * artifacts and the packed /boot/wozix128 image.
+ * Section assignment mirrors wozix.ld exactly; only origins differ.
+ */
+__rc0 = 0x00;
+INCLUDE imag-regs.ld
+ASSERT(__rc31 == 0x1f, "Inconsistent zero page map.")
+
+MEMORY {
+    zp    : ORIGIN = 0x60,   LENGTH = 0x9f
+    flat  : ORIGIN = @FLAT_ORG@, LENGTH = @FLAT_LEN@
+    bank1 : ORIGIN = @BANK1_ORG@, LENGTH = @BANK1_LEN@
+    kseg  : ORIGIN = @KSEG_ORG@, LENGTH = @KSEG_LEN@
+    arena : ORIGIN = 0xe200, LENGTH = 7424
+}
+
+REGION_ALIAS("c_readonly", arena)
+REGION_ALIAS("c_writeable", arena)
+
+ENTRY(wz_mount)
+SECTIONS {
+    INCLUDE zp.ld
+
+    /* slot_base lives in the arena fallthrough below (A2-1155): the flat
+     * cap derived at build time (PT_HOLD-512-KSEG_LOW) is tighter than
+     * wozix.ld's standalone cap, and arena->arena / kseg->arena calls to
+     * the LC-common half are fetch-safe from either bank view. */
+    /* A2-1157 B1 trampolines + swap wiring live here (Main RAM): fetch-
+     * safe under any LC view, they latch bank 1 around the glue calls. */
+    .flat.text : {
+        *(.text.wz_kseg_store_trampoline)
+        *(.text.wz_blk_rd_b1)
+        *(.text.wz_blk_wr_b1)
+        *(.text.wz_aux_rd_b1)
+        *(.text.wz_aux_wr_b1)
+        /* wz_copy_zp SMC block (A2-1159): flat Main RAM like the
+         * placement link. In the LC arena its self-patched operands
+         * are not reliably visible to the copy loop across LC bank
+         * latches in a2emu65 production runs (the patch lands in one
+         * bank view, the loop fetches the other). */
+        *(.wzsmc)
+    } >flat
+    .flat.rodata : {
+        *(.rodata.wz_kseg_store_trampoline)
+        *(.rodata.wz_blk_rd_b1)
+        *(.rodata.wz_blk_wr_b1)
+        *(.rodata.wz_aux_rd_b1)
+        *(.rodata.wz_aux_wr_b1)
+        *(.rodata.wz_lc_enter_bank1)
+        *(.rodata.wz_lc_leave)
+    } >flat
+    .flat.data : { } >flat
+    .flat.bss : {
+               *(.wzargs) *(.bss.wz_slab)
+    } >flat
+
+    /* sum_bytes/zero512 ride kseg in this link (A2-1159 arena reclaim):
+     * their only callers are sw128_store (bank 2) and sw128_load (arena
+     * entry from the bank-2 kernel context), both fetch-safe here. */
+    .kseg.text : { *(.text.sw128_store) *(.text.sum_bytes) *(.text.zero512) *(.text.wz_swap_blk_rd) *(.text.wz_swap_blk_wr) } >kseg
+    .kseg.rodata : { *(.rodata.sw128_store) *(.rodata.sum_bytes) *(.rodata.zero512) *(.rodata.wz_swap_blk_rd) *(.rodata.wz_swap_blk_wr) } >kseg
+    .kseg.data : { *(.data.sw128_store) } >kseg
+    .kseg.bss : { *(.bss.sw128_store) } >kseg
+
+    /* sum_bytes/zero512 placement note (A2-1155, superseded by kseg move above): their
+     * only callers are sw128_store (LC bank 2) and sw128_load (arena), and
+     * at the dedicated origins no single bank view contains both the
+     * kseg code and bank-1 helpers -- the common half is view-safe. */
+    .bank1.text : {
+        *(.text.wz_sp_rw)
+    } >bank1
+    .bank1.rodata : {
+    } >bank1
+
+    .arena.text : {
+        *(.text) *(.text.*) *(.wzcopy)
+    } >arena
+    .arena.rodata : {
+        *(.rodata) *(.rodata.*)
+    } >arena
+    .arena.data : {
+        *(.data) *(.data.*)
+    } >arena
+    .arena.bss : {
+        *(.bss.wz_dev)
+        *(.bss) *(.bss.*) *(.sbss) *(.sbss.*) *(COMMON)
+    } >arena
+    .arena.noinit : {
+        *(.noinit) *(.noinit.*)
+    } >arena
+}
+
+__stack = 0xc000;

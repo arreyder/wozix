@@ -1,0 +1,19 @@
+# A2-940: bounded file churn for the unified card's soak, staged at
+# /root/a2940-churn.msh.  Every loop is <=10 iterations in a fresh heap
+# (A2-925: a 50-iteration loop dies `msh: oom` around 30) and every count is
+# `ls <dir> | wc -l` (msh caps a command at MAX_ARGS=24, so a glob over more
+# files is silently truncated).  The shell's `>` writes maux text (bit 7 + CR),
+# so the host oracle for each cksum is the encoded form (A2-925/A2-926).
+echo CHURN-BEGIN
+mkdir /tmp/churn
+i=0; while [ $i -lt 10 ]; do echo "CHUNK-$i" > /tmp/churn/f$i; i=$((i + 1)); done
+echo CHURN-COUNT=$(ls /tmp/churn | wc -l)
+cksum /tmp/churn/f0 /tmp/churn/f5 /tmp/churn/f9
+echo CHURN-CKSUM-DONE
+mv /tmp/churn/f0 /tmp/churn/g0
+cp /tmp/churn/g0 /tmp/churn/h0
+cmp /tmp/churn/g0 /tmp/churn/h0
+echo CMP-RC=$?
+rm -rf /tmp/churn
+echo CHURN-LEFT=$(ls /tmp | wc -l)
+echo CHURN-DONE

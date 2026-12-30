@@ -1,0 +1,97 @@
+/* A2-1671: see uov_hash.h for the digest contract. */
+#include "uov_hash.h"
+#include "shake256.h"
+#include "uov_verify.h"
+#include <string.h>
+
+static uint8_t rd_buf[512];
+
+int uov_hash_parse(const char *name)
+{
+    if (!name) return -1;
+    if (!strcmp(name, "auto")) return UOV_HASH_AUTO;
+    if (!strcmp(name, "sha256")) return UOV_HASH_SHA256;
+    if (!strcmp(name, "shake256")) return UOV_HASH_SHAKE256;
+    return -1;
+}
+
+int uov_hash_file(FILE *f, unsigned o, int kind, uint8_t *out)
+{
+    return uov_hash_file_tp(f, o, kind, out, NULL);
+}
+
+int uov_hash_file_tp(FILE *f, unsigned o, int kind, uint8_t *out,
+                     const wpu_uov_transport_t *tp)
+{
+    int use_shake;
+    if (!f || !out || o == 0) return -1;
+    if (kind == UOV_HASH_AUTO) {
+        use_shake = o > 32;
+    } else if (kind == UOV_HASH_SHAKE256) {
+        use_shake = 1;
+    } else if (kind == UOV_HASH_SHA256) {
+        use_shake = 0;
+    } else {
+        return -1;
+    }
+    if (use_shake && o > SHAKE256_MAX_OUT) return -1;
+    if (!use_shake && o > 32) return -1;
+
+    if (use_shake) {
+        shake256_ctx_t c;
+        /* A2-1672: WPU-offloaded streaming SHAKE256 first (needs a
+         * seekable stream for the fallback rewind). */
+        if (tp) {
+            long start = ftell(f);
+            if (start >= 0) {
+                wpu_shake_client_t cs;
+                int st = wpu_shake_client_begin(&cs, tp, (uint8_t)o);
+                int io_fail = 0, feed_ok = 1;
+                if (st == WPU_UOV_OK) {
+                    for (;;) {
+                        size_t n = fread(rd_buf, 1, sizeof rd_buf, f);
+                        if (n && wpu_shake_client_chunk(&cs, rd_buf, (uint32_t)n) != WPU_UOV_OK) {
+                            feed_ok = 0; /* never trust a partial-feed finish */
+                            break;
+                        }
+                        if (n < sizeof rd_buf) {
+                            if (ferror(f)) io_fail = 1;
+                            break;
+                        }
+                    }
+                    if (feed_ok && !io_fail &&
+                        wpu_shake_client_finish(&cs, out) == WPU_UOV_OK)
+                        return 0;
+                    if (io_fail) return -2;
+                }
+                /* absent device or offload failure: rewind + software */
+                if (fseek(f, start, SEEK_SET) != 0) return -2;
+            }
+        }
+        shake256_init(&c);
+        for (;;) {
+            size_t n = fread(rd_buf, 1, sizeof rd_buf, f);
+            if (n) shake256_update(&c, rd_buf, n);
+            if (n < sizeof rd_buf) {
+                if (ferror(f)) return -2;
+                break;
+            }
+        }
+        return shake256_final(&c, out, o) == 0 ? 0 : -1;
+    } else {
+        uov_sha256_ctx_t c;
+        uint8_t full[32];
+        uov_sha256_init(&c);
+        for (;;) {
+            size_t n = fread(rd_buf, 1, sizeof rd_buf, f);
+            if (n) uov_sha256_update(&c, rd_buf, n);
+            if (n < sizeof rd_buf) {
+                if (ferror(f)) return -2;
+                break;
+            }
+        }
+        if (uov_sha256_final(&c, full) != 0) return -1;
+        memcpy(out, full, o);
+        return 0;
+    }
+}

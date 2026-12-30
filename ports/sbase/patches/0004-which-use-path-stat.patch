@@ -1,0 +1,70 @@
+From: apple2-lab (local port patch, not upstream)
+Subject: [PATCH] which: check PATH entries with stat/access instead of dirfd fstatat
+
+ProDOS/maux has no directory-fd relative stat (fstatat/faccessat). Join
+each PATH prefix with the command name and test via stat() + access().
+---
+--- a/which.c
++++ b/which.c
+@@ -14,13 +14,13 @@
+ static int aflag;
+ 
+ static int
+-canexec(int fd, const char *name)
++canexec(const char *path)
+ {
+ 	struct stat st;
+ 
+-	if (fstatat(fd, name, &st, 0) < 0 || !S_ISREG(st.st_mode))
++	if (stat(path, &st) < 0 || !S_ISREG(st.st_mode))
+ 		return 0;
+-	return faccessat(fd, name, X_OK, AT_EACCESS) == 0;
++	return access(path, X_OK) == 0;
+ }
+ 
+ static int
+@@ -28,10 +28,10 @@
+ {
+ 	char *ptr, *p;
+ 	size_t i, len;
+-	int dirfd, found = 0;
++	int found = 0;
+ 
+ 	if (strchr(name, '/')) {
+-		found = canexec(AT_FDCWD, name);
++		found = canexec(name);
+ 		if (found)
+ 			puts(name);
+ 		return found;
+@@ -43,17 +43,21 @@
+ 		if (ptr[i] != ':' && ptr[i] != '\0')
+ 			continue;
+ 		ptr[i] = '\0';
+-		if ((dirfd = open(p, O_RDONLY)) >= 0) {
+-			if (canexec(dirfd, name)) {
+-				found = 1;
+-				fputs(p, stdout);
+-				if (i && ptr[i - 1] != '/')
+-					fputc('/', stdout);
+-				puts(name);
++		{
++			char full[PATH_MAX];
++			size_t dl = strlen(p);
++			if (dl + strlen(name) + 2 <= sizeof(full)) {
++				memcpy(full, p, dl);
++				if (dl && full[dl - 1] != '/')
++					full[dl++] = '/';
++				strcpy(full + dl, name);
++				if (canexec(full)) {
++					found = 1;
++					puts(full);
++					if (!aflag)
++						break;
++				}
+ 			}
+-			close(dirfd);
+-			if (!aflag && found)
+-				break;
+ 		}
+ 		p = ptr + i + 1;
+ 	}

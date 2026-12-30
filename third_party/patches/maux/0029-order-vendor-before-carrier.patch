@@ -1,0 +1,23 @@
+From 7732675d9acec805586b20cdcfa2398ffa39098c Mon Sep 17 00:00:00 2001
+From: apple2-lab <apple2-lab@wozix.invalid>
+Date: Fri, 11 Dec 2026 18:24:02 -0600
+Subject: [PATCH] Order carrier verification after ProDOS staging under
+ parallel make
+
+---
+ Makefile | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/Makefile b/Makefile
+index 86d3b0e..ddcea33 100644
+--- a/Makefile
++++ b/Makefile
+@@ -3559,6 +3559,8 @@ MLISPIKE_PRODOSBIN := $(shell pwd)/vendor/ProDOS-2.4.bin
+ MLISPIKEBLK    := $(BUILD)/MAUXSPIKE.SYSTEM
+ MLISPIKEIMAGE  := $(BUILD)/mli_spike.po
+
++# Finish both vendor passes before verification, including parallel builds.
++check-carrier: | vendor-prodos
+ # check-carrier: the vendored carrier must match the lock BEFORE any image
+ # is built from it (2026-10-11: a stale BASIC carrier in main's vendor/
+ # cost two engineers a morning; a2til's error named neither cause nor

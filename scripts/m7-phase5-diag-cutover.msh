@@ -1,0 +1,25 @@
+# A2-756 diagnostic: the pre-cutover Minix statfs hang survives A2-754, so
+# ask the questions no run has answered yet, and ask them FIRST.
+#   Q1 pre-cutover live-mount READ (cat) -- is the hang statfs-specific or
+#      does every live-Minix op fail? (A2-754 says READ is main-staged.)
+#   Q2/Q3 SYS_CUTOVER itself, and post-cutover `/` Minix-root routing --
+#      never reached in any run of this line.
+# The known-hanging pre-cutover `df /mnt/MINIX` is deliberately NOT here:
+# it would mask everything below it. Each marker prints BEFORE the next
+# risky call, so the last marker on the frozen screen names the hang.
+run() { out=$($@ 2>&1); rc=$?; echo "$out"; }
+echo P5DATA > /mnt/MINIX/P5A
+echo Q1-after-create
+run cat /mnt/MINIX/P5A
+echo Q2-after-precutover-read
+run cutover
+echo Q3-after-cutover
+run df /
+echo Q4-after-df-root
+run df /etc/motd
+echo Q5-after-df-etc
+run cat /etc/motd
+echo Q6-after-postcutover-read
+run ln /P5Z /P5Y
+echo Q7-after-postcutover-link
+echo DIAG-DONE

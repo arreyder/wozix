@@ -1,0 +1,209 @@
+From 7a0c39e3a689029b4a8a77c4c5b9e617b6288b66 Mon Sep 17 00:00:00 2001
+From: apple2-lab <apple2-lab@wozix.invalid>
+Date: Sat, 26 Dec 2026 08:16:31 -0600
+Subject: [PATCH] kernel: SYS_GETDENTS ($DC) PRC_GETDENTS fd-to-refnum dispatch
+ (apple2-lab local)
+
+gh#34 P1b transport: PRC_FILECALL gains $DC. PRC_GETDENTS resolves
+the caller's fd with PRC_OFT_RES (no mark acquire -- the pd fd
+cursor is authoritative and lseek SEEK_SET rewinds it), bounces one
+<=512B batch through PMLI_XFER_BUF, re-issues PD_GETDENTS via $BF00
+and copies transferred back in the 9-byte user parm. Non-OFT_FILE
+fds are ERR_INVAL so SDK readers fall back to legacy dir blocks.
+The pdos PD_GETDENTS ABI itself is unchanged (PR #114).
+
+A2-Agent: agent-5
+A2-Model: muse-ember-1.1
+A2-Harness: muse_ember
+A2-Effort: medium
+Refs: gh#34
+---
+ inc/sc.file.equ        |  9 +++++
+ src/kernel/process.s   |  7 ++++
+ src/kernel/procfile.s  |  3 ++
+ src/kernel/procfile2.s | 92 ++++++++++++++++++++++++++++++++++++++++++
+ src/kernel/procmli.s   | 10 +++++
+ 5 files changed, 121 insertions(+)
+
+diff --git a/inc/sc.file.equ b/inc/sc.file.equ
+index 5fd064f..ddd7f6c 100644
+--- a/inc/sc.file.equ
++++ b/inc/sc.file.equ
+@@ -88,6 +88,15 @@ SYS_SET_MARK equ  $CE    ;MLI SET_MARK
+ SYS_GET_MARK equ  $CF    ;MLI GET_MARK
+ SYS_SET_EOF equ   $D0    ;MLI SET_EOF
+ SYS_GET_EOF equ   $D1    ;MLI GET_EOF
++SYS_GETDENTS equ  $DC    ;direct-boot pdos PD_GETDENTS (gh#33/34), NOT
++*                          std ProDOS: PRC_GETDENTS (procfile2.s)
++*                          translates the caller's fd to its ProDOS
++*                          refnum (PRC_OFT_RES, no mark acquire --
++*                          the pd fd cursor is authoritative) and
++*                          re-issues $DC through the $BF00 pdos
++*                          layer. Parm: count9, fd, buf(2), len(2,
++*                          capped 512 by the handler), flags(1:
++*                          1=NO_TYPE, 2=WITH_STAT), transferred(2).
+ 
+ * -- readdir is NOT a separate call number -- it's the standard
+ * MLI -- pattern (TRM ch. 4): OPEN the directory as a file, then
+diff --git a/src/kernel/process.s b/src/kernel/process.s
+index f3d02da..cf50757 100644
+--- a/src/kernel/process.s
++++ b/src/kernel/process.s
+@@ -363,6 +363,13 @@ PMLI_WR_PARMS
+             da    PMLI_XFER_BUF
+             da    0
+             da    0
++PMLI_GD_PARMS
++            dfb   6
++            dfb   0
++            da    PMLI_XFER_BUF
++            da    0
++            dfb   0
++            da    0
+ PML_CLS_PARMS
+             dfb   1
+             dfb   0
+diff --git a/src/kernel/procfile.s b/src/kernel/procfile.s
+index db2de23..8c19635 100644
+--- a/src/kernel/procfile.s
++++ b/src/kernel/procfile.s
+@@ -49,9 +49,12 @@ PRC_FILECALL
+             beq   :seteof
+             cmp   #SYS_ONLINE
+             beq   :online
++            cmp   #SYS_GETDENTS
++            beq   :getdents
+             lda   #ERR_P8_UNWIRE
+             jmp   PRC_FAIL_A
+ :online     jmp   PRC_ONLINE
++:getdents   jmp   PRC_GETDENTS
+ :creat      jmp   PRC_CREAT
+ :unlink     jmp   PRC_UNLINK
+ :open       jmp   PRC_OPEN
+diff --git a/src/kernel/procfile2.s b/src/kernel/procfile2.s
+index 5171d9b..dc0f1b9 100644
+--- a/src/kernel/procfile2.s
++++ b/src/kernel/procfile2.s
+@@ -119,6 +119,98 @@ PRC_FILE_READ
+             sta   PRC_PARM+MLI_TRANSHI
+             jmp   PCPO_MLIPARM
+ 
++*-- PRC_GETDENTS ($DC, gh#33/34): one PD_GETDENTS batch for an OFT_FILE
++*-- fd. Refnum via PRC_OFT_RES (no mark acquire: PRC_OFT_REF's mark
++*-- load would SET_MARK the shared refnum back to this member's OFT
++*-- slot mark on EVERY call and the pd cursor would never advance;
++*-- GET_EOF/SET_MARK use PRC_OFT_RES for the same reason). The pd
++*-- fd pos is the cursor (pdos.h: lseek SEEK_SET rewinds it via
++*-- SET_MARK; mixing legacy READ on the same fd is unsupported).
++*-- Non-OFT_FILE (tty/dev/VFS) is ERR_INVAL so the SDK reader falls
++*-- back to legacy directory blocks there. One bounce through
++*-- PMLI_XFER_BUF, len capped at 512 like every XFER chunk.
++PRC_GETDENTS
++            lda   #9
++            jsr   PCPI_CALLPARM
++            bcc   :parmsok
++            rts
++:parmsok    lda   PRC_PARM+MLI_REF
++            sta   P_FD
++            jsr   PRC_CUR_FDOBJ
++            bcc   :objok
++            rts
++:objok      cmp   #FD_DEV_BASE
++            bcc   :oftobj
++            lda   #ERR_INVAL
++            jmp   PRC_FAIL_A
++:oftobj     tax
++            lda   OFT_TYPE,x
++            cmp   #OFT_FILE
++            beq   :isfile
++            lda   #ERR_INVAL
++            jmp   PRC_FAIL_A
++:isfile     jsr   PRC_OFT_RES
++            bcc   :resident
++            rts
++:resident   sta   PMLI_GD_PARMS+MLI_REF
++            lda   PRC_PARM+MLI_BUFLO
++            sta   PRC_USER_PTR
++            lda   PRC_PARM+MLI_BUFHI
++            sta   PRC_USER_PTR+1
++            lda   PRC_PARM+MLI_REQHI
++            bne   :cap512
++            lda   PRC_PARM+MLI_REQLO
++            beq   :cap512
++            sta   PMLI_GD_PARMS+MLI_REQLO
++            stz   PMLI_GD_PARMS+MLI_REQHI
++            bra   :lenok
++:cap512     lda   #0
++            sta   PMLI_GD_PARMS+MLI_REQLO
++            lda   #2
++            sta   PMLI_GD_PARMS+MLI_REQHI
++:lenok      lda   PRC_PARM+6
++            sta   PMLI_GD_PARMS+6
++            stz   PMLI_GD_PARMS+7
++            stz   PMLI_GD_PARMS+8
++            jsr   PMLI_GD_CALL
++            beq   :gdok
++            jmp   PRC_FAIL_A
++:gdok       lda   PMLI_GD_PARMS+7
++            sta   PRC_PARM+7
++            lda   PMLI_GD_PARMS+8
++            sta   PRC_PARM+8
++            lda   PMLI_GD_PARMS+7
++            ora   PMLI_GD_PARMS+8
++            bne   :hasbytes
++            bra   :copyout
++:hasbytes   jsr   PRC_SEL_CRBNK
++            sta   P_BANK
++            lda   #BC_KIND_MAIN
++            sta   K_BC_SRCKIND
++            lda   #<PMLI_XFER_BUF
++            sta   K_BC_SRCADDR
++            lda   #>PMLI_XFER_BUF
++            jsr   BC_SRCHZ
++            lda   #BC_KIND_BANK
++            sta   K_BC_DSTKIND
++            lda   PRC_USER_PTR
++            sta   K_BC_DSTADDR
++            lda   PRC_USER_PTR+1
++            sta   K_BC_DSTADDR+1
++            lda   P_BANK
++            sta   K_BC_DSTBANK
++            lda   PMLI_GD_PARMS+7
++            sta   K_BC_LEN
++            lda   PMLI_GD_PARMS+8
++            sta   K_BC_LEN+1
++            jsr   BankCopy
++            lda   K_BC_ERR
++            beq   :copyout
++            lda   #ERR_INVAL
++            jmp   PRC_FAIL_A
++:copyout    lda   #9
++            jmp   PCPO_PARM_LEN
++
+ PRC_FILE_WR
+             stx   P_OBJ
+             jsr   PRC_OFT_REFW
+diff --git a/src/kernel/procmli.s b/src/kernel/procmli.s
+index ca15a7f..629e48c 100644
+--- a/src/kernel/procmli.s
++++ b/src/kernel/procmli.s
+@@ -137,6 +137,16 @@ PMLI_RD_CALL
+             stz   K_NOSWITCH
+             rts
+ 
++PMLI_GD_CALL
++            inc   K_NOSWITCH
++            cli
++            jsr   MLI
++            dfb   SYS_GETDENTS
++            da    PMLI_GD_PARMS
++            sei
++            stz   K_NOSWITCH
++            rts
++
+ PMLI_WR_CALL
+             lda   #4
+             jsr   KSTAT_EVTT
+-- 
+2.53.0
+

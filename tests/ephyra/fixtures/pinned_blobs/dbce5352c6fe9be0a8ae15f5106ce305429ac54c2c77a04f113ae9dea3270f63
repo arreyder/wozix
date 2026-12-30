@@ -1,0 +1,142 @@
+#!/usr/bin/env bash
+# build-rescue-image.sh -- deterministic slim maux rescue HDV (Drive 7).
+#
+#   scripts/build-rescue-image.sh [--out PATH] [--dry-run] [--blocks N]
+#
+# Reuses the existing direct-boot pipeline inputs (os/maux/build.sh patched
+# -> third_party/src/maux-patched/build/*, assembled exactly as
+# build_play_image.py assembles play.po: ProDOS kernel + MAUX.SYSTEM +
+# BYERES/KSEG/LSEG, boot blocks spliced from the carrier, all ProDOS dates
+# normalized) but stages ONLY the curated rescue toolset on a 2 MiB volume
+# instead of the full 4 MiB play roster / 32 MiB full roster.
+#
+# There is no Minix v2 filesystem in this tree (see
+# docs/architecture/maux-rescue-image.md); the guest root is maux over a
+# ProDOS volume, so --out is a ProDOS .hdv (512-byte blocks), which is the
+# same on-disk shape SmartPort/MAME consume for .po images.
+#
+# Determinism: fixed 2000-01-01 ProDOS timestamps (prodos_dates.py), fixed
+# staging order, SOURCE_DATE_EPOCH exported (default 1767225600) for any
+# helper that honours it. Two builds of the same inputs are byte-identical;
+# scripts/test-rescue-image-host.sh proves it.
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-1767225600}"
+OUT="$ROOT/build/disks/maux-rescue.hdv"
+BLOCKS=4096   # 4096 * 512 = 2 MiB
+DRYRUN=0
+while (($#)); do
+  case "$1" in
+    --out) OUT=$2; shift 2 ;;
+    --blocks) BLOCKS=$2; shift 2 ;;
+    --dry-run) DRYRUN=1; shift ;;
+    -h|--help) sed -n 2,24p "$0"; exit 0 ;;
+    *) echo "build-rescue-image: unknown arg $1" >&2; exit 2 ;;
+  esac
+done
+MAUX_PATCHED="${MAUX_PATCHED:-$ROOT/third_party/src/maux-patched}"
+PY="$MAUX_PATCHED/.deps/venv/bin/python"
+[[ -x $PY ]] || { echo "build-rescue-image: no venv python at $PY (seed third_party/src/maux-patched from a built tree, or run os/maux/build.sh patched)" >&2; exit 1; }
+export A2_RESCUE_ROOT="$ROOT" A2_RESCUE_PATCHED="$MAUX_PATCHED" A2_RESCUE_OUT="$OUT" A2_RESCUE_BLOCKS="$BLOCKS" A2_RESCUE_DRYRUN="$DRYRUN"
+"$PY" - <<'PYEOF'
+import hashlib, os, sys
+ROOT = os.environ["A2_RESCUE_ROOT"]; P = os.environ["A2_RESCUE_PATCHED"]
+OUT = os.environ["A2_RESCUE_OUT"]; BLOCKS = int(os.environ["A2_RESCUE_BLOCKS"])
+DRY = os.environ["A2_RESCUE_DRYRUN"] == "1"
+sys.path.insert(0, os.path.join(P, "scripts"))
+from a2til import prodos  # noqa: E402
+import vpath  # noqa: E402,F401  (docs/VROOT.md: virtual paths for a2til)
+import prodos_dates  # noqa: E402,F401
+
+# Brief toolset -> binaries that exist in the maux UTILS roster.
+# msh is maux's `sh` (spawned by absolute /bin/sh path at boot).
+# Absent from the tree (documented in the manifest, never fabricated):
+# fsck, stat, sync, free, spflash -- no such UTILS member at a74d8213.
+RESCUE_TOOLS = ["sh", "echo", "pwd", "cat", "ls", "cp", "rm", "mv", "mkdir",
+                "mount", "umount", "dd", "df", "ps", "kill", "bye", "uname",
+                "ed", "vi"]
+ABSENT = ["fsck", "stat", "sync", "free", "spflash"]
+EXCLUDED = ["httpd", "inetd", "cron", "a2xterm", "as", "ld", "plasma",
+            "nas", "make", "proshim", "bpatch"]
+VOL = "RESCUE"; BOOT_BYTES = 1024
+
+def hilines(*lines):
+    out = b""
+    for ln in lines:
+        out += bytes(ord(c) | 0x80 for c in ln) + b"\x8d"
+    return out
+
+ISSUE = ["maux rescue image (offline, drive 7)",
+         "root shell ready: mount umount dd df ps",
+         "no network daemons on this volume"]
+MOTD = ISSUE + ["", "tools: sh cat ls cp rm mv mkdir mount umount dd",
+                "df ps kill bye uname ed vi echo pwd",
+                "absent in tree: fsck stat sync free spflash"]
+RC = ["# /etc/rc -- rescue image: no daemons, no network startup.",
+      "# pid 1 runs this once if present, then drops to the root shell.",
+      "# Intentionally a no-op beyond this banner."]
+
+def need(path):
+    if not os.path.exists(path):
+        print(f"error: missing input {path} (run os/maux/build.sh patched)", file=sys.stderr)
+        sys.exit(1)
+    return path
+
+inputs = {
+    "carrier": need(os.path.join(P, "vendor", "prodos-basic.po")),
+    "kernel": need(os.path.join(P, "vendor", "ProDOS-2.4.bin")),
+    "system": need(os.path.join(P, "build", "MAUXPLAY.SYSTEM")),
+    "byeres": need(os.path.join(P, "build", "byeres.bin")),
+    "kseg": need(os.path.join(P, "build", "MAUXPLAY_KSEG")),
+    "lseg": need(os.path.join(P, "build", "MAUXPLAY_LSEG")),
+}
+bins = {n: need(os.path.join(P, "build", f"{n}.bin")) for n in RESCUE_TOOLS}
+for n in EXCLUDED + ABSENT:
+    p = os.path.join(P, "build", f"{n}.bin")
+    if os.path.exists(p) and n in RESCUE_TOOLS:
+        print(f"error: excluded tool staged: {n}", file=sys.stderr); sys.exit(1)
+
+print(f"[rescue] out={OUT} blocks={BLOCKS} bytes={BLOCKS*512} vol={VOL} SOURCE_DATE_EPOCH={os.environ.get('SOURCE_DATE_EPOCH')}")
+for label, path in sorted(inputs.items()):
+    print(f"[rescue] input {label}: {path} sha256={hashlib.sha256(open(path,'rb').read()).hexdigest()}")
+for n in RESCUE_TOOLS:
+    d = open(bins[n], "rb").read()
+    print(f"[rescue] tool bin/{n}: {len(d)} bytes sha256={hashlib.sha256(d).hexdigest()}")
+for n in ABSENT:
+    print(f"[rescue] absent-in-tree (not staged): {n}")
+for n in EXCLUDED:
+    print(f"[rescue] excluded: {n}")
+if DRY:
+    print("[rescue] dry-run: manifest only, no image written")
+    sys.exit(0)
+
+os.makedirs(os.path.dirname(os.path.abspath(OUT)), exist_ok=True)
+tmp = OUT + ".tmp"
+if os.path.exists(tmp): os.remove(tmp)
+prodos.create(tmp, name=VOL, blocks=BLOCKS, dir_blocks=4)
+boot = open(inputs["carrier"], "rb").read(BOOT_BYTES)
+assert len(boot) == BOOT_BYTES and boot != bytes(BOOT_BYTES), "carrier has no boot blocks"
+with open(tmp, "r+b") as f: f.write(boot)
+prodos.mount(tmp)
+root = f"/mnt/{VOL}"
+for d in ("BIN", "USR", "ETC", "TMP"):
+    prodos.mkdir(f"{root}/{d}")
+def w(path, data, ftype, aux=0x0000):
+    prodos.write(path, data, file_type=ftype, aux_type=aux, overwrite=True)
+w(f"{root}/PRODOS", open(inputs["kernel"], "rb").read(), 0xFF, 0x2000)
+w(f"{root}/MAUX.SYSTEM", open(inputs["system"], "rb").read(), 0xFF, 0x2000)
+w(f"{root}/BYERES", open(inputs["byeres"], "rb").read(), 0x06)
+w(f"{root}/KSEG", open(inputs["kseg"], "rb").read(), 0x06, 0xD400)
+w(f"{root}/LSEG", open(inputs["lseg"], "rb").read(), 0x06, 0x1300)
+issue = hilines(*ISSUE); assert len(issue) <= 255
+w(f"{root}/ETC/ISSUE", issue, 0x04)
+w(f"{root}/ETC/MOTD", hilines(*MOTD), 0x04)
+w(f"{root}/ETC/RC", hilines(*RC), 0x04)
+for n in RESCUE_TOOLS:
+    w(f"{root}/BIN/{n}", open(bins[n], "rb").read(), 0x06, 0x0800)
+prodos.unmount(VOL)
+prodos_dates.normalize_image_dates(tmp)
+os.replace(tmp, OUT)
+sha = hashlib.sha256(open(OUT, "rb").read()).hexdigest()
+print(f"[rescue] wrote {OUT} ({os.path.getsize(OUT)} bytes) sha256={sha}")
+PYEOF

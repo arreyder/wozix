@@ -1,0 +1,353 @@
+From abec2c3acf780af55babd629e030503ad15fb3af Mon Sep 17 00:00:00 2001
+From: apple2-lab <apple2-lab@wozix.invalid>
+Date: Wed, 16 Dec 2026 09:20:26 -0600
+Subject: [PATCH] A2-1294: `bye -u N` chain boot to a Slot 5 SmartPort unit
+
+The direct image's SYS_BYE was a straight jump to the glue's dv_reboot,
+so the only reboot there was the card ROM's own: unit 1. `bye -u N`
+now asks for any unit 1..8 on the boot card and the kernel hands the
+machine to that unit's boot block.
+
+- src/bin/bye.s: `bye -u N` (argv[1] exactly "-u", argv[2] one digit
+  1..8; anything else is the usage error, exit 2). The unit rides
+  PROCPARM+0, which SC_BYE does not use (+1/+2 are the path), on every
+  path (0 = no request). USAGE names the option.
+- src/kernel/byeunit.s: SYS_BYE's direct-image handler (K_BYE_VEC).
+  PRC_BYE_UNIT reads PROCPARM+0 (PCPI_CALLPARM), validates 1..8 and
+  points K_BYE_FINISH at K_BYE_CHAIN, then enters dv_reboot for the
+  ordinary quiesce/CLOSE-all/vector restore. K_BYE_FINISH is a 2-byte
+  cell in the module's data, $FFFC as the image loads it, and the glue
+  now ends dv_reboot with `jmp (K_BYE_FINISH)` instead of `jmp ($FFFC)`
+  (os/maux/direct/direct.s, A2-1294). K_BYE_CHAIN is the trampoline:
+  it re-asserts the softswitches a card-ROM boot starts from (IRQs
+  masked, D clear, main RAM, 80STORE off, ROM at $D000), reads block 0
+  of the unit into $0800 through the card's own SmartPort dispatch
+  (BI_SP_ENTRY, still at $0300; the inline JSR's operand is patched,
+  the 65C02 has no JSR (abs)), with sp_go's CXROM guard and one
+  re-issue, leaves the handoff stage 1 consumes, and enters $0801 with
+  X = slot*16. A failed read falls back to the cold start.
+- src/test/playtest.s, playtestb.s: put the module and stamp K_BYE_VEC
+  with PRC_BYE_UNIT (was DV_REBOOT).
+
+The handoff is $03E0-$03E2 (magic $42 $59 'BY' + the unit), page 3
+outside the boot-info block; os/maux/a2boot/handoff.h documents it and
+stage1.S consumes it (unit for the boot's reads, BI_UNIT for stage 2
+and the kernel's root mount, magic cleared so the next Ctrl-Reset --
+the card ROM loads unit 1 -- is a unit-1 boot). Written only after the
+read succeeded, so a failed read leaves no stale request.
+---
+ Makefile             |   1 +
+ src/bin/bye.s        |  68 ++++++++++++++++--
+ src/kernel/byeunit.s | 159 +++++++++++++++++++++++++++++++++++++++++++
+ src/test/playtest.s  |   6 ++
+ src/test/playtestb.s |   4 +-
+ 5 files changed, 230 insertions(+), 8 deletions(-)
+ create mode 100644 src/kernel/byeunit.s
+
+diff --git a/Makefile b/Makefile
+index 60e8261..3aff6d4 100644
+--- a/Makefile
++++ b/Makefile
+@@ -2004,6 +2004,7 @@ FULLIMAGE        := $(BUILD)/full.po
+ # PASS twice against a tty.s change that had never been assembled.
+ PLAYTEST_DEPS    := $(SRC)/test/playtest.s $(SRC)/test/playtestb.s \
+                     $(SRC)/kernel/procpool.s \
++                    $(SRC)/kernel/byeunit.s \
+                     $(SRC)/kernel/procnet.s \
+                     $(SRC)/kernel/prockstat.s \
+                     $(SRC)/kernel/procpoll.s \
+diff --git a/src/bin/bye.s b/src/bin/bye.s
+index 2615a89..8239645 100644
+--- a/src/bin/bye.s
++++ b/src/bin/bye.s
+@@ -87,11 +87,66 @@ BYE_PIN_HI  equ   $F9
+ 
+ START       lda   ARGC
+             cmp   #1
+-            bne   :notbare
++            bne   :args
++            stz   PROCPARM+0        ;A2-1294: no -u: the ordinary reboot
+             jmp   BARE
+-:notbare    cmp   #2
+-            beq   WITHPATH
+-            jmp   USAGE
++
++*---------------------------------------------------------------
++* A2-1294: `bye [-u N] [PATH.SYSTEM]`. argv[1] = "-u" is the
++* unit form -- exactly "-u" and one digit 1..8 as argv[2], the
++* Slot 5 SmartPort unit the kernel chain-boots (docs/BYE.md's
++* direct-boot sibling; the handoff is os/maux/a2boot/handoff.h).
++* PROCPARM+0 carries the request to SYS_BYE -- SC_BYE itself only
++* fills +1/+2 (the path), so the byte is free, and the kernel's
++* PRC_BYE_UNIT (src/kernel/byeunit.s) reads it before the clean
++* shutdown. Every other spelling -- a missing unit, a second
++* operand, a unit that is not one digit 1..8 -- is the usage
++* error (exit 2), as for every other bad operand.
++*---------------------------------------------------------------
++:args       lda   #1
++            jsr   GETARG
++            ldy   #0
++            lda   (PTR0),y
++            and   #$7F              ;argv is high-bit by convention
++            cmp   #'-'
++            bne   :path
++            iny
++            lda   (PTR0),y
++            and   #$7F
++            cmp   #'u'
++            bne   :path
++            iny
++            lda   (PTR0),y
++            and   #$7F
++            beq   UNITARG           ;"-u" exactly: a unit must follow
++:path       lda   ARGC
++            cmp   #2
++            bne   :usage
++            stz   PROCPARM+0        ;a path is not a unit
++            jmp   WITHPATH
++
++UNITARG     lda   ARGC
++            cmp   #3
++            bne   :usage
++            lda   #2
++            jsr   GETARG
++            ldy   #0
++            lda   (PTR0),y
++            and   #$7F
++            sec
++            sbc   #'1'              ;carry clear: below '1'
++            bcc   :usage
++            cmp   #8                ;'9' and above: not 1..8
++            bcs   :usage
++            clc
++            adc   #1
++            sta   PROCPARM+0
++            iny
++            lda   (PTR0),y
++            and   #$7F
++            bne   :usage            ;one digit only
++            jmp   BARE
++:usage      jmp   USAGE
+ 
+ *---------------------------------------------------------------
+ * WITHPATH -- a tenant was named: build its MLI pathname, refuse
+@@ -99,7 +154,8 @@ START       lda   ARGC
+ * overrun the launch's read window, else fall into GO with
+ * BYEPTR pointing at it.
+ *---------------------------------------------------------------
+-WITHPATH    lda   #1
++WITHPATH    stz   PROCPARM+0        ;A2-1294: a path is not a unit
++            lda   #1
+             jsr   GETARG
+             lda   #<PATHBUF
+             sta   PTR1
+@@ -477,7 +533,7 @@ LEAVEMSG    asc   "Rebooting..."
+             dfb   $8D,$00
+ BACKMSG     asc   "Welcome back."
+             dfb   $8D,$00
+-USAGEMSG    asc   "usage: bye [PATH.SYSTEM]"
++USAGEMSG    asc   "usage: bye [-u UNIT] [PATH.SYSTEM]"
+             dfb   $8D,$00
+ TYPEMSG     asc   "bye: not a .SYSTEM file (type $FF)"
+             dfb   $8D,$00
+diff --git a/src/kernel/byeunit.s b/src/kernel/byeunit.s
+new file mode 100644
+index 0000000..4ebfca8
+--- /dev/null
++++ b/src/kernel/byeunit.s
+@@ -0,0 +1,159 @@
++*---------------------------------------------------------------
++* byeunit.s -- A2-1294: `bye -u N` chain boot to a Slot 5
++* SmartPort unit.
++*
++* WHAT IT IS. `bye` (src/bin/bye.s) passes the unit it was asked
++* for in PROCPARM+0 (0 = no -u). The direct image stamps
++* K_BYE_VEC with PRC_BYE_UNIT (playtestb.s), so this module is
++* the whole SYS_BYE handler:
++*
++*   PRC_BYE_UNIT  read and validate the unit, then hand the
++*                 machine to the resident glue's dv_reboot --
++*                 the ordinary quiesce, CLOSE-every-file and
++*                 vector restore (os/maux/direct/direct.s),
++*                 whose final jump is `jmp (K_BYE_FINISH)`
++*                 instead of `jmp ($FFFC)`.
++*   K_BYE_FINISH  a 2-byte cell in this module's data: K_COLD as
++*                 the image loads it (the ordinary `jmp ($FFFC)`),
++*                 or K_BYE_CHAIN when a unit was asked for.
++*   K_BYE_CHAIN   the chain-boot trampoline: read block 0 of the
++*                 unit into $0800 through the card's own
++*                 SmartPort dispatch (BI_SP_ENTRY, still at
++*                 $0300), leave the handoff stage 1 consumes,
++*                 and enter the boot block at $0801 the way the
++*                 card ROM does.
++*
++* THE HANDOFF (os/maux/a2boot/handoff.h, $03E0-$03E2: magic
++* $42 $59 and the unit). stage 1 (os/maux/a2boot/stage1.S) reads
++* it at entry, uses the unit for every read of that boot and
++* records it in BI_UNIT -- which stage 2 and the kernel's root
++* mount already follow (os/maux/direct/direct.s's vfs_mount) --
++* then clears the magic. A Ctrl-Reset after a chain boot (the
++* card ROM always loads unit 1) is therefore a unit-1 boot. The
++* signature is written only after the read succeeded, so a
++* failed read leaves no stale request behind.
++*
++* WHY THE CALL IS THIS MODULE'S OWN. The glue's spblk driver
++* (sp_read_blk512) is the normal SmartPort caller, but dv_reboot
++* has already left the machine in the state a card-ROM boot
++* starts from: IRQs masked, D clear, main RAM, 80STORE off, ROM
++* at $D000. All that is left is the firmware's inline call
++* convention and the CXROM guard below. ZERO PAGE: the firmware
++* tramples $20-$4F and $60-$9F (A2-958); nothing here lives in
++* zero page across the call.
++*---------------------------------------------------------------
++K_BYE_UNIT   dfb   0              ;0 = the ordinary reboot, 1..8 a unit
++*-- dv_reboot's final `jmp (K_BYE_FINISH)` jumps THROUGH this cell, so
++*-- its value is a code address: K_COLD as the image loads it (the
++*-- ordinary `jmp ($FFFC)`, which cannot be spelled in the cell -- the
++*-- ROM's reset address is not known until the ROM is read), or
++*-- K_BYE_CHAIN when a unit was asked for.
++K_BYE_FINISH da    K_COLD
++
++HANDOFF      equ   $03E0          ;os/maux/a2boot/handoff.h
++HANDOFF_0    equ   $42            ;'B'
++HANDOFF_1    equ   $59            ;'Y'
++BI_SLOT      equ   $0300+10       ;the boot info block (a2boot.h)
++BI_SP_ENTRY  equ   $0300+12
++RDCXROM      equ   $C015          ;bit 7: INTCXROM selected
++SETSLOTCXROM equ   $C006          ;the card ROMs at $C100-$CFFF
++
++*---------------------------------------------------------------
++* K_COLD -- the ordinary cold start, the default K_BYE_FINISH.
++*---------------------------------------------------------------
++K_COLD       jmp   ($FFFC)
++
++*---------------------------------------------------------------
++* PRC_BYE_UNIT -- SYS_BYE's direct-image handler (K_BYE_VEC).
++* IN: the syscall frame; PROCPARM+0 = the requested unit.
++* OUT: never returns -- dv_reboot, then $FFFC or K_BYE_CHAIN.
++* A unit outside 0..8 is ERR_INVAL, returned to the caller; a
++* malformed call (PCPI_CALLPARM) exits with ERR_INVAL itself.
++*---------------------------------------------------------------
++PRC_BYE_UNIT
++             lda   #1
++             jsr   PCPI_CALLPARM   ;PROCPARM+0 -> PRC_PARM+0
++             lda   PRC_PARM
++             beq   :plain
++             cmp   #9
++             bcs   :bad
++             sta   K_BYE_UNIT
++             lda   #<K_BYE_CHAIN
++             sta   K_BYE_FINISH
++             lda   #>K_BYE_CHAIN
++             sta   K_BYE_FINISH+1
++:plain       jmp   DV_REBOOT
++:bad         lda   #ERR_INVAL
++             jmp   PRC_FAIL_A
++
++*---------------------------------------------------------------
++* K_BYE_CHAIN -- the chain-boot trampoline, entered from
++* dv_reboot's final `jmp (K_BYE_FINISH)`. Re-asserts the
++* softswitches (the state a card-ROM boot starts from), reads
++* block 0 of K_BYE_UNIT into $0800, leaves the handoff and
++* enters $0801 with X = slot*16, as the card ROM's own boot
++* does. A read that fails falls back to the cold start.
++*---------------------------------------------------------------
++K_BYE_CHAIN
++             sei
++             cld
++             stz   BANKSEL          ;RamWorks bank 0
++             stz   $C008            ;ALTZP main
++             stz   $C002            ;RAMRD main
++             stz   $C004            ;RAMWRT main
++             stz   $C000            ;80STORE off
++             bit   $C082            ;ROM at $D000
++*-- the parameter list: count 3, unit, buffer $0800, block 0
++             lda   K_BYE_UNIT
++             sta   :plist+1
++             lda   #<$0800
++             sta   :plist+2
++             lda   #>$0800
++             sta   :plist+3
++             stz   :plist+4
++             stz   :plist+5
++             stz   :plist+6
++*-- the dispatch stage 1 recorded; the inline JSR's operand is
++*-- patched below (the 65C02 has no JSR (abs))
++             lda   BI_SP_ENTRY
++             sta   :stub+1
++             lda   BI_SP_ENTRY+1
++             sta   :stub+2
++*-- the card's ROM is at $C500+ only while the slot CX ROM is
++*-- shown; if INTCXROM is on, switch to it (sp_go's own guard)
++             lda   #0
++             bit   RDCXROM
++             bpl   :cxok
++             sta   SETSLOTCXROM
++:cxok        jsr   :stub
++             bcc   :read
++             jsr   :stub            ;one re-issue: block reads are
++             bcs   :plain           ;idempotent (sp_go's own rule)
++:read
++*-- the read stands: leave the handoff and enter the boot block
++             lda   K_BYE_UNIT
++             sta   HANDOFF+2
++             lda   #HANDOFF_0
++             sta   HANDOFF
++             lda   #HANDOFF_1
++             sta   HANDOFF+1
++             lda   BI_SLOT
++             asl   a
++             asl   a
++             asl   a
++             asl   a
++             tax
++             jmp   $0801
++:plain       jmp   ($FFFC)
++
++*-- the firmware call: the inline command and parameter pointer
++*-- are what the SmartPort dispatch reads off the stack. The
++*-- first instruction's operand is patched from BI_SP_ENTRY.
++:stub        jsr   $FFFF
++             dfb   1                ;ReadBlock
++             da    :plist
++             rts
++:plist       dfb   3                ;parameter count
++             dfb   0                ;unit
++             da    $0800            ;buffer
++             dfb   0,0,0            ;block
+diff --git a/src/test/playtest.s b/src/test/playtest.s
+index c95fb7e..8bd0d62 100644
+--- a/src/test/playtest.s
++++ b/src/test/playtest.s
+@@ -85,6 +85,12 @@ K_IRQ_HOOK  ds    2
+             put   ../kernel/procpoll.s
+             put   ../kernel/procfile2.s
+             put   ../kernel/procfile3.s
++* -- A2-1294: SYS_BYE's direct-image handler and the `bye -u N`
++* -- chain-boot trampoline. The direct build used to have no
++* -- bye kernel code at all (A2-1081 wired K_BYE_VEC straight to
++* -- DV_REBOOT); this module is the unit-aware front half and the
++* -- glue's dv_reboot is the clean-shutdown back half.
++            put   ../kernel/byeunit.s
+             put   ../kernel/procfile5.s
+ * -- vroot.s sits HERE, where every stub manifest puts it
+ * -- (after procdevs.s, which follows procfile5.s): LIBK's
+diff --git a/src/test/playtestb.s b/src/test/playtestb.s
+index 66ce35c..bc6d568 100644
+--- a/src/test/playtestb.s
++++ b/src/test/playtestb.s
+@@ -215,9 +215,9 @@ ENTRY       sei
+ * -- INLINED 2026-09-27 (coordinator review, budget trim):
+ * -- PRC_BYE_INIT had exactly one caller (here); a `jsr`+`rts`
+ * -- round a 4-line body was pure overhead.
+-            lda   #<DV_REBOOT           ;direct boot: no ProDOS
++            lda   #<PRC_BYE_UNIT        ;A2-1294: `bye -u N`
+             sta   K_BYE_VEC
+-            lda   #>DV_REBOOT
++            lda   #>PRC_BYE_UNIT
+             sta   K_BYE_VEC+1
+ * -- N80 knob: must land BEFORE PRC_INIT, whose TTY_INIT reads
+ * -- TTY_BKND_REQ exactly once.
+-- 
+2.53.0
+

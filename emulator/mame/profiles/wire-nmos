@@ -1,0 +1,8 @@
+# Stock IIe with deterministic SSC output to the run directory.
+-sl2 ""
+-sl3 ssc
+-sl3:ssc:rs232 null_modem
+-bitb @OUT@/serial.txt
+-sl4 ""
+-sl6 ""
+-sl7 ""

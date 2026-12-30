@@ -1,0 +1,318 @@
+/* uovverify -- UOV post-quantum signature verification (A2-1666/1668/1671/1672).
+ *
+ * usage: uovverify [--no-offload|--software] [--hash sha256|shake256|auto]
+ *          <pubkey.uovpub> <sig.uovsig> <file>
+ *        uovverify [--no-offload] <pubkey.uovpub> <sig.uovsig> --digest HEX
+ *
+ * File formats (compact byte strings):
+ *   .uovpub  2 header bytes (v, o) followed by the UOV public key
+ *            (exactly uov_pk_len bytes; profile v=12, o=8 -> 1848 B)
+ *   .uovsig  signature bytes (exactly n = v+o)
+ *   target   the signed file (any size, streamed through the hasher)
+ *            or --digest HEX with exactly 2*o hex digits (any o the
+ *            stream limits allow). File digest contract (shared
+ *            with the host uov-sign tool, uov_hash_file): AUTO
+ *            (default) uses SHA-256(file)[0..o) for o <= 32 and
+ *            SHAKE256(file, o) for o > 32 — so full NIST UOV-Ip
+ *            (o = 44) target files verify without --digest.
+ *            --hash sha256|shake256 forces one; sha256 with o > 32
+ *            is an error. SHAKE256 hashing offloads to the WPU
+ *            (ops 13/14/15) when the slot is present; absent
+ *            device, --software/--no-offload, or
+ *            WOZIX_NO_OFFLOAD=1/WOZIX_OFFLOAD=0 fall back to the
+ *            identical 65C02 software SHAKE256 (A2-1672).
+ *
+ * Keys up to 2048 B use the single-shot WPU path (ops 8/9). Larger
+ * keys stream provably chunk-by-chunk through the WPU (ops
+ * 10/11/12, A2-1668) reading the .uovpub file in 1024 B blocks, so
+ * >2KiB and NIST-scale parameter sets need no key buffer in RAM;
+ * they require the offload device (software fallback would need
+ * the whole key resident). Verification runs through the WPU
+ * window when capability proves present (maux_wpu_available) and
+ * offload is not disabled (--no-offload, WOZIX_NO_OFFLOAD=1,
+ * WOZIX_OFFLOAD=0); otherwise the identical 65C02 software verify
+ * runs for single-shot-sized keys. A present device reporting
+ * reject/malformed is terminal, never masked.
+ * Exit: 0 valid ("OK"), 1 invalid signature, 2 usage/IO/format.
+ * Buffers are static (16-bit stack discipline); no heap. */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "wpu_uov_client.h"
+#include "uov_verify.h"
+#include "uov_stream.h"
+#include "uov_hash.h"
+
+#ifndef UOVVERIFY_HOST_TEST
+#include <wpu.h>
+#endif
+
+#define UOVVERIFY_SINGLE_MAX 2048u
+
+static uint8_t pub_buf[2 + 2048];
+static uint8_t sig_buf[128];
+static uint8_t dig_buf[64];
+static uint8_t chunk_buf[1024];
+
+static int fb_sw(uint8_t v, uint8_t o, const uint8_t *pk, uint16_t pkl,
+                 const uint8_t *sg, uint16_t sgl, const uint8_t *dg, uint16_t dgl)
+{
+    uov_params_t p;
+    p.v = v; p.o = o;
+    return uov_verify(&p, pk, pkl, sg, sgl, dg, dgl);
+}
+
+static void usage(FILE *f)
+{
+    fprintf(f, "usage: uovverify [--no-offload|--software] [--hash sha256|shake256|auto] <pub.uovpub> <sig.uovsig> <file>\n"
+               "       uovverify [--no-offload] <pub.uovpub> <sig.uovsig> --digest HEX\n");
+}
+
+/* Read a whole file into buf (cap bytes). Returns byte count, or -1
+ * on open/read error, or -2 if the file exceeds cap bytes. */
+static int read_file(const char *path, uint8_t *buf, unsigned cap)
+{
+    FILE *f = fopen(path, "rb");
+    unsigned got = 0;
+    if (!f) return -1;
+    for (;;) {
+        size_t n;
+        if (got == cap) {
+            int c = fgetc(f);
+            fclose(f);
+            return c == EOF ? (int)got : -2;
+        }
+        n = fread(buf + got, 1, cap - got, f);
+        if (n == 0) {
+            if (ferror(f)) { fclose(f); return -1; }
+            break;
+        }
+        got += (unsigned)n;
+    }
+    fclose(f);
+    return (int)got;
+}
+
+static int hexval(int c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static int report_status(int st)
+{
+    if (st == WPU_UOV_OK) {
+        printf("OK\n");
+        return 0;
+    }
+    if (st == WPU_UOV_REJECT) {
+        fprintf(stderr, "uovverify: INVALID signature\n");
+        return 1;
+    }
+    fprintf(stderr, "uovverify: verification error %d\n", st);
+    return 2;
+}
+
+int uovverify_main(int argc, char **argv, const wpu_uov_transport_t *tp)
+{
+    const char *pos[3];
+    unsigned npos = 0, i;
+    int no_offload = 0, use_digest = 0, hash_kind = UOV_HASH_AUTO;
+    const char *digest_hex = NULL;
+    FILE *pf;
+    uint8_t hdr[2];
+    unsigned v, o, n;
+    uint32_t pk_len;
+    long fsz;
+    int got, st;
+
+    for (i = 1; i < (unsigned)argc; ++i) {
+        if (!strcmp(argv[i], "--no-offload") || !strcmp(argv[i], "--software")) {
+            no_offload = 1;
+        } else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
+            usage(stdout);
+            return 0;
+        } else if (!strcmp(argv[i], "--hash")) {
+            if (i + 1 >= (unsigned)argc) { usage(stderr); return 2; }
+            hash_kind = uov_hash_parse(argv[++i]);
+            if (hash_kind < 0) {
+                fprintf(stderr, "uovverify: --hash needs sha256|shake256|auto\n");
+                return 2;
+            }
+        } else if (!strncmp(argv[i], "--hash=", 7)) {
+            hash_kind = uov_hash_parse(argv[i] + 7);
+            if (hash_kind < 0) {
+                fprintf(stderr, "uovverify: --hash needs sha256|shake256|auto\n");
+                return 2;
+            }
+        } else if (!strcmp(argv[i], "--digest")) {
+            if (use_digest || i + 1 >= (unsigned)argc) { usage(stderr); return 2; }
+            use_digest = 1;
+            digest_hex = argv[++i];
+        } else if (argv[i][0] == '-' && argv[i][1]) {
+            fprintf(stderr, "uovverify: unknown option %s\n", argv[i]);
+            usage(stderr);
+            return 2;
+        } else {
+            if (npos >= 3) { usage(stderr); return 2; }
+            pos[npos++] = argv[i];
+        }
+    }
+    if (use_digest ? npos != 2 : npos != 3) { usage(stderr); return 2; }
+
+    pf = fopen(pos[0], "rb");
+    if (!pf) {
+        fprintf(stderr, "uovverify: cannot read %s\n", pos[0]);
+        return 2;
+    }
+    if (fread(hdr, 1, 2, pf) != 2) {
+        fprintf(stderr, "uovverify: %s: truncated pubkey header\n", pos[0]);
+        fclose(pf);
+        return 2;
+    }
+    v = hdr[0]; o = hdr[1]; n = v + o;
+    pk_len = uov_stream_pk_len(v, o);
+    if (!pk_len) {
+        fprintf(stderr, "uovverify: %s: unsupported parameters v=%u o=%u\n",
+                pos[0], v, o);
+        fclose(pf);
+        return 2;
+    }
+    if (fseek(pf, 0, SEEK_END) != 0 || (fsz = ftell(pf)) < 0 ||
+        (uint32_t)fsz != pk_len + 2) {
+        fprintf(stderr, "uovverify: %s: bad pubkey size (want %u)\n",
+                pos[0], (unsigned)(pk_len + 2));
+        fclose(pf);
+        return 2;
+    }
+
+    got = read_file(pos[1], sig_buf, sizeof sig_buf);
+    if (got < 0) {
+        fprintf(stderr, "uovverify: cannot read %s\n", pos[1]);
+        fclose(pf);
+        return 2;
+    }
+    if ((unsigned)got != n) {
+        fprintf(stderr, "uovverify: %s: bad signature size %d (want %u)\n",
+                pos[1], got, n);
+        fclose(pf);
+        return 2;
+    }
+
+    if (use_digest) {
+        unsigned k;
+        if (strlen(digest_hex) != 2u * o) {
+            fprintf(stderr, "uovverify: --digest needs %u hex digits\n", 2u * o);
+            fclose(pf);
+            return 2;
+        }
+        for (k = 0; k < o; ++k) {
+            int hi = hexval(digest_hex[2 * k]);
+            int lo = hexval(digest_hex[2 * k + 1]);
+            if (hi < 0 || lo < 0) {
+                fprintf(stderr, "uovverify: --digest not hex\n");
+                fclose(pf);
+                return 2;
+            }
+            dig_buf[k] = (uint8_t)((hi << 4) | lo);
+        }
+    } else {
+        FILE *tf = fopen(pos[2], "rb");
+        int hrc;
+        if (!tf) {
+            fprintf(stderr, "uovverify: cannot read %s\n", pos[2]);
+            fclose(pf);
+            return 2;
+        }
+        hrc = uov_hash_file_tp(tf, o, hash_kind, dig_buf, no_offload ? NULL : tp);
+        fclose(tf);
+        if (hrc != 0) {
+            fprintf(stderr, "uovverify: digest failed (%s)\n",
+                    hrc == -2 ? "cannot read target" : "bad hash/o combination");
+            fclose(pf);
+            return 2;
+        }
+    }
+
+    if (pk_len <= UOVVERIFY_SINGLE_MAX) {
+        uov_params_t p;
+        if (fseek(pf, 0, SEEK_SET) != 0 ||
+            fread(pub_buf, 1, pk_len + 2, pf) != pk_len + 2) {
+            fprintf(stderr, "uovverify: cannot read %s\n", pos[0]);
+            fclose(pf);
+            return 2;
+        }
+        fclose(pf);
+        p.v = (uint8_t)v; p.o = (uint8_t)o;
+        (void)p;
+        if (no_offload)
+            st = wpu_uov_mmio_verify(NULL, fb_sw, (uint8_t)v, (uint8_t)o,
+                                     pub_buf + 2, (uint16_t)pk_len,
+                                     sig_buf, (uint16_t)n, dig_buf, (uint16_t)o);
+        else
+            st = wpu_uov_mmio_verify(tp, fb_sw, (uint8_t)v, (uint8_t)o,
+                                     pub_buf + 2, (uint16_t)pk_len,
+                                     sig_buf, (uint16_t)n, dig_buf, (uint16_t)o);
+        return report_status(st);
+    }
+
+    /* streaming path: requires the device */
+    if (no_offload || !tp) {
+        fprintf(stderr, "uovverify: %s: key exceeds single-shot staging; WPU offload required\n",
+                pos[0]);
+        fclose(pf);
+        return 2;
+    }
+    {
+        wpu_uov_stream_client_t cs;
+        uint32_t fed = 0;
+        st = wpu_uov_stream_client_begin(&cs, tp, (uint8_t)v, (uint8_t)o, pk_len,
+                                         sig_buf, (uint16_t)n, dig_buf, (uint16_t)o);
+        if (st != WPU_UOV_OK) {
+            fprintf(stderr, "uovverify: stream begin failed %d\n", st);
+            fclose(pf);
+            return 2;
+        }
+        if (fseek(pf, 2, SEEK_SET) != 0) {
+            fprintf(stderr, "uovverify: cannot seek %s\n", pos[0]);
+            fclose(pf);
+            return 2;
+        }
+        while (fed < pk_len) {
+            uint32_t want = pk_len - fed > sizeof chunk_buf ? (uint32_t)sizeof chunk_buf
+                                                             : pk_len - fed;
+            size_t r = fread(chunk_buf, 1, want, pf);
+            if (r != want) {
+                fprintf(stderr, "uovverify: cannot read %s\n", pos[0]);
+                fclose(pf);
+                return 2;
+            }
+            st = wpu_uov_stream_client_chunk(&cs, chunk_buf, want);
+            if (st != WPU_UOV_OK) {
+                fprintf(stderr, "uovverify: stream chunk failed %d\n", st);
+                fclose(pf);
+                return 2;
+            }
+            fed += want;
+        }
+        fclose(pf);
+        return report_status(wpu_uov_stream_client_finish(&cs));
+    }
+}
+
+#ifndef UOVVERIFY_HOST_TEST
+int main(int argc, char **argv)
+{
+    wpu_uov_transport_t tp;
+    const wpu_uov_transport_t *use = NULL;
+    void *base = wpu_mmio_base();
+    if (maux_offload_enabled() && maux_wpu_available() && base) {
+        wpu_uov_client_init_window(&tp, (volatile uint8_t *)base);
+        use = &tp;
+    }
+    return uovverify_main(argc, argv, use);
+}
+#endif

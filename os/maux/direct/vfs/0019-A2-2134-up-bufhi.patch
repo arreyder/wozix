@@ -1,0 +1,26 @@
+A2-2134: the SmartPort upcall can read a block into the loader buffer.
+up_args takes the high byte of its buffer from an exported operand
+(up_bufhi); the VFS bank points it at PMLI_XFER_BUF ($B800) for one
+uncached block of a loader read and back at SP_BOUNCE ($0800).  Byte-neutral.
+
+--- a/os/maux/vfs/vfsp1_asm.s	2026-12-19 18:49:52.478892328 -0600
++++ b/os/maux/vfs/vfsp1_asm.s	2026-12-19 18:49:52.538743775 -0600
+@@ -11,7 +11,7 @@
+         .include "vfsp1.inc"
+         .include "spblk.inc"
+ 
+-        .export vfs_call, vfs_p1_install, up_sp_read, up_sp_write
++        .export vfs_call, vfs_p1_install, up_sp_read, up_sp_write, up_bufhi
+         .export vfs_cur_bank, sp_vfs_unit, p1_vtab_src
+ 
+ RWBANK     = $C073
+@@ -138,7 +138,8 @@
+         sta sp_blk+2
+         lda #<SP_BOUNCE
+         sta sp_buf
+-        lda #>SP_BOUNCE
++up_bufhi = * + 1                ; A2-2134: the VFS bank points it at the
++        lda #>SP_BOUNCE         ; loader's XFER_BUF for one block read
+         sta sp_buf+1
+         lda sp_vfs_unit
+         rts

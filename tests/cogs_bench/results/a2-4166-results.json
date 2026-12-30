@@ -1,0 +1,2185 @@
+{
+  "schema": "a2-cogs-bench-v2",
+  "task": "A2-4166",
+  "issue": "gh#76",
+  "payload_bytes": 4096,
+  "chunk_bytes": 128,
+  "trials": 5,
+  "host": {
+    "schema": "a2-cogs-bench-host-v1",
+    "task": "A2-4166",
+    "trials": 5,
+    "payload_bytes": 4096,
+    "chunk_bytes": 128,
+    "scenarios": [
+      {
+        "name": "no_load_control",
+        "fault_kind": "none",
+        "no_transfer": true,
+        "variants": {
+          "sync": {
+            "variant": "sync",
+            "trials": 5,
+            "functional_pass": true,
+            "deterministic": true,
+            "outcome": "no_transfer",
+            "terminal": "none",
+            "expected_bytes": 0,
+            "received_bytes": 0,
+            "byte_exact": true,
+            "partial_prefix_exact": true,
+            "attempts": 0,
+            "retries": 0,
+            "sim_ticks": 24,
+            "sim_seconds": 0.4,
+            "transfer_end_tick": 0,
+            "throughput_bytes_per_sec": 0.0,
+            "bus_bytes": {
+              "cogs_tx": 0,
+              "cogs_rx": 0,
+              "control_rx": 32,
+              "control_tx": 32,
+              "total": 64
+            },
+            "interactive": {
+              "commands_per_trial": 8,
+              "sample_count": 40,
+              "p50_ticks": 1,
+              "p95_ticks": 1,
+              "max_ticks": 1,
+              "p50_ms": 16.667,
+              "p95_ms": 16.667,
+              "max_ms": 16.667,
+              "served_during_transfer_total": 0,
+              "commands_before_transfer_end_total": 0,
+              "blocks_interactive": false,
+              "fairness_ok": true
+            },
+            "fault": {
+              "kind": "none",
+              "onset_tick": 0,
+              "recovered_tick": 0,
+              "recovery_ticks": 0,
+              "bound_ticks": 20,
+              "recovered_within_bound": true
+            },
+            "leaks": {
+              "protocol_errors": 0,
+              "lease_held": false,
+              "lease_acquires": 0,
+              "lease_releases": 0,
+              "ctrl_fd_open": false,
+              "fd_opens": 1,
+              "fd_closes": 1,
+              "fd_leaks": 0,
+              "heap_allocations": 0,
+              "heap_frees": 0,
+              "heap_outstanding": 0
+            },
+            "partial_io": {
+              "request_partial_tx_calls": 0,
+              "control_partial_read_calls": 0,
+              "control_partial_write_calls": 0,
+              "backpressure_events": 0,
+              "cogs_stalls": 0,
+              "data_events": 0
+            },
+            "idle": {
+              "sleeps": 23,
+              "advances": 23,
+              "cogs_polls": 0
+            }
+          },
+          "event_loop": {
+            "variant": "event_loop",
+            "trials": 5,
+            "functional_pass": true,
+            "deterministic": true,
+            "outcome": "no_transfer",
+            "terminal": "none",
+            "expected_bytes": 0,
+            "received_bytes": 0,
+            "byte_exact": true,
+            "partial_prefix_exact": true,
+            "attempts": 0,
+            "retries": 0,
+            "sim_ticks": 24,
+            "sim_seconds": 0.4,
+            "transfer_end_tick": 0,
+            "throughput_bytes_per_sec": 0.0,
+            "bus_bytes": {
+              "cogs_tx": 0,
+              "cogs_rx": 0,
+              "control_rx": 32,
+              "control_tx": 32,
+              "total": 64
+            },
+            "interactive": {
+              "commands_per_trial": 8,
+              "sample_count": 40,
+              "p50_ticks": 1,
+              "p95_ticks": 1,
+              "max_ticks": 1,
+              "p50_ms": 16.667,
+              "p95_ms": 16.667,
+              "max_ms": 16.667,
+              "served_during_transfer_total": 0,
+              "commands_before_transfer_end_total": 0,
+              "blocks_interactive": false,
+              "fairness_ok": true
+            },
+            "fault": {
+              "kind": "none",
+              "onset_tick": 0,
+              "recovered_tick": 0,
+              "recovery_ticks": 0,
+              "bound_ticks": 20,
+              "recovered_within_bound": true
+            },
+            "leaks": {
+              "protocol_errors": 0,
+              "lease_held": false,
+              "lease_acquires": 0,
+              "lease_releases": 0,
+              "ctrl_fd_open": false,
+              "fd_opens": 1,
+              "fd_closes": 1,
+              "fd_leaks": 0,
+              "heap_allocations": 0,
+              "heap_frees": 0,
+              "heap_outstanding": 0
+            },
+            "partial_io": {
+              "request_partial_tx_calls": 0,
+              "control_partial_read_calls": 0,
+              "control_partial_write_calls": 0,
+              "backpressure_events": 0,
+              "cogs_stalls": 0,
+              "data_events": 0
+            },
+            "idle": {
+              "sleeps": 23,
+              "advances": 23,
+              "cogs_polls": 0
+            }
+          },
+          "fiber": {
+            "variant": "fiber",
+            "trials": 5,
+            "functional_pass": true,
+            "deterministic": true,
+            "outcome": "no_transfer",
+            "terminal": "none",
+            "expected_bytes": 0,
+            "received_bytes": 0,
+            "byte_exact": true,
+            "partial_prefix_exact": true,
+            "attempts": 0,
+            "retries": 0,
+            "sim_ticks": 25,
+            "sim_seconds": 0.416667,
+            "transfer_end_tick": 0,
+            "throughput_bytes_per_sec": 0.0,
+            "bus_bytes": {
+              "cogs_tx": 0,
+              "cogs_rx": 0,
+              "control_rx": 32,
+              "control_tx": 32,
+              "total": 64
+            },
+            "interactive": {
+              "commands_per_trial": 8,
+              "sample_count": 40,
+              "p50_ticks": 1,
+              "p95_ticks": 1,
+              "max_ticks": 1,
+              "p50_ms": 16.667,
+              "p95_ms": 16.667,
+              "max_ms": 16.667,
+              "served_during_transfer_total": 0,
+              "commands_before_transfer_end_total": 0,
+              "blocks_interactive": false,
+              "fairness_ok": true
+            },
+            "fault": {
+              "kind": "none",
+              "onset_tick": 0,
+              "recovered_tick": 0,
+              "recovery_ticks": 0,
+              "bound_ticks": 20,
+              "recovered_within_bound": true
+            },
+            "leaks": {
+              "protocol_errors": 0,
+              "lease_held": false,
+              "lease_acquires": 0,
+              "lease_releases": 0,
+              "ctrl_fd_open": false,
+              "fd_opens": 1,
+              "fd_closes": 1,
+              "fd_leaks": 0,
+              "heap_allocations": 2,
+              "heap_frees": 2,
+              "heap_outstanding": 0
+            },
+            "partial_io": {
+              "request_partial_tx_calls": 0,
+              "control_partial_read_calls": 0,
+              "control_partial_write_calls": 0,
+              "backpressure_events": 0,
+              "cogs_stalls": 0,
+              "data_events": 0
+            },
+            "idle": {
+              "sleeps": 25,
+              "advances": 25,
+              "cogs_polls": 0
+            }
+          }
+        }
+      },
+      {
+        "name": "single_transfer_baseline",
+        "fault_kind": "none",
+        "no_transfer": false,
+        "variants": {
+          "sync": {
+            "variant": "sync",
+            "trials": 5,
+            "functional_pass": true,
+            "deterministic": true,
+            "outcome": "ok",
+            "terminal": "ok",
+            "expected_bytes": 4096,
+            "received_bytes": 4096,
+            "byte_exact": true,
+            "partial_prefix_exact": true,
+            "attempts": 1,
+            "retries": 0,
+            "sim_ticks": 34,
+            "sim_seconds": 0.566667,
+            "transfer_end_tick": 34,
+            "throughput_bytes_per_sec": 7228.235294,
+            "bus_bytes": {
+              "cogs_tx": 11,
+              "cogs_rx": 4234,
+              "control_rx": 0,
+              "control_tx": 0,
+              "total": 4245
+            },
+            "interactive": {
+              "commands_per_trial": 0,
+              "sample_count": 0,
+              "p50_ticks": null,
+              "p95_ticks": null,
+              "max_ticks": null,
+              "p50_ms": null,
+              "p95_ms": null,
+              "max_ms": null,
+              "served_during_transfer_total": 0,
+              "commands_before_transfer_end_total": 0,
+              "blocks_interactive": false,
+              "fairness_ok": true
+            },
+            "fault": {
+              "kind": "none",
+              "onset_tick": 0,
+              "recovered_tick": 34,
+              "recovery_ticks": 0,
+              "bound_ticks": 40,
+              "recovered_within_bound": true
+            },
+            "leaks": {
+              "protocol_errors": 0,
+              "lease_held": false,
+              "lease_acquires": 1,
+              "lease_releases": 1,
+              "ctrl_fd_open": false,
+              "fd_opens": 1,
+              "fd_closes": 1,
+              "fd_leaks": 0,
+              "heap_allocations": 0,
+              "heap_frees": 0,
+              "heap_outstanding": 0
+            },
+            "partial_io": {
+              "request_partial_tx_calls": 0,
+              "control_partial_read_calls": 0,
+              "control_partial_write_calls": 0,
+              "backpressure_events": 0,
+              "cogs_stalls": 0,
+              "data_events": 32
+            },
+            "idle": {
+              "sleeps": 34,
+              "advances": 34,
+              "cogs_polls": 35
+            }
+          },
+          "event_loop": {
+            "variant": "event_loop",
+            "trials": 5,
+            "functional_pass": true,
+            "deterministic": true,
+            "outcome": "ok",
+            "terminal": "ok",
+            "expected_bytes": 4096,
+            "received_bytes": 4096,
+            "byte_exact": true,
+            "partial_prefix_exact": true,
+            "attempts": 1,
+            "retries": 0,
+            "sim_ticks": 34,
+            "sim_seconds": 0.566667,
+            "transfer_end_tick": 34,
+            "throughput_bytes_per_sec": 7228.235294,
+            "bus_bytes": {
+              "cogs_tx": 11,
+              "cogs_rx": 4234,
+              "control_rx": 0,
+              "control_tx": 0,
+              "total": 4245
+            },
+            "interactive": {
+              "commands_per_trial": 0,
+              "sample_count": 0,
+              "p50_ticks": null,
+              "p95_ticks": null,
+              "max_ticks": null,
+              "p50_ms": null,
+              "p95_ms": null,
+              "max_ms": null,
+              "served_during_transfer_total": 0,
+              "commands_before_transfer_end_total": 0,
+              "blocks_interactive": false,
+              "fairness_ok": true
+            },
+            "fault": {
+              "kind": "none",
+              "onset_tick": 0,
+              "recovered_tick": 34,
+              "recovery_ticks": 0,
+              "bound_ticks": 40,
+              "recovered_within_bound": true
+            },
+            "leaks": {
+              "protocol_errors": 0,
+              "lease_held": false,
+              "lease_acquires": 1,
+              "lease_releases": 1,
+              "ctrl_fd_open": false,
+              "fd_opens": 1,
+              "fd_closes": 1,
+              "fd_leaks": 0,
+              "heap_allocations": 0,
+              "heap_frees": 0,
+              "heap_outstanding": 0
+            },
+            "partial_io": {
+              "request_partial_tx_calls": 0,
+              "control_partial_read_calls": 0,
+              "control_partial_write_calls": 0,
+              "backpressure_events": 0,
+              "cogs_stalls": 0,
+              "data_events": 32
+            },
+            "idle": {
+              "sleeps": 34,
+              "advances": 34,
+              "cogs_polls": 67
+            }
+          },
+          "fiber": {
+            "variant": "fiber",
+            "trials": 5,
+            "functional_pass": true,
+            "deterministic": true,
+            "outcome": "ok",
+            "terminal": "ok",
+            "expected_bytes": 4096,
+            "received_bytes": 4096,
+            "byte_exact": true,
+            "partial_prefix_exact": true,
+            "attempts": 1,
+            "retries": 0,
+            "sim_ticks": 34,
+            "sim_seconds": 0.566667,
+            "transfer_end_tick": 34,
+            "throughput_bytes_per_sec": 7228.235294,
+            "bus_bytes": {
+              "cogs_tx": 11,
+              "cogs_rx": 4234,
+              "control_rx": 0,
+              "control_tx": 0,
+              "total": 4245
+            },
+            "interactive": {
+              "commands_per_trial": 0,
+              "sample_count": 0,
+              "p50_ticks": null,
+              "p95_ticks": null,
+              "max_ticks": null,
+              "p50_ms": null,
+              "p95_ms": null,
+              "max_ms": null,
+              "served_during_transfer_total": 0,
+              "commands_before_transfer_end_total": 0,
+              "blocks_interactive": false,
+              "fairness_ok": true
+            },
+            "fault": {
+              "kind": "none",
+              "onset_tick": 0,
+              "recovered_tick": 34,
+              "recovery_ticks": 0,
+              "bound_ticks": 40,
+              "recovered_within_bound": true
+            },
+            "leaks": {
+              "protocol_errors": 0,
+              "lease_held": false,
+              "lease_acquires": 1,
+              "lease_releases": 1,
+              "ctrl_fd_open": false,
+              "fd_opens": 1,
+              "fd_closes": 1,
+              "fd_leaks": 0,
+              "heap_allocations": 2,
+              "heap_frees": 2,
+              "heap_outstanding": 0
+            },
+            "partial_io": {
+              "request_partial_tx_calls": 0,
+              "control_partial_read_calls": 0,
+              "control_partial_write_calls": 0,
+              "backpressure_events": 0,
+              "cogs_stalls": 0,
+              "data_events": 32
+            },
+            "idle": {
+              "sleeps": 34,
+              "advances": 34,
+              "cogs_polls": 35
+            }
+          }
+        }
+      },
+      {
+        "name": "slow_peer",
+        "fault_kind": "none",
+        "no_transfer": false,
+        "variants": {
+          "sync": {
+            "variant": "sync",
+            "trials": 5,
+            "functional_pass": true,
+            "deterministic": true,
+            "outcome": "ok",
+            "terminal": "ok",
+            "expected_bytes": 4096,
+            "received_bytes": 4096,
+            "byte_exact": true,
+            "partial_prefix_exact": true,
+            "attempts": 1,
+            "retries": 0,
+            "sim_ticks": 132,
+            "sim_seconds": 2.2,
+            "transfer_end_tick": 130,
+            "throughput_bytes_per_sec": 1890.461538,
+            "bus_bytes": {
+              "cogs_tx": 11,
+              "cogs_rx": 4234,
+              "control_rx": 40,
+              "control_tx": 40,
+              "total": 4325
+            },
+            "interactive": {
+              "commands_per_trial": 10,
+              "sample_count": 50,
+              "p50_ticks": 67,
+              "p95_ticks": 127,
+              "max_ticks": 127,
+              "p50_ms": 1116.667,
+              "p95_ms": 2116.667,
+              "max_ms": 2116.667,
+              "served_during_transfer_total": 0,
+              "commands_before_transfer_end_total": 50,
+              "blocks_interactive": true,
+              "fairness_ok": true
+            },
+            "fault": {
+              "kind": "none",
+              "onset_tick": 0,
+              "recovered_tick": 130,
+              "recovery_ticks": 0,
+              "bound_ticks": 80,
+              "recovered_within_bound": true
+            },
+            "leaks": {
+              "protocol_errors": 0,
+              "lease_held": false,
+              "lease_acquires": 1,
+              "lease_releases": 1,
+              "ctrl_fd_open": false,
+              "fd_opens": 1,
+              "fd_closes": 1,
+              "fd_leaks": 0,
+              "heap_allocations": 0,
+              "heap_frees": 0,
+              "heap_outstanding": 0
+            },
+            "partial_io": {
+              "request_partial_tx_calls": 0,
+              "control_partial_read_calls": 1,
+              "control_partial_write_calls": 0,
+              "backpressure_events": 0,
+              "cogs_stalls": 0,
+              "data_events": 32
+            },
+            "idle": {
+              "sleeps": 36,
+              "advances": 36,
+              "cogs_polls": 35
+            }
+          },
+          "event_loop": {
+            "variant": "event_loop",
+            "trials": 5,
+            "functional_pass": true,
+            "deterministic": true,
+            "outcome": "ok",
+            "terminal": "ok",
+            "expected_bytes": 4096,
+            "received_bytes": 4096,
+            "byte_exact": true,
+            "partial_prefix_exact": true,
+            "attempts": 1,
+            "retries": 0,
+            "sim_ticks": 130,
+            "sim_seconds": 2.166667,
+            "transfer_end_tick": 130,
+            "throughput_bytes_per_sec": 1890.461538,
+            "bus_bytes": {
+              "cogs_tx": 11,
+              "cogs_rx": 4234,
+              "control_rx": 40,
+              "control_tx": 40,
+              "total": 4325
+            },
+            "interactive": {
+              "commands_per_trial": 10,
+              "sample_count": 50,
+              "p50_ticks": 1,
+              "p95_ticks": 1,
+              "max_ticks": 1,
+              "p50_ms": 16.667,
+              "p95_ms": 16.667,
+              "max_ms": 16.667,
+              "served_during_transfer_total": 50,
+              "commands_before_transfer_end_total": 50,
+              "blocks_interactive": false,
+              "fairness_ok": true
+            },
+            "fault": {
+              "kind": "none",
+              "onset_tick": 0,
+              "recovered_tick": 130,
+              "recovery_ticks": 0,
+              "bound_ticks": 80,
+              "recovered_within_bound": true
+            },
+            "leaks": {
+              "protocol_errors": 0,
+              "lease_held": false,
+              "lease_acquires": 1,
+              "lease_releases": 1,
+              "ctrl_fd_open": false,
+              "fd_opens": 1,
+              "fd_closes": 1,
+              "fd_leaks": 0,
+              "heap_allocations": 0,
+              "heap_frees": 0,
+              "heap_outstanding": 0
+            },
+            "partial_io": {
+              "request_partial_tx_calls": 0,
+              "control_partial_read_calls": 0,
+              "control_partial_write_calls": 0,
+              "backpressure_events": 0,
+              "cogs_stalls": 0,
+              "data_events": 32
+            },
+            "idle": {
+              "sleeps": 54,
+              "advances": 54,
+              "cogs_polls": 117
+            }
+          },
+          "fiber": {
+            "variant": "fiber",
+            "trials": 5,
+            "functional_pass": true,
+            "deterministic": true,
+            "outcome": "ok",
+            "terminal": "ok",
+            "expected_bytes": 4096,
+            "received_bytes": 4096,
+            "byte_exact": true,
+            "partial_prefix_exact": true,
+            "attempts": 1,
+            "retries": 0,
+            "sim_ticks": 130,
+            "sim_seconds": 2.166667,
+            "transfer_end_tick": 130,
+            "throughput_bytes_per_sec": 1890.461538,
+            "bus_bytes": {
+              "cogs_tx": 11,
+              "cogs_rx": 4234,
+              "control_rx": 40,
+              "control_tx": 40,
+              "total": 4325
+            },
+            "interactive": {
+              "commands_per_trial": 10,
+              "sample_count": 50,
+              "p50_ticks": 1,
+              "p95_ticks": 1,
+              "max_ticks": 1,
+              "p50_ms": 16.667,
+              "p95_ms": 16.667,
+              "max_ms": 16.667,
+              "served_during_transfer_total": 50,
+              "commands_before_transfer_end_total": 50,
+              "blocks_interactive": false,
+              "fairness_ok": true
+            },
+            "fault": {
+              "kind": "none",
+              "onset_tick": 0,
+              "recovered_tick": 130,
+              "recovery_ticks": 0,
+              "bound_ticks": 80,
+              "recovered_within_bound": true
+            },
+            "leaks": {
+              "protocol_errors": 0,
+              "lease_held": false,
+              "lease_acquires": 1,
+              "lease_releases": 1,
+              "ctrl_fd_open": false,
+              "fd_opens": 1,
+              "fd_closes": 1,
+              "fd_leaks": 0,
+              "heap_allocations": 2,
+              "heap_frees": 2,
+              "heap_outstanding": 0
+            },
+            "partial_io": {
+              "request_partial_tx_calls": 0,
+              "control_partial_read_calls": 0,
+              "control_partial_write_calls": 0,
+              "backpressure_events": 0,
+              "cogs_stalls": 0,
+              "data_events": 32
+            },
+            "idle": {
+              "sleeps": 130,
+              "advances": 130,
+              "cogs_polls": 131
+            }
+          }
+        }
+      },
+      {
+        "name": "partial_reads_writes",
+        "fault_kind": "none",
+        "no_transfer": false,
+        "variants": {
+          "sync": {
+            "variant": "sync",
+            "trials": 5,
+            "functional_pass": true,
+            "deterministic": true,
+            "outcome": "ok",
+            "terminal": "ok",
+            "expected_bytes": 4096,
+            "received_bytes": 4096,
+            "byte_exact": true,
+            "partial_prefix_exact": true,
+            "attempts": 1,
+            "retries": 0,
+            "sim_ticks": 145,
+            "sim_seconds": 2.416667,
+            "transfer_end_tick": 135,
+            "throughput_bytes_per_sec": 1820.444444,
+            "bus_bytes": {
+              "cogs_tx": 11,
+              "cogs_rx": 4618,
+              "control_rx": 40,
+              "control_tx": 40,
+              "total": 4709
+            },
+            "interactive": {
+              "commands_per_trial": 10,
+              "sample_count": 50,
+              "p50_ticks": 78,
+              "p95_ticks": 133,
+              "max_ticks": 133,
+              "p50_ms": 1300.0,
+              "p95_ms": 2216.667,
+              "max_ms": 2216.667,
+              "served_during_transfer_total": 0,
+              "commands_before_transfer_end_total": 50,
+              "blocks_interactive": true,
+              "fairness_ok": true
+            },
+            "fault": {
+              "kind": "none",
+              "onset_tick": 0,
+              "recovered_tick": 135,
+              "recovery_ticks": 0,
+              "bound_ticks": 80,
+              "recovered_within_bound": true
+            },
+            "leaks": {
+              "protocol_errors": 0,
+              "lease_held": false,
+              "lease_acquires": 1,
+              "lease_releases": 1,
+              "ctrl_fd_open": false,
+              "fd_opens": 1,
+              "fd_closes": 1,
+              "fd_leaks": 0,
+              "heap_allocations": 0,
+              "heap_frees": 0,
+              "heap_outstanding": 0
+            },
+            "partial_io": {
+              "request_partial_tx_calls": 5,
+              "control_partial_read_calls": 19,
+              "control_partial_write_calls": 10,
+              "backpressure_events": 10,
+              "cogs_stalls": 0,
+              "data_events": 128
+            },
+            "idle": {
+              "sleeps": 145,
+              "advances": 145,
+              "cogs_polls": 136
+            }
+          },
+          "event_loop": {
+            "variant": "event_loop",
+            "trials": 5,
+            "functional_pass": true,
+            "deterministic": true,
+            "outcome": "ok",
+            "terminal": "ok",
+            "expected_bytes": 4096,
+            "received_bytes": 4096,
+            "byte_exact": true,
+            "partial_prefix_exact": true,
+            "attempts": 1,
+            "retries": 0,
+            "sim_ticks": 135,
+            "sim_seconds": 2.25,
+            "transfer_end_tick": 135,
+            "throughput_bytes_per_sec": 1820.444444,
+            "bus_bytes": {
+              "cogs_tx": 11,
+              "cogs_rx": 4618,
+              "control_rx": 40,
+              "control_tx": 40,
+              "total": 4709
+            },
+            "interactive": {
+              "commands_per_trial": 10,
+              "sample_count": 50,
+              "p50_ticks": 1,
+              "p95_ticks": 1,
+              "max_ticks": 1,
+              "p50_ms": 16.667,
+              "p95_ms": 16.667,
+              "max_ms": 16.667,
+              "served_during_transfer_total": 50,
+              "commands_before_transfer_end_total": 50,
+              "blocks_interactive": false,
+              "fairness_ok": true
+            },
+            "fault": {
+              "kind": "none",
+              "onset_tick": 0,
+              "recovered_tick": 135,
+              "recovery_ticks": 0,
+              "bound_ticks": 80,
+              "recovered_within_bound": true
+            },
+            "leaks": {
+              "protocol_errors": 0,
+              "lease_held": false,
+              "lease_acquires": 1,
+              "lease_releases": 1,
+              "ctrl_fd_open": false,
+              "fd_opens": 1,
+              "fd_closes": 1,
+              "fd_leaks": 0,
+              "heap_allocations": 0,
+              "heap_frees": 0,
+              "heap_outstanding": 0
+            },
+            "partial_io": {
+              "request_partial_tx_calls": 5,
+              "control_partial_read_calls": 10,
+              "control_partial_write_calls": 10,
+              "backpressure_events": 10,
+              "cogs_stalls": 0,
+              "data_events": 128
+            },
+            "idle": {
+              "sleeps": 135,
+              "advances": 135,
+              "cogs_polls": 296
+            }
+          },
+          "fiber": {
+            "variant": "fiber",
+            "trials": 5,
+            "functional_pass": true,
+            "deterministic": true,
+            "outcome": "ok",
+            "terminal": "ok",
+            "expected_bytes": 4096,
+            "received_bytes": 4096,
+            "byte_exact": true,
+            "partial_prefix_exact": true,
+            "attempts": 1,
+            "retries": 0,
+            "sim_ticks": 135,
+            "sim_seconds": 2.25,
+            "transfer_end_tick": 135,
+            "throughput_bytes_per_sec": 1820.444444,
+            "bus_bytes": {
+              "cogs_tx": 11,
+              "cogs_rx": 4618,
+              "control_rx": 40,
+              "control_tx": 40,
+              "total": 4709
+            },
+            "interactive": {
+              "commands_per_trial": 10,
+              "sample_count": 50,
+              "p50_ticks": 2,
+              "p95_ticks": 2,
+              "max_ticks": 2,
+              "p50_ms": 33.333,
+              "p95_ms": 33.333,
+              "max_ms": 33.333,
+              "served_during_transfer_total": 50,
+              "commands_before_transfer_end_total": 50,
+              "blocks_interactive": false,
+              "fairness_ok": true
+            },
+            "fault": {
+              "kind": "none",
+              "onset_tick": 0,
+              "recovered_tick": 135,
+              "recovery_ticks": 0,
+              "bound_ticks": 80,
+              "recovered_within_bound": true
+            },
+            "leaks": {
+              "protocol_errors": 0,
+              "lease_held": false,
+              "lease_acquires": 1,
+              "lease_releases": 1,
+              "ctrl_fd_open": false,
+              "fd_opens": 1,
+              "fd_closes": 1,
+              "fd_leaks": 0,
+              "heap_allocations": 2,
+              "heap_frees": 2,
+              "heap_outstanding": 0
+            },
+            "partial_io": {
+              "request_partial_tx_calls": 5,
+              "control_partial_read_calls": 10,
+              "control_partial_write_calls": 10,
+              "backpressure_events": 10,
+              "cogs_stalls": 0,
+              "data_events": 128
+            },
+            "idle": {
+              "sleeps": 135,
+              "advances": 135,
+              "cogs_polls": 136
+            }
+          }
+        }
+      },
+      {
+        "name": "backpressure",
+        "fault_kind": "none",
+        "no_transfer": false,
+        "variants": {
+          "sync": {
+            "variant": "sync",
+            "trials": 5,
+            "functional_pass": true,
+            "deterministic": true,
+            "outcome": "ok",
+            "terminal": "ok",
+            "expected_bytes": 4096,
+            "received_bytes": 4096,
+            "byte_exact": true,
+            "partial_prefix_exact": true,
+            "attempts": 1,
+            "retries": 0,
+            "sim_ticks": 68,
+            "sim_seconds": 1.133333,
+            "transfer_end_tick": 37,
+            "throughput_bytes_per_sec": 6642.162162,
+            "bus_bytes": {
+              "cogs_tx": 11,
+              "cogs_rx": 4234,
+              "control_rx": 32,
+              "control_tx": 32,
+              "total": 4309
+            },
+            "interactive": {
+              "commands_per_trial": 8,
+              "sample_count": 40,
+              "p50_ticks": 30,
+              "p95_ticks": 38,
+              "max_ticks": 38,
+              "p50_ms": 500.0,
+              "p95_ms": 633.333,
+              "max_ms": 633.333,
+              "served_during_transfer_total": 0,
+              "commands_before_transfer_end_total": 30,
+              "blocks_interactive": true,
+              "fairness_ok": true
+            },
+            "fault": {
+              "kind": "none",
+              "onset_tick": 0,
+              "recovered_tick": 37,
+              "recovery_ticks": 0,
+              "bound_ticks": 80,
+              "recovered_within_bound": true
+            },
+            "leaks": {
+              "protocol_errors": 0,
+              "lease_held": false,
+              "lease_acquires": 1,
+              "lease_releases": 1,
+              "ctrl_fd_open": false,
+              "fd_opens": 1,
+              "fd_closes": 1,
+              "fd_leaks": 0,
+              "heap_allocations": 0,
+              "heap_frees": 0,
+              "heap_outstanding": 0
+            },
+            "partial_io": {
+              "request_partial_tx_calls": 3,
+              "control_partial_read_calls": 0,
+              "control_partial_write_calls": 23,
+              "backpressure_events": 106,
+              "cogs_stalls": 0,
+              "data_events": 32
+            },
+            "idle": {
+              "sleeps": 68,
+              "advances": 68,
+              "cogs_polls": 38
+            }
+          },
+          "event_loop": {
+            "variant": "event_loop",
+            "trials": 5,
+            "functional_pass": true,
+            "deterministic": true,
+            "outcome": "ok",
+            "terminal": "ok",
+            "expected_bytes": 4096,
+            "received_bytes": 4096,
+            "byte_exact": true,
+            "partial_prefix_exact": true,
+            "attempts": 1,
+            "retries": 0,
+            "sim_ticks": 47,
+            "sim_seconds": 0.783333,
+            "transfer_end_tick": 37,
+            "throughput_bytes_per_sec": 6642.162162,
+            "bus_bytes": {
+              "cogs_tx": 11,
+              "cogs_rx": 4234,
+              "control_rx": 32,
+              "control_tx": 32,
+              "total": 4309
+            },
+            "interactive": {
+              "commands_per_trial": 8,
+              "sample_count": 40,
+              "p50_ticks": 3,
+              "p95_ticks": 3,
+              "max_ticks": 3,
+              "p50_ms": 50.0,
+              "p95_ms": 50.0,
+              "max_ms": 50.0,
+              "served_during_transfer_total": 30,
+              "commands_before_transfer_end_total": 30,
+              "blocks_interactive": false,
+              "fairness_ok": true
+            },
+            "fault": {
+              "kind": "none",
+              "onset_tick": 0,
+              "recovered_tick": 37,
+              "recovery_ticks": 0,
+              "bound_ticks": 80,
+              "recovered_within_bound": true
+            },
+            "leaks": {
+              "protocol_errors": 0,
+              "lease_held": false,
+              "lease_acquires": 1,
+              "lease_releases": 1,
+              "ctrl_fd_open": false,
+              "fd_opens": 1,
+              "fd_closes": 1,
+              "fd_leaks": 0,
+              "heap_allocations": 0,
+              "heap_frees": 0,
+              "heap_outstanding": 0
+            },
+            "partial_io": {
+              "request_partial_tx_calls": 3,
+              "control_partial_read_calls": 0,
+              "control_partial_write_calls": 16,
+              "backpressure_events": 32,
+              "cogs_stalls": 0,
+              "data_events": 32
+            },
+            "idle": {
+              "sleeps": 47,
+              "advances": 47,
+              "cogs_polls": 79
+            }
+          },
+          "fiber": {
+            "variant": "fiber",
+            "trials": 5,
+            "functional_pass": true,
+            "deterministic": true,
+            "outcome": "ok",
+            "terminal": "ok",
+            "expected_bytes": 4096,
+            "received_bytes": 4096,
+            "byte_exact": true,
+            "partial_prefix_exact": true,
+            "attempts": 1,
+            "retries": 0,
+            "sim_ticks": 48,
+            "sim_seconds": 0.8,
+            "transfer_end_tick": 37,
+            "throughput_bytes_per_sec": 6642.162162,
+            "bus_bytes": {
+              "cogs_tx": 11,
+              "cogs_rx": 4234,
+              "control_rx": 32,
+              "control_tx": 32,
+              "total": 4309
+            },
+            "interactive": {
+              "commands_per_trial": 8,
+              "sample_count": 40,
+              "p50_ticks": 3,
+              "p95_ticks": 3,
+              "max_ticks": 3,
+              "p50_ms": 50.0,
+              "p95_ms": 50.0,
+              "max_ms": 50.0,
+              "served_during_transfer_total": 30,
+              "commands_before_transfer_end_total": 30,
+              "blocks_interactive": false,
+              "fairness_ok": true
+            },
+            "fault": {
+              "kind": "none",
+              "onset_tick": 0,
+              "recovered_tick": 37,
+              "recovery_ticks": 0,
+              "bound_ticks": 80,
+              "recovered_within_bound": true
+            },
+            "leaks": {
+              "protocol_errors": 0,
+              "lease_held": false,
+              "lease_acquires": 1,
+              "lease_releases": 1,
+              "ctrl_fd_open": false,
+              "fd_opens": 1,
+              "fd_closes": 1,
+              "fd_leaks": 0,
+              "heap_allocations": 2,
+              "heap_frees": 2,
+              "heap_outstanding": 0
+            },
+            "partial_io": {
+              "request_partial_tx_calls": 3,
+              "control_partial_read_calls": 0,
+              "control_partial_write_calls": 16,
+              "backpressure_events": 16,
+              "cogs_stalls": 0,
+              "data_events": 32
+            },
+            "idle": {
+              "sleeps": 48,
+              "advances": 48,
+              "cogs_polls": 38
+            }
+          }
+        }
+      },
+      {
+        "name": "unexpected_disconnect",
+        "fault_kind": "disconnect",
+        "no_transfer": false,
+        "variants": {
+          "sync": {
+            "variant": "sync",
+            "trials": 5,
+            "functional_pass": true,
+            "deterministic": true,
+            "outcome": "disconnect",
+            "terminal": "disconnect",
+            "expected_bytes": 4096,
+            "received_bytes": 1024,
+            "byte_exact": false,
+            "partial_prefix_exact": true,
+            "attempts": 1,
+            "retries": 0,
+            "sim_ticks": 18,
+            "sim_seconds": 0.3,
+            "transfer_end_tick": 11,
+            "throughput_bytes_per_sec": 0.0,
+            "bus_bytes": {
+              "cogs_tx": 11,
+              "cogs_rx": 1061,
+              "control_rx": 24,
+              "control_tx": 24,
+              "total": 1120
+            },
+            "interactive": {
+              "commands_per_trial": 6,
+              "sample_count": 30,
+              "p50_ticks": 2,
+              "p95_ticks": 10,
+              "max_ticks": 10,
+              "p50_ms": 33.333,
+              "p95_ms": 166.667,
+              "max_ms": 166.667,
+              "served_during_transfer_total": 0,
+              "commands_before_transfer_end_total": 20,
+              "blocks_interactive": true,
+              "fairness_ok": true
+            },
+            "fault": {
+              "kind": "disconnect",
+              "onset_tick": 11,
+              "recovered_tick": 11,
+              "recovery_ticks": 0,
+              "bound_ticks": 20,
+              "recovered_within_bound": true
+            },
+            "leaks": {
+              "protocol_errors": 0,
+              "lease_held": false,
+              "lease_acquires": 1,
+              "lease_releases": 1,
+              "ctrl_fd_open": false,
+              "fd_opens": 1,
+              "fd_closes": 1,
+              "fd_leaks": 0,
+              "heap_allocations": 0,
+              "heap_frees": 0,
+              "heap_outstanding": 0
+            },
+            "partial_io": {
+              "request_partial_tx_calls": 1,
+              "control_partial_read_calls": 1,
+              "control_partial_write_calls": 0,
+              "backpressure_events": 0,
+              "cogs_stalls": 0,
+              "data_events": 8
+            },
+            "idle": {
+              "sleeps": 18,
+              "advances": 18,
+              "cogs_polls": 12
+            }
+          },
+          "event_loop": {
+            "variant": "event_loop",
+            "trials": 5,
+            "functional_pass": true,
+            "deterministic": true,
+            "outcome": "disconnect",
+            "terminal": "disconnect",
+            "expected_bytes": 4096,
+            "received_bytes": 1024,
+            "byte_exact": false,
+            "partial_prefix_exact": true,
+            "attempts": 1,
+            "retries": 0,
+            "sim_ticks": 18,
+            "sim_seconds": 0.3,
+            "transfer_end_tick": 11,
+            "throughput_bytes_per_sec": 0.0,
+            "bus_bytes": {
+              "cogs_tx": 11,
+              "cogs_rx": 1061,
+              "control_rx": 24,
+              "control_tx": 24,
+              "total": 1120
+            },
+            "interactive": {
+              "commands_per_trial": 6,
+              "sample_count": 30,
+              "p50_ticks": 1,
+              "p95_ticks": 1,
+              "max_ticks": 1,
+              "p50_ms": 16.667,
+              "p95_ms": 16.667,
+              "max_ms": 16.667,
+              "served_during_transfer_total": 15,
+              "commands_before_transfer_end_total": 20,
+              "blocks_interactive": false,
+              "fairness_ok": true
+            },
+            "fault": {
+              "kind": "disconnect",
+              "onset_tick": 11,
+              "recovered_tick": 11,
+              "recovery_ticks": 0,
+              "bound_ticks": 20,
+              "recovered_within_bound": true
+            },
+            "leaks": {
+              "protocol_errors": 0,
+              "lease_held": false,
+              "lease_acquires": 1,
+              "lease_releases": 1,
+              "ctrl_fd_open": false,
+              "fd_opens": 1,
+              "fd_closes": 1,
+              "fd_leaks": 0,
+              "heap_allocations": 0,
+              "heap_frees": 0,
+              "heap_outstanding": 0
+            },
+            "partial_io": {
+              "request_partial_tx_calls": 1,
+              "control_partial_read_calls": 0,
+              "control_partial_write_calls": 0,
+              "backpressure_events": 0,
+              "cogs_stalls": 0,
+              "data_events": 8
+            },
+            "idle": {
+              "sleeps": 18,
+              "advances": 18,
+              "cogs_polls": 24
+            }
+          },
+          "fiber": {
+            "variant": "fiber",
+            "trials": 5,
+            "functional_pass": true,
+            "deterministic": true,
+            "outcome": "disconnect",
+            "terminal": "disconnect",
+            "expected_bytes": 4096,
+            "received_bytes": 1024,
+            "byte_exact": false,
+            "partial_prefix_exact": true,
+            "attempts": 1,
+            "retries": 0,
+            "sim_ticks": 19,
+            "sim_seconds": 0.316667,
+            "transfer_end_tick": 11,
+            "throughput_bytes_per_sec": 0.0,
+            "bus_bytes": {
+              "cogs_tx": 11,
+              "cogs_rx": 1061,
+              "control_rx": 24,
+              "control_tx": 24,
+              "total": 1120
+            },
+            "interactive": {
+              "commands_per_trial": 6,
+              "sample_count": 30,
+              "p50_ticks": 1,
+              "p95_ticks": 1,
+              "max_ticks": 1,
+              "p50_ms": 16.667,
+              "p95_ms": 16.667,
+              "max_ms": 16.667,
+              "served_during_transfer_total": 15,
+              "commands_before_transfer_end_total": 20,
+              "blocks_interactive": false,
+              "fairness_ok": true
+            },
+            "fault": {
+              "kind": "disconnect",
+              "onset_tick": 11,
+              "recovered_tick": 11,
+              "recovery_ticks": 0,
+              "bound_ticks": 20,
+              "recovered_within_bound": true
+            },
+            "leaks": {
+              "protocol_errors": 0,
+              "lease_held": false,
+              "lease_acquires": 1,
+              "lease_releases": 1,
+              "ctrl_fd_open": false,
+              "fd_opens": 1,
+              "fd_closes": 1,
+              "fd_leaks": 0,
+              "heap_allocations": 2,
+              "heap_frees": 2,
+              "heap_outstanding": 0
+            },
+            "partial_io": {
+              "request_partial_tx_calls": 1,
+              "control_partial_read_calls": 0,
+              "control_partial_write_calls": 0,
+              "backpressure_events": 0,
+              "cogs_stalls": 0,
+              "data_events": 8
+            },
+            "idle": {
+              "sleeps": 19,
+              "advances": 19,
+              "cogs_polls": 12
+            }
+          }
+        }
+      },
+      {
+        "name": "request_timeout",
+        "fault_kind": "timeout",
+        "no_transfer": false,
+        "variants": {
+          "sync": {
+            "variant": "sync",
+            "trials": 5,
+            "functional_pass": true,
+            "deterministic": true,
+            "outcome": "timeout",
+            "terminal": "timeout",
+            "expected_bytes": 4096,
+            "received_bytes": 512,
+            "byte_exact": false,
+            "partial_prefix_exact": true,
+            "attempts": 1,
+            "retries": 0,
+            "sim_ticks": 44,
+            "sim_seconds": 0.733333,
+            "transfer_end_tick": 40,
+            "throughput_bytes_per_sec": 0.0,
+            "bus_bytes": {
+              "cogs_tx": 11,
+              "cogs_rx": 528,
+              "control_rx": 28,
+              "control_tx": 28,
+              "total": 595
+            },
+            "interactive": {
+              "commands_per_trial": 7,
+              "sample_count": 35,
+              "p50_ticks": 22,
+              "p95_ticks": 39,
+              "max_ticks": 39,
+              "p50_ms": 366.667,
+              "p95_ms": 650.0,
+              "max_ms": 650.0,
+              "served_during_transfer_total": 0,
+              "commands_before_transfer_end_total": 35,
+              "blocks_interactive": true,
+              "fairness_ok": true
+            },
+            "fault": {
+              "kind": "timeout",
+              "onset_tick": 7,
+              "recovered_tick": 40,
+              "recovery_ticks": 33,
+              "bound_ticks": 60,
+              "recovered_within_bound": true
+            },
+            "leaks": {
+              "protocol_errors": 0,
+              "lease_held": false,
+              "lease_acquires": 1,
+              "lease_releases": 1,
+              "ctrl_fd_open": false,
+              "fd_opens": 1,
+              "fd_closes": 1,
+              "fd_leaks": 0,
+              "heap_allocations": 0,
+              "heap_frees": 0,
+              "heap_outstanding": 0
+            },
+            "partial_io": {
+              "request_partial_tx_calls": 1,
+              "control_partial_read_calls": 3,
+              "control_partial_write_calls": 0,
+              "backpressure_events": 0,
+              "cogs_stalls": 0,
+              "data_events": 4
+            },
+            "idle": {
+              "sleeps": 12,
+              "advances": 12,
+              "cogs_polls": 9
+            }
+          },
+          "event_loop": {
+            "variant": "event_loop",
+            "trials": 5,
+            "functional_pass": true,
+            "deterministic": true,
+            "outcome": "timeout",
+            "terminal": "timeout",
+            "expected_bytes": 4096,
+            "received_bytes": 512,
+            "byte_exact": false,
+            "partial_prefix_exact": true,
+            "attempts": 1,
+            "retries": 0,
+            "sim_ticks": 40,
+            "sim_seconds": 0.666667,
+            "transfer_end_tick": 40,
+            "throughput_bytes_per_sec": 0.0,
+            "bus_bytes": {
+              "cogs_tx": 11,
+              "cogs_rx": 528,
+              "control_rx": 28,
+              "control_tx": 28,
+              "total": 595
+            },
+            "interactive": {
+              "commands_per_trial": 7,
+              "sample_count": 35,
+              "p50_ticks": 1,
+              "p95_ticks": 1,
+              "max_ticks": 1,
+              "p50_ms": 16.667,
+              "p95_ms": 16.667,
+              "max_ms": 16.667,
+              "served_during_transfer_total": 35,
+              "commands_before_transfer_end_total": 35,
+              "blocks_interactive": false,
+              "fairness_ok": true
+            },
+            "fault": {
+              "kind": "timeout",
+              "onset_tick": 7,
+              "recovered_tick": 40,
+              "recovery_ticks": 33,
+              "bound_ticks": 60,
+              "recovered_within_bound": true
+            },
+            "leaks": {
+              "protocol_errors": 0,
+              "lease_held": false,
+              "lease_acquires": 1,
+              "lease_releases": 1,
+              "ctrl_fd_open": false,
+              "fd_opens": 1,
+              "fd_closes": 1,
+              "fd_leaks": 0,
+              "heap_allocations": 0,
+              "heap_frees": 0,
+              "heap_outstanding": 0
+            },
+            "partial_io": {
+              "request_partial_tx_calls": 1,
+              "control_partial_read_calls": 0,
+              "control_partial_write_calls": 0,
+              "backpressure_events": 0,
+              "cogs_stalls": 0,
+              "data_events": 4
+            },
+            "idle": {
+              "sleeps": 25,
+              "advances": 25,
+              "cogs_polls": 50
+            }
+          },
+          "fiber": {
+            "variant": "fiber",
+            "trials": 5,
+            "functional_pass": true,
+            "deterministic": true,
+            "outcome": "timeout",
+            "terminal": "timeout",
+            "expected_bytes": 4096,
+            "received_bytes": 512,
+            "byte_exact": false,
+            "partial_prefix_exact": true,
+            "attempts": 1,
+            "retries": 0,
+            "sim_ticks": 40,
+            "sim_seconds": 0.666667,
+            "transfer_end_tick": 40,
+            "throughput_bytes_per_sec": 0.0,
+            "bus_bytes": {
+              "cogs_tx": 11,
+              "cogs_rx": 528,
+              "control_rx": 28,
+              "control_tx": 28,
+              "total": 595
+            },
+            "interactive": {
+              "commands_per_trial": 7,
+              "sample_count": 35,
+              "p50_ticks": 1,
+              "p95_ticks": 1,
+              "max_ticks": 1,
+              "p50_ms": 16.667,
+              "p95_ms": 16.667,
+              "max_ms": 16.667,
+              "served_during_transfer_total": 35,
+              "commands_before_transfer_end_total": 35,
+              "blocks_interactive": false,
+              "fairness_ok": true
+            },
+            "fault": {
+              "kind": "timeout",
+              "onset_tick": 7,
+              "recovered_tick": 40,
+              "recovery_ticks": 33,
+              "bound_ticks": 60,
+              "recovered_within_bound": true
+            },
+            "leaks": {
+              "protocol_errors": 0,
+              "lease_held": false,
+              "lease_acquires": 1,
+              "lease_releases": 1,
+              "ctrl_fd_open": false,
+              "fd_opens": 1,
+              "fd_closes": 1,
+              "fd_leaks": 0,
+              "heap_allocations": 2,
+              "heap_frees": 2,
+              "heap_outstanding": 0
+            },
+            "partial_io": {
+              "request_partial_tx_calls": 1,
+              "control_partial_read_calls": 0,
+              "control_partial_write_calls": 0,
+              "backpressure_events": 0,
+              "cogs_stalls": 0,
+              "data_events": 4
+            },
+            "idle": {
+              "sleeps": 40,
+              "advances": 40,
+              "cogs_polls": 41
+            }
+          }
+        }
+      },
+      {
+        "name": "simulated_device_reset",
+        "fault_kind": "reset",
+        "no_transfer": false,
+        "variants": {
+          "sync": {
+            "variant": "sync",
+            "trials": 5,
+            "functional_pass": true,
+            "deterministic": true,
+            "outcome": "reset_recovered",
+            "terminal": "ok",
+            "expected_bytes": 4096,
+            "received_bytes": 4096,
+            "byte_exact": true,
+            "partial_prefix_exact": true,
+            "attempts": 2,
+            "retries": 1,
+            "sim_ticks": 76,
+            "sim_seconds": 1.266667,
+            "transfer_end_tick": 48,
+            "throughput_bytes_per_sec": 5120.0,
+            "bus_bytes": {
+              "cogs_tx": 22,
+              "cogs_rx": 5290,
+              "control_rx": 40,
+              "control_tx": 40,
+              "total": 5392
+            },
+            "interactive": {
+              "commands_per_trial": 10,
+              "sample_count": 50,
+              "p50_ticks": 8,
+              "p95_ticks": 46,
+              "max_ticks": 46,
+              "p50_ms": 133.333,
+              "p95_ms": 766.667,
+              "max_ms": 766.667,
+              "served_during_transfer_total": 0,
+              "commands_before_transfer_end_total": 30,
+              "blocks_interactive": true,
+              "fairness_ok": true
+            },
+            "fault": {
+              "kind": "reset",
+              "onset_tick": 12,
+              "recovered_tick": 48,
+              "recovery_ticks": 36,
+              "bound_ticks": 120,
+              "recovered_within_bound": true
+            },
+            "leaks": {
+              "protocol_errors": 0,
+              "lease_held": false,
+              "lease_acquires": 2,
+              "lease_releases": 2,
+              "ctrl_fd_open": false,
+              "fd_opens": 1,
+              "fd_closes": 1,
+              "fd_leaks": 0,
+              "heap_allocations": 0,
+              "heap_frees": 0,
+              "heap_outstanding": 0
+            },
+            "partial_io": {
+              "request_partial_tx_calls": 4,
+              "control_partial_read_calls": 2,
+              "control_partial_write_calls": 0,
+              "backpressure_events": 0,
+              "cogs_stalls": 0,
+              "data_events": 40
+            },
+            "idle": {
+              "sleeps": 61,
+              "advances": 61,
+              "cogs_polls": 49
+            }
+          },
+          "event_loop": {
+            "variant": "event_loop",
+            "trials": 5,
+            "functional_pass": true,
+            "deterministic": true,
+            "outcome": "reset_recovered",
+            "terminal": "ok",
+            "expected_bytes": 4096,
+            "received_bytes": 4096,
+            "byte_exact": true,
+            "partial_prefix_exact": true,
+            "attempts": 2,
+            "retries": 1,
+            "sim_ticks": 76,
+            "sim_seconds": 1.266667,
+            "transfer_end_tick": 48,
+            "throughput_bytes_per_sec": 5120.0,
+            "bus_bytes": {
+              "cogs_tx": 22,
+              "cogs_rx": 5290,
+              "control_rx": 40,
+              "control_tx": 40,
+              "total": 5392
+            },
+            "interactive": {
+              "commands_per_trial": 10,
+              "sample_count": 50,
+              "p50_ticks": 1,
+              "p95_ticks": 1,
+              "max_ticks": 1,
+              "p50_ms": 16.667,
+              "p95_ms": 16.667,
+              "max_ms": 16.667,
+              "served_during_transfer_total": 30,
+              "commands_before_transfer_end_total": 30,
+              "blocks_interactive": false,
+              "fairness_ok": true
+            },
+            "fault": {
+              "kind": "reset",
+              "onset_tick": 12,
+              "recovered_tick": 48,
+              "recovery_ticks": 36,
+              "bound_ticks": 120,
+              "recovered_within_bound": true
+            },
+            "leaks": {
+              "protocol_errors": 0,
+              "lease_held": false,
+              "lease_acquires": 2,
+              "lease_releases": 2,
+              "ctrl_fd_open": false,
+              "fd_opens": 1,
+              "fd_closes": 1,
+              "fd_leaks": 0,
+              "heap_allocations": 0,
+              "heap_frees": 0,
+              "heap_outstanding": 0
+            },
+            "partial_io": {
+              "request_partial_tx_calls": 4,
+              "control_partial_read_calls": 0,
+              "control_partial_write_calls": 0,
+              "backpressure_events": 0,
+              "cogs_stalls": 0,
+              "data_events": 40
+            },
+            "idle": {
+              "sleeps": 59,
+              "advances": 59,
+              "cogs_polls": 97
+            }
+          },
+          "fiber": {
+            "variant": "fiber",
+            "trials": 5,
+            "functional_pass": true,
+            "deterministic": true,
+            "outcome": "reset_recovered",
+            "terminal": "ok",
+            "expected_bytes": 4096,
+            "received_bytes": 4096,
+            "byte_exact": true,
+            "partial_prefix_exact": true,
+            "attempts": 2,
+            "retries": 1,
+            "sim_ticks": 77,
+            "sim_seconds": 1.283333,
+            "transfer_end_tick": 48,
+            "throughput_bytes_per_sec": 5120.0,
+            "bus_bytes": {
+              "cogs_tx": 22,
+              "cogs_rx": 5290,
+              "control_rx": 40,
+              "control_tx": 40,
+              "total": 5392
+            },
+            "interactive": {
+              "commands_per_trial": 10,
+              "sample_count": 50,
+              "p50_ticks": 1,
+              "p95_ticks": 1,
+              "max_ticks": 1,
+              "p50_ms": 16.667,
+              "p95_ms": 16.667,
+              "max_ms": 16.667,
+              "served_during_transfer_total": 30,
+              "commands_before_transfer_end_total": 30,
+              "blocks_interactive": false,
+              "fairness_ok": true
+            },
+            "fault": {
+              "kind": "reset",
+              "onset_tick": 12,
+              "recovered_tick": 48,
+              "recovery_ticks": 36,
+              "bound_ticks": 120,
+              "recovered_within_bound": true
+            },
+            "leaks": {
+              "protocol_errors": 0,
+              "lease_held": false,
+              "lease_acquires": 2,
+              "lease_releases": 2,
+              "ctrl_fd_open": false,
+              "fd_opens": 1,
+              "fd_closes": 1,
+              "fd_leaks": 0,
+              "heap_allocations": 2,
+              "heap_frees": 2,
+              "heap_outstanding": 0
+            },
+            "partial_io": {
+              "request_partial_tx_calls": 4,
+              "control_partial_read_calls": 0,
+              "control_partial_write_calls": 0,
+              "backpressure_events": 0,
+              "cogs_stalls": 0,
+              "data_events": 40
+            },
+            "idle": {
+              "sleeps": 77,
+              "advances": 77,
+              "cogs_polls": 49
+            }
+          }
+        }
+      },
+      {
+        "name": "concurrent_control",
+        "fault_kind": "none",
+        "no_transfer": false,
+        "variants": {
+          "sync": {
+            "variant": "sync",
+            "trials": 5,
+            "functional_pass": true,
+            "deterministic": true,
+            "outcome": "ok",
+            "terminal": "ok",
+            "expected_bytes": 4096,
+            "received_bytes": 4096,
+            "byte_exact": true,
+            "partial_prefix_exact": true,
+            "attempts": 1,
+            "retries": 0,
+            "sim_ticks": 36,
+            "sim_seconds": 0.6,
+            "transfer_end_tick": 34,
+            "throughput_bytes_per_sec": 7228.235294,
+            "bus_bytes": {
+              "cogs_tx": 11,
+              "cogs_rx": 4234,
+              "control_rx": 40,
+              "control_tx": 40,
+              "total": 4325
+            },
+            "interactive": {
+              "commands_per_trial": 10,
+              "sample_count": 50,
+              "p50_ticks": 18,
+              "p95_ticks": 33,
+              "max_ticks": 33,
+              "p50_ms": 300.0,
+              "p95_ms": 550.0,
+              "max_ms": 550.0,
+              "served_during_transfer_total": 0,
+              "commands_before_transfer_end_total": 50,
+              "blocks_interactive": true,
+              "fairness_ok": true
+            },
+            "fault": {
+              "kind": "none",
+              "onset_tick": 0,
+              "recovered_tick": 34,
+              "recovery_ticks": 0,
+              "bound_ticks": 60,
+              "recovered_within_bound": true
+            },
+            "leaks": {
+              "protocol_errors": 0,
+              "lease_held": false,
+              "lease_acquires": 1,
+              "lease_releases": 1,
+              "ctrl_fd_open": false,
+              "fd_opens": 1,
+              "fd_closes": 1,
+              "fd_leaks": 0,
+              "heap_allocations": 0,
+              "heap_frees": 0,
+              "heap_outstanding": 0
+            },
+            "partial_io": {
+              "request_partial_tx_calls": 0,
+              "control_partial_read_calls": 1,
+              "control_partial_write_calls": 0,
+              "backpressure_events": 0,
+              "cogs_stalls": 0,
+              "data_events": 32
+            },
+            "idle": {
+              "sleeps": 36,
+              "advances": 36,
+              "cogs_polls": 35
+            }
+          },
+          "event_loop": {
+            "variant": "event_loop",
+            "trials": 5,
+            "functional_pass": true,
+            "deterministic": true,
+            "outcome": "ok",
+            "terminal": "ok",
+            "expected_bytes": 4096,
+            "received_bytes": 4096,
+            "byte_exact": true,
+            "partial_prefix_exact": true,
+            "attempts": 1,
+            "retries": 0,
+            "sim_ticks": 34,
+            "sim_seconds": 0.566667,
+            "transfer_end_tick": 34,
+            "throughput_bytes_per_sec": 7228.235294,
+            "bus_bytes": {
+              "cogs_tx": 11,
+              "cogs_rx": 4234,
+              "control_rx": 40,
+              "control_tx": 40,
+              "total": 4325
+            },
+            "interactive": {
+              "commands_per_trial": 10,
+              "sample_count": 50,
+              "p50_ticks": 1,
+              "p95_ticks": 1,
+              "max_ticks": 1,
+              "p50_ms": 16.667,
+              "p95_ms": 16.667,
+              "max_ms": 16.667,
+              "served_during_transfer_total": 50,
+              "commands_before_transfer_end_total": 50,
+              "blocks_interactive": false,
+              "fairness_ok": true
+            },
+            "fault": {
+              "kind": "none",
+              "onset_tick": 0,
+              "recovered_tick": 34,
+              "recovery_ticks": 0,
+              "bound_ticks": 60,
+              "recovered_within_bound": true
+            },
+            "leaks": {
+              "protocol_errors": 0,
+              "lease_held": false,
+              "lease_acquires": 1,
+              "lease_releases": 1,
+              "ctrl_fd_open": false,
+              "fd_opens": 1,
+              "fd_closes": 1,
+              "fd_leaks": 0,
+              "heap_allocations": 0,
+              "heap_frees": 0,
+              "heap_outstanding": 0
+            },
+            "partial_io": {
+              "request_partial_tx_calls": 0,
+              "control_partial_read_calls": 0,
+              "control_partial_write_calls": 0,
+              "backpressure_events": 0,
+              "cogs_stalls": 0,
+              "data_events": 32
+            },
+            "idle": {
+              "sleeps": 34,
+              "advances": 34,
+              "cogs_polls": 77
+            }
+          },
+          "fiber": {
+            "variant": "fiber",
+            "trials": 5,
+            "functional_pass": true,
+            "deterministic": true,
+            "outcome": "ok",
+            "terminal": "ok",
+            "expected_bytes": 4096,
+            "received_bytes": 4096,
+            "byte_exact": true,
+            "partial_prefix_exact": true,
+            "attempts": 1,
+            "retries": 0,
+            "sim_ticks": 34,
+            "sim_seconds": 0.566667,
+            "transfer_end_tick": 34,
+            "throughput_bytes_per_sec": 7228.235294,
+            "bus_bytes": {
+              "cogs_tx": 11,
+              "cogs_rx": 4234,
+              "control_rx": 40,
+              "control_tx": 40,
+              "total": 4325
+            },
+            "interactive": {
+              "commands_per_trial": 10,
+              "sample_count": 50,
+              "p50_ticks": 1,
+              "p95_ticks": 1,
+              "max_ticks": 1,
+              "p50_ms": 16.667,
+              "p95_ms": 16.667,
+              "max_ms": 16.667,
+              "served_during_transfer_total": 50,
+              "commands_before_transfer_end_total": 50,
+              "blocks_interactive": false,
+              "fairness_ok": true
+            },
+            "fault": {
+              "kind": "none",
+              "onset_tick": 0,
+              "recovered_tick": 34,
+              "recovery_ticks": 0,
+              "bound_ticks": 60,
+              "recovered_within_bound": true
+            },
+            "leaks": {
+              "protocol_errors": 0,
+              "lease_held": false,
+              "lease_acquires": 1,
+              "lease_releases": 1,
+              "ctrl_fd_open": false,
+              "fd_opens": 1,
+              "fd_closes": 1,
+              "fd_leaks": 0,
+              "heap_allocations": 2,
+              "heap_frees": 2,
+              "heap_outstanding": 0
+            },
+            "partial_io": {
+              "request_partial_tx_calls": 0,
+              "control_partial_read_calls": 0,
+              "control_partial_write_calls": 0,
+              "backpressure_events": 0,
+              "cogs_stalls": 0,
+              "data_events": 32
+            },
+            "idle": {
+              "sleeps": 34,
+              "advances": 34,
+              "cogs_polls": 35
+            }
+          }
+        }
+      }
+    ],
+    "summary": {
+      "failures": 0,
+      "heap_outstanding": 0
+    }
+  },
+  "asan_ubsan": {
+    "pass": true,
+    "leak_sanitizer": "ASan+LSan detect_leaks=1 + UBSan halt_on_error=1",
+    "diagnostics": [],
+    "plain_asan_deterministic_match": true
+  },
+  "guest_65c02": {
+    "evidence_class": "65C02-BUILD (LLVM-MOS -Oz compile/map/check-tool-stack only; no MAME/hardware run)",
+    "variants": {
+      "sync": {
+        "variant": "sync",
+        "compiler": "sdk/maux/bin/mos-maux-clang",
+        "flags": "-Oz -mcpu=mos65c02",
+        "guest_bin": "sync.bin",
+        "image_size_bytes": 6769,
+        "sections": {
+          "text": 6594,
+          "rodata": 168,
+          "data": 4,
+          "bss": 6244,
+          "noinit": 13,
+          "maux_entry": 3
+        },
+        "symbols": {
+          "__heap_start": 15078,
+          "__heap_start_hex": "$3AE6",
+          "__bss_end": 15061,
+          "__bss_end_hex": "$3AD5",
+          "__maux_image_end": 8817,
+          "__stack": 48896,
+          "__stack_hex": "$BF00"
+        },
+        "static_ram_end_bytes": 13030,
+        "be00_headroom_bytes": 33562,
+        "stack": {
+          "pass": true,
+          "frame_bytes": 22,
+          "frame_function": "main",
+          "room_bytes": 33818,
+          "spare_bytes": 33540
+        }
+      },
+      "event_loop": {
+        "variant": "event_loop",
+        "compiler": "sdk/maux/bin/mos-maux-clang",
+        "flags": "-Oz -mcpu=mos65c02",
+        "guest_bin": "event_loop.bin",
+        "image_size_bytes": 6857,
+        "sections": {
+          "text": 6682,
+          "rodata": 168,
+          "data": 4,
+          "bss": 6244,
+          "noinit": 13,
+          "maux_entry": 3
+        },
+        "symbols": {
+          "__heap_start": 15166,
+          "__heap_start_hex": "$3B3E",
+          "__bss_end": 15149,
+          "__bss_end_hex": "$3B2D",
+          "__maux_image_end": 8905,
+          "__stack": 48896,
+          "__stack_hex": "$BF00"
+        },
+        "static_ram_end_bytes": 13118,
+        "be00_headroom_bytes": 33474,
+        "stack": {
+          "pass": true,
+          "frame_bytes": 21,
+          "frame_function": "main",
+          "room_bytes": 33730,
+          "spare_bytes": 33453
+        }
+      },
+      "fiber": {
+        "variant": "fiber",
+        "compiler": "sdk/maux/bin/mos-maux-clang",
+        "flags": "-Oz -mcpu=mos65c02 (links libmaux_wait.a)",
+        "guest_bin": "fiber.bin",
+        "image_size_bytes": 10046,
+        "sections": {
+          "text": 9868,
+          "rodata": 169,
+          "data": 6,
+          "bss": 9514,
+          "noinit": 13,
+          "maux_entry": 3
+        },
+        "symbols": {
+          "__heap_start": 21628,
+          "__heap_start_hex": "$547C",
+          "__bss_end": 21608,
+          "__bss_end_hex": "$5468",
+          "__maux_image_end": 12094,
+          "__stack": 48896,
+          "__stack_hex": "$BF00"
+        },
+        "static_ram_end_bytes": 19580,
+        "be00_headroom_bytes": 27012,
+        "stack": {
+          "pass": true,
+          "frame_bytes": 14,
+          "frame_function": "pw_wait",
+          "room_bytes": 27268,
+          "spare_bytes": 26998
+        }
+      },
+      "delta_fiber_vs_event_loop": {
+        "text": 3186,
+        "rodata": 1,
+        "data": 2,
+        "bss": 3270,
+        "image_size_bytes": 3189,
+        "static_ram_end_bytes": 6462,
+        "be00_headroom_bytes": -6462,
+        "frame_bytes": -7
+      }
+    }
+  },
+  "summary": {
+    "host_scenarios": 9,
+    "host_variants": 3,
+    "host_trials_each": 5,
+    "plain_pass": true,
+    "asan_ubsan_pass": true,
+    "leak_checks_pass": true,
+    "guest_builds_pass": true,
+    "recommended": "event_loop"
+  }
+}

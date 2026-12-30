@@ -1,0 +1,21 @@
+# A2-1841 MAME smoke guest script: lsx on the real console tty and on pipes,
+# /bin/lsx (head) vs the base revision staged as /root/lsx-base.  Keep it
+# small: msh slurps the whole script into one allocation.
+S=/root/a21841-s
+true > $S
+lsx -C /bin > /root/a21841-c.log 2>&1
+echo C=$? >> $S
+lsx -1 /bin > /root/a21841-1.log 2>&1
+echo ONE=$? >> $S
+lsx /bin > /root/a21841-plain.log 2>&1
+echo PLAIN=$? >> $S
+lsx -l /bin > /root/a21841-l.log 2>&1
+echo L=$? >> $S
+/root/lsx-base /bin > /root/a21841-base.log 2>&1
+echo BASE=$? >> $S
+# unredirected: stdout is the console tty, so this is the tty-default
+# multi-column path (scored from the screen capture, not a file).
+lsx /root
+echo A21841-DONE >> $S
+sync
+bye

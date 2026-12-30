@@ -1,0 +1,16 @@
+# A2-1947 MAME smoke guest script: patched find on a relative start.
+# Keep it small: msh slurps the whole script into one allocation.
+S=/root/a21947-s
+true > $S
+mkdir /root/tarin
+mkdir /root/tarin/sub
+echo one > /root/tarin/a.txt
+echo two > /root/tarin/sub/b.txt
+cd /root
+find tarin > findrel.out 2>&1
+echo FINDREL=$? >> $S
+find /bin > findabs.out 2>&1
+echo FINDABS=$? >> $S
+echo A21947-DONE > /root/a21947-done
+sync
+bye

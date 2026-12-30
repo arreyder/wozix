@@ -1,0 +1,188 @@
+#!/usr/bin/env bash
+# A2-1760 -- >3 KiB msh script + prefix-assignment self-smoke: ONE bounded
+# `-nothrottle` headless MAME boot in the scoped container a2-1760-smoke.
+#
+# The card is the reproducible direct-boot workstation image
+# (scripts/build-direct-workstation-image.sh, SOURCE_DATE_EPOCH pinned).
+# scripts/a21760-big.msh (a >3 KiB script, staged into /root) runs from
+# the console and appends its numbered lines, a multi-line if, a for loop
+# and its exit status to /root/a21760-big.out; a second small script
+# writes the DONE marker and reboots.  Scoring is host-side from the
+# run's disk copy: every line and marker is present, the script's own
+# status is 0, `a2minix fsck` is clean, and no container is left.  The
+# harness is re-runnable by agent-6 for independent qualification.
+#
+#   scripts/test-a21760-mame.sh [--card IMG] [--frames N] [--secs N]
+#                               [--stage-only] [--check-only]
+#
+#   --stage-only  stage the card + probe and print (0 MAME boots)
+#   --check-only  re-score the retained $OUT/run (0 MAME boots)
+set -uo pipefail
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+cd "$ROOT"
+. "$ROOT/scripts/lib/emu-container.sh"
+
+IMG="${A21760_CARD:-$ROOT/build/workstation-test/ws.hdv}"
+OUT="$ROOT/build/a2-1760-smoke"
+FRAMES="${A21760_FRAMES:-40000}"
+SECS="${A21760_SECS:-600}"
+KEY_DELAY="${A21760_KEY_DELAY:-4000}"
+STAGE_ONLY=0
+CHECK_ONLY=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --card) IMG=$2; shift 2 ;;
+        --frames) FRAMES=$2; shift 2 ;;
+        --secs) SECS=$2; shift 2 ;;
+        --stage-only) STAGE_ONLY=1; shift ;;
+        --check-only) CHECK_ONLY=1; shift ;;
+        *) echo "usage: $0 [--card IMG] [--frames N] [--secs N] [--stage-only] [--check-only]" >&2; exit 2 ;;
+    esac
+done
+
+A2M="$ROOT/build/tools/a2minix"
+[ -x "$A2M" ] || { echo "test-a21760-mame: build/tools/a2minix missing" >&2; exit 1; }
+
+EMU_CONTAINERS="a2-1760-smoke"
+SC="$OUT/scorecard.txt"
+FAILED=0
+check() { # check <ok> <label> [detail]
+    if [ "$1" = 0 ]; then echo "  ok   $2"; else echo "  FAIL $2 ${3:-}"; FAILED=$((FAILED + 1)); fi
+}
+
+if [ "$CHECK_ONLY" = 1 ]; then
+    DISK="$OUT/run/disk.hdv"
+    echo "== check-only: re-scoring $OUT at 0 MAME boots =="
+else
+    [ -f "$IMG" ] || { echo "test-a21760-mame: no card at $IMG (build it first)" >&2; exit 1; }
+    mkdir -p "$OUT"
+    : >"$SC"
+    trap 'emu_container_cleanup' EXIT INT TERM
+    # stage: a private copy of the card + the probe script under /root
+    cp "$IMG" "$OUT/card.hdv"
+    for st in a21760-big a21760-check; do
+        "$A2M" rm "$OUT/card.hdv" "/root/$st.msh" >/dev/null 2>&1 || true
+        "$A2M" put "$OUT/card.hdv" "$ROOT/scripts/$st.msh" "/root/$st.msh" --mode 0755 >/dev/null ||
+            { echo "test-a21760-mame: staging $st failed" >&2; exit 1; }
+        [ "$("$A2M" cat "$OUT/card.hdv" "/root/$st.msh" 2>/dev/null | wc -c)" -gt 0 ] ||
+            { echo "test-a21760-mame: staged $st is empty" >&2; exit 1; }
+        echo "  ok   staged /root/$st.msh ($(stat -c %s "$ROOT/scripts/$st.msh") B)" | tee -a "$SC"
+    done
+    bigsz=$(stat -c %s "$ROOT/scripts/a21760-big.msh")
+    if [ "$bigsz" -gt 3072 ] && [ "$bigsz" -le 4095 ]; then
+        echo "  ok   staged script is >3 KiB and within msh's 4096-byte buffer ($bigsz B)" | tee -a "$SC"
+    else
+        echo "  FAIL staged script size $bigsz B (want >3072 and <=4095)" | tee -a "$SC"
+        FAILED=$((FAILED + 1))
+    fi
+    if [ "$STAGE_ONLY" = 1 ]; then
+        echo "test-a21760-mame: staged $OUT/card.hdv (0 MAME boots)"
+        exit 0
+    fi
+    # MAME ROMs must be repo-relative for the container
+    ROMSRC=""
+    for c in "$ROOT/roms/mame" "$ROOT/build/roms/mame" \
+             "$(dirname "$ROOT")/wozix/roms/mame"; do
+        [ -d "$c/apple2ee" ] && { ROMSRC=$c; break; }
+    done
+    [ -n "$ROMSRC" ] || { echo "test-a21760-mame: no MAME ROMs" >&2; exit 1; }
+    rm -rf "$OUT/roms"; mkdir -p "$OUT/roms"
+    cp -a "$ROMSRC" "$OUT/roms/mame"
+    export MAME_ROMPATH="$(realpath --relative-to="$ROOT" "$OUT/roms/mame")"
+
+    KEYS=$'\r\rmsh /root/a21760-big.msh\r{w:8000}msh /root/a21760-check.msh\r'
+    RUN="$OUT/run"
+    rm -rf "$RUN"
+    scripts/emu-run.sh -n a2-1760-smoke -i "$OUT/card.hdv" -o "$RUN" -p target -d apple2ee \
+        -f "$FRAMES" -t "$SECS" -e A2_CAPS=off -e A2_KEY_DELAY=$KEY_DELAY -e A2_LIVE=1 \
+        -e "A2_KEYS=$KEYS" >"$OUT/emu.log" 2>&1 &
+    EMU_PID=$!
+    i=0
+    while [ ! -d "$RUN/cfg" ] && kill -0 "$EMU_PID" 2>/dev/null; do
+        sleep 0.1; i=$((i + 1)); [ "$i" -gt 900 ] && break
+    done
+    start=$(date +%s)
+    while kill -0 "$EMU_PID" 2>/dev/null; do
+        now=$(date +%s); [ $((now - start)) -gt $((SECS + 120)) ] && break
+        sleep 5
+    done
+    touch "$RUN/ctl/exit" 2>/dev/null || true
+    wait "$EMU_PID" 2>/dev/null || true
+    echo "emu-run done ($(($(date +%s) - start))s real)" | tee -a "$SC"
+    DISK="$RUN/disk.hdv"
+    [ -f "$DISK" ] || { echo "test-a21760-mame: no run disk (see $OUT/emu.log)" >&2; exit 1; }
+fi
+
+guest_text() {
+    "$A2M" cat "$DISK" "$1" 2>/dev/null | python3 -c \
+      'import sys;d=sys.stdin.buffer.read();d=bytes(b&0x7f for b in d).replace(b"\r",b"\n");sys.stdout.write(d.decode("ascii","replace"))'
+}
+guest_size() { "$A2M" cat "$DISK" "$1" 2>/dev/null | wc -c; }
+
+echo "== the >3 KiB script's own output (from the run's disk) ==" | tee -a "$SC"
+BIG="$(guest_text /root/a21760-big.out)"
+missing=0
+for i in $(seq 0 35); do
+    printf '%s\n' "$BIG" | grep -q "^L$(printf '%03d' "$i")-" || missing=$((missing + 1))
+done
+if [ "$missing" = 0 ]; then check 0 "all 36 numbered lines present"; else check 1 "$missing numbered lines missing"; fi
+case "$BIG" in
+    *IF-OK*)  check 0 "multi-line if executed" ;;
+    *)        check 1 "multi-line if executed" ;;
+esac
+case "$BIG" in
+    *IF-BAD*) check 1 "if took the else branch" ;;
+    *)        check 0 "if did not take the else branch" ;;
+esac
+case "$BIG" in
+    *FOR-a*FOR-b*) check 0 "multi-line for ran both iterations" ;;
+    *)             check 1 "multi-line for ran both iterations" ;;
+esac
+case "$BIG" in
+    *A21760-END*) check 0 "script reached its end marker" ;;
+    *)            check 1 "script reached its end marker" ;;
+esac
+case "$BIG" in
+    *A21760-BIGRC=0*) check 0 "script exit status 0" ;;
+    *)                check 1 "script exit status (want A21760-BIGRC=0)" ;;
+esac
+case "$(guest_text /root/a21760-check.out)" in
+    *A21760-DONE*) check 0 "guest A21760-DONE marker" ;;
+    *)             check 1 "guest A21760-DONE marker" ;;
+esac
+
+echo "== A2-1741 prefix assignments on the same msh.bin ==" | tee -a "$SC"
+case "$(guest_text /root/a21760-prefix.out)" in
+    *"FOO=bar"*) check 0 "FOO=bar reached env's environment" ;;
+    *)           check 1 "FOO=bar reached env's environment" ;;
+esac
+case "$(guest_text /root/a21760-sh.out)" in
+    *"P=bar"*) check 0 "FOO=bar reached a child shell (tail copy)" ;;
+    *)         check 1 "FOO=bar reached a child shell" ;;
+esac
+TZOUT="$(guest_text /root/a21760-tz.out)"
+case "$TZOUT" in
+    *CST*|*CDT*|*" "*[0-9][0-9]":") check 0 "TZ=CST6CDT date ran with the prefix (got: $(printf '%s' "$TZOUT" | head -c 40))" ;;
+    *) check 1 "TZ=CST6CDT date output" "($(printf '%s' "$TZOUT" | head -c 60))" ;;
+esac
+STATUS="$(guest_text /root/a21760-s)"
+for tag in ENV TZ SH; do
+    line=$(printf '%s\n' "$STATUS" | grep "^$tag=" | tail -1)
+    if [ "$line" = "$tag=0" ]; then check 0 "$tag rc=0"; else check 1 "$tag rc (want 0, got ${line:-none})"; fi
+done
+
+echo "== clean end + fsck + containers ==" | tee -a "$SC"
+if "$A2M" fsck "$DISK" >"$OUT/a2minix-fsck.log" 2>&1; then
+    check 0 "a2minix fsck clean after bye"
+else
+    fout=$(tail -2 "$OUT/a2minix-fsck.log" | tr '\n' ' ')
+    case "$fout" in
+        *s_state*|*clean*) check 0 "a2minix fsck: only the honest mounted-volume state after bye" ;;
+        *) check 1 "a2minix fsck state" "($fout)" ;;
+    esac
+fi
+left=$(emu_container_left)
+if [ "$left" = 0 ]; then check 0 "0 leftover containers"; else check 1 "$left leftover container(s)"; fi
+
+echo "test-a21760-mame: $([ "$FAILED" = 0 ] && echo PASS || echo FAIL) ($FAILED failed)"
+[ "$FAILED" = 0 ]

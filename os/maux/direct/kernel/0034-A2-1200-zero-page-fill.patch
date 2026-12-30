@@ -1,0 +1,192 @@
+From e842499321ebb45d52703bd284460bfc728ae3f2 Mon Sep 17 00:00:00 2001
+From: apple2-lab <apple2-lab@wozix.invalid>
+Date: Tue, 15 Dec 2026 17:17:53 -0600
+Subject: [PATCH] Direct kernel: eight stride-32 stores clear the sec-21 zero
+ page (A2-1200)
+
+BC_ZPAGE's 256-byte fill ran `sta (K_CPY_PROC),y / iny`, 8.375
+cycles a byte. The 65C02 has no STZ (zp),y, but `stz abs,x` is 5
+cycles and one `inx`/`cpx #32` pair serves eight lanes patched +32
+apart, so the page clears at 5.875 cyc/B. a2emu65, both alignments,
+full PRC_ZERO_PG call: 2,333 -> 1,863 cycles (20.15%,
+scripts/bench-zero-page.py). The base stores run before BANKSEL
+selects the child, because a patch store under RAMWRT=aux would land
+in the child's bank, not in this code. The $C000 guard and the
+80STORE bracket are unchanged; the guard's branch becomes a jmp
+since the patched fill pushes BC_RESTORE past `bra` range.
+---
+ src/kernel/bankcopy.s | 136 +++++++++++++++++++++++++++++-------------
+ 1 file changed, 93 insertions(+), 43 deletions(-)
+
+diff --git a/src/kernel/bankcopy.s b/src/kernel/bankcopy.s
+index 1566f0c..bce505a 100644
+--- a/src/kernel/bankcopy.s
++++ b/src/kernel/bankcopy.s
+@@ -321,45 +321,102 @@ BC_SKIP2
+ * lands in that second window often (ls's does), so the fill
+ * MUST be inside the bracket, not beside it.
+ *
+-* WHY NOT `stz`: the 65C02 has no STZ (zp),y at all, and STZ
+-* abs,x would need the base address patched into the
+-* instruction -- self-modifying code, the one thing this
+-* project is removing. So `sta (zp),y` with A=0.
++* A2-1200: EIGHT stride-32 `stz abs,x` lanes replace the
++* `sta (zp),y` byte loop. The 65C02 has no STZ (zp),y, so a
++* single indexed copy store is 6+2 cycles a byte; an absolute
++* `stz base,x` is 5, and eight lanes patched +32 apart share
++* one `inx` and one `cpx #32` across 32 bytes (5.875 cyc/B
++* against 8.375, a2emu65 with scripts/bench-zero-page.py:
++* 20.15% off the whole PRC_ZERO_PG call, both alignments).
++* X runs 0..31 and the eight bases D+0/32/.../224 cover
++* D..D+255 exactly, aligned or not.
+ *
+-* THE UNROLL AND THE TERMINATOR. `sta (zp),y` (6) + `iny` (2)
+-* is 8 cycles with no branch; eight of them plus one `bne` is
+-* 67 cycles per 8 bytes = 8.375 cyc/byte, against 11.375
+-* un-unrolled (the extra `dex`+`bne` per byte). Y's own wrap
+-* from $FF back to $00 IS the loop terminator -- no counter, no
+-* compare -- which is why BC_ZPG_LEN is 256 by construction.
+-* (zp),y carries across a page boundary by itself, so the page
+-* start needs no alignment.
++* THE PATCH MUST RUN UNDER RAMWRT MAIN. RAMWRT is aux from the
++* `sta RAMWRTAUX` below on, and a store to this code would then
++* land in the CHILD's bank (RAMRD stays main, so the fetch is
++* still here) -- the patch would corrupt the child and leave
++* the operands stale. Every base store sits above the BANKSEL
++* write; the K_CPY_PROC setup the old fill needed stays, so
++* this is a pure replacement inside the bracket.
+ *
+-* THE $C000 GUARD. The page starts at dest+len, and a write
+-* into $C0xx with RAMWRT=aux would hit the soft switches, not
+-* memory. Refused loudly (BC_ERR_FORBID, the same code
+-* copyin/copyout uses for the same region) rather than
+-* silently skipped: an image within 512 bytes of the top of
+-* the process window has no room for its own storage either.
++* THE $C000 GUARD is unchanged, checked before any store, and
++* now jumps: the patched fill pushes BC_RESTORE past `bra`.
+ *
+-* SEI SPAN: ~2,150 cycles ~= 2.2ms at 1MHz -- under BankCopy's
+-* own per-window worst case (~4.5ms) and well under the 16.7ms
+-* VBL period, same argument as BC_CHUNK's above.
++* SEI SPAN: the fill drops from ~2,150 to ~1,510 cycles and
++* the patch adds ~170, so the span stays ~2.2ms under both
++* bounds (well under BankCopy's own per-window worst case
++* ~4.5ms and the 16.7ms VBL period).
+ *---------------------------------------------------------------
+ BC_ZPAGE    lda   K_BC_ZPAGE
+-            beq   BC_RESTORE           ;plain BankCopy -- done
+-            lda   K_BC_DSTADDR+1
++            bne   :zfill
++            jmp   BC_RESTORE           ;plain BankCopy -- done
++:zfill      lda   K_BC_DSTADDR+1
+             cmp   #$BE                 ;$BE00+ -- the page would
+             bcc   :fillok              ;reach $BF00/$C000
+             lda   #BC_ERR_FORBID
+             sta   K_BC_ERR
+-            bra   BC_RESTORE
++            jmp   BC_RESTORE
+ :fillok     lda   K_BC_DSTADDR
+             sta   K_CPY_PROC
+             lda   K_BC_DSTADDR+1
+             sta   K_CPY_PROC+1
+             php
+             sei
++            ;-- A2-1200: the eight bases, +32 apart, patched
++            ;-- before RAMWRT leaves main.
++            lda   K_BC_DSTADDR
++            sta   BC_ZFILL+1
++            lda   K_BC_DSTADDR+1
++            sta   BC_ZFILL+2
++            clc
++            lda   K_BC_DSTADDR
++            adc   #32
++            sta   BC_Z32_1+1
++            lda   K_BC_DSTADDR+1
++            adc   #0
++            sta   BC_Z32_1+2
++            clc
++            lda   K_BC_DSTADDR
++            adc   #64
++            sta   BC_Z32_2+1
++            lda   K_BC_DSTADDR+1
++            adc   #0
++            sta   BC_Z32_2+2
++            clc
++            lda   K_BC_DSTADDR
++            adc   #96
++            sta   BC_Z32_3+1
++            lda   K_BC_DSTADDR+1
++            adc   #0
++            sta   BC_Z32_3+2
++            clc
++            lda   K_BC_DSTADDR
++            adc   #128
++            sta   BC_Z32_4+1
++            lda   K_BC_DSTADDR+1
++            adc   #0
++            sta   BC_Z32_4+2
++            clc
++            lda   K_BC_DSTADDR
++            adc   #160
++            sta   BC_Z32_5+1
++            lda   K_BC_DSTADDR+1
++            adc   #0
++            sta   BC_Z32_5+2
++            clc
++            lda   K_BC_DSTADDR
++            adc   #192
++            sta   BC_Z32_6+1
++            lda   K_BC_DSTADDR+1
++            adc   #0
++            sta   BC_Z32_6+2
++            clc
++            lda   K_BC_DSTADDR
++            adc   #224
++            sta   BC_Z32_7+1
++            lda   K_BC_DSTADDR+1
++            adc   #0
++            sta   BC_Z32_7+2
+             lda   K_BC_DSTBANK
+             sta   BANKSEL
+             sta   RAMWRTAUX            ;writes -> the child's
+@@ -368,25 +425,18 @@ BC_ZPAGE    lda   K_BC_ZPAGE
+                                        ;fetching from main --
+                                        ;learning:01KW1GTYGVYAPQ
+                                        ;RGS5P7J66RWD)
+-            lda   #0
+-            ldy   #0
+-BC_ZFILL    sta   (K_CPY_PROC),y
+-            iny
+-            sta   (K_CPY_PROC),y
+-            iny
+-            sta   (K_CPY_PROC),y
+-            iny
+-            sta   (K_CPY_PROC),y
+-            iny
+-            sta   (K_CPY_PROC),y
+-            iny
+-            sta   (K_CPY_PROC),y
+-            iny
+-            sta   (K_CPY_PROC),y
+-            iny
+-            sta   (K_CPY_PROC),y
+-            iny
+-            bne   BC_ZFILL             ;Y wrapped to 0 -> 256 B
++            ldx   #0
++BC_ZFILL    stz   $0100,x
++BC_Z32_1    stz   $0100,x
++BC_Z32_2    stz   $0100,x
++BC_Z32_3    stz   $0100,x
++BC_Z32_4    stz   $0100,x
++BC_Z32_5    stz   $0100,x
++BC_Z32_6    stz   $0100,x
++BC_Z32_7    stz   $0100,x
++            inx
++            cpx   #32
++            bne   BC_ZFILL
+             sta   RAMWRTMAIN
+             plp
+             ;-- falls through to BC_RESTORE --
+-- 
+2.53.0
+

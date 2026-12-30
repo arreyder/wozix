@@ -1,0 +1,27 @@
+# A2-1679: one-boot smoke of /bin/fpgabench + /bin/crc32 on the stock
+# Enhanced //e.
+#
+# Staged at /root/a21679.msh and typed as one command
+# (`msh /root/a21679.msh`), with sync + shutdown inside it.  Every check
+# appends its exit code and output to /root/a21679.log, so the HOST reads
+# the result off the booted volume (a2minix cat /root/a21679.log).
+#
+# With no A2FPGA card the SDK must probe both engines absent, every
+# fpgabench path must take the identical 65C02 software fallback, and
+# /bin/crc32 must print the standard IEEE CRC-32 of its input.
+echo A21679-START > /root/a21679.log
+fpgabench -h >> /root/a21679.log 2>&1
+echo A21679-HELP-RC=$? >> /root/a21679.log
+fpgabench --status >> /root/a21679.log 2>&1
+echo A21679-STATUS-RC=$? >> /root/a21679.log
+fpgabench --verify --no-offload >> /root/a21679.log 2>&1
+echo A21679-VERIFY-RC=$? >> /root/a21679.log
+crc32 /bin/fpgabench >> /root/a21679.log 2>&1
+echo A21679-CRC32-RC=$? >> /root/a21679.log
+crc32 --no-offload /bin/fpgabench >> /root/a21679.log 2>&1
+echo A21679-CRC32N-RC=$? >> /root/a21679.log
+crc32 -h >/dev/null 2>&1
+echo A21679-CRC32H-RC=$? >> /root/a21679.log
+echo A21679-DONE >> /root/a21679.log
+sync
+shutdown

@@ -1,0 +1,601 @@
+From 411ac833427dcf24ab41a65532bd35669e4ab7c9 Mon Sep 17 00:00:00 2001
+From: agent-8 <agent-8@wozix.invalid>
+Date: Sat, 19 Dec 2026 09:52:48 -0600
+Subject: [PATCH] find: read 30-char Minix v2 names through a wide READDIRW
+ record (A2-1972)
+
+A2-1920 synthesizes 56-byte ProDOS directory entries for a direct-boot
+Minix directory that holds a name over 15 characters: the standard 39
+bytes, e[39] = the full length 16..30, e[40..54] = the characters after
+the standard 15.  find read those directories with readdir.s, whose one
+record shape (RD_SIZE=32, RD_NAME 16) can only carry 15 characters, so
+a walk printed '/root/cogs-ab-bench.m' for a 21-character name.
+
+readdir.s gains a second record LAYOUT, not a second walk:
+
+  * READDIRW is the wide door.  RD_FOFF (0 classic / 15 wide) is the
+    only state it adds; the door stores it, and one code path serves
+    both layouts because an RDW_* field offset is exactly the RD_*
+    offset + 15 -- what the name field's growth does to everything
+    after it.  A field store lands in the wide cell by construction.
+  * inside a 56-byte entry (:scan already has RD_ENTLEN from the key
+    block), e[39] > 15 sets the record length to min(e[39], 30) and
+    RDWIDE; the name-copy loop takes characters 15.. from e[40..54].
+    A classic entry, or e[39] <= 15, keeps the standard path.
+  * the case word runs out of bits after 15 shifts, so continuation
+    characters are never case-folded -- same as msh's walk (A2-1920).
+  * post-name stores go through PTR2 = PTR0 + RD_FOFF (RD_GFIELD /
+    RD_SYNPTR) because Merlin's indirect indexed store needs a
+    zero-page pointer; the source stays on PTR1.
+  * readsyn.s fills the classic layout as before and now writes its
+    post-name fields through RD_SYNPTR.  sh reaches the walkers
+    directly (shpth2.s, no readdir.s linked), so it stores RD_FOFF=0
+    before its call; READDIRW stores 15 for find.
+
+find is the only READDIRW caller: RD_RECORD is RDW_SIZE, the record is
+read with RDW_* offsets, BUILDCHILD's FULLPATH grows to
+MLI_PTH_MAXLN+32 (a 30-char name plus '/' and NUL), and the -name /
+-type tests see the whole name.  Every classic consumer (ls, du, df,
+diff, sh, ld, rm, mv, cp, cptree) keeps its 32-byte record and its
+byte-identical call shape; READDIR itself stores RD_FOFF=0 and behaves
+exactly as before.
+
+Built: find.bin 8436 B (+123), all ten readdir.s consumers assemble,
+their dum-arena tripwires hold.
+---
+ inc/readdir.equ    |  20 +++++++
+ src/bin/find.s     |  25 +++++----
+ src/bin/findact.s  |   9 +--
+ src/bin/findtop.s  |   8 ++-
+ src/bin/shpth2.s   |   4 ++
+ src/liba/libabss.s |  15 +++++
+ src/liba/readdir.s | 134 ++++++++++++++++++++++++++++++++++++---------
+ src/liba/readsyn.s |  54 +++++++++++++-----
+ 8 files changed, 213 insertions(+), 56 deletions(-)
+
+diff --git a/inc/readdir.equ b/inc/readdir.equ
+index b1b79f3..90b9d26 100644
+--- a/inc/readdir.equ
++++ b/inc/readdir.equ
+@@ -26,6 +26,26 @@ RD_MTIME    equ   25        ;2  mod_time, little-endian, RAW
+ RD_BLOCKS   equ   27        ;2  blocks_used, appended in old pad
+ RD_SIZE     equ   32
+ 
++* -- A2-1972: the WIDE record. A direct-boot Minix directory that
++* -- holds a name over 15 characters is synthesized with 56-byte
++* -- ProDOS entries; e[39] is the full length (16..30) and
++* -- e[40..54] the characters after the standard 15 (A2-1920).
++* -- READDIRW fills THIS layout instead of RD_*: the name field is
++* -- 31 bytes (30 chars + NUL) and every field after it moves +15.
++* -- Only find uses it so far; READDIR (RD_*) is unchanged for
++* -- every other consumer. See readdir.s's OWN header for the
++* -- layout documentation -- only the equates live here.
++RDW_LEN     equ   0         ;1  name length (0..30)
++RDW_NAME    equ   1         ;31 name + NUL, case-decoded
++RDW_FTYPE   equ   RD_FTYPE+15   ;32
++RDW_STYPE   equ   RD_STYPE+15   ;33
++RDW_EOF     equ   RD_EOF+15     ;35 (3)
++RDW_MDATE   equ   RD_MDATE+15   ;38 (2)
++RDW_MTIME   equ   RD_MTIME+15   ;40 (2)
++RDW_BLOCKS  equ   RD_BLOCKS+15  ;42 (2)
++RDW_SIZE    equ   48        ;44 used, 4 pad -- same alignment
++                            ;role RD_SIZE's 3 pad plays
++
+ * -- docs/DEVFS.md, 2026-09-30: RD_STYPE_BLK/RD_STYPE_CHR moved
+ * -- here for the SAME reason as the five offsets above --
+ * -- lsprint.s/lstop.s (ls.s's own front/print halves) `put`
+diff --git a/src/bin/find.s b/src/bin/find.s
+index d8ef36a..a9fd951 100644
+--- a/src/bin/find.s
++++ b/src/bin/find.s
+@@ -92,10 +92,11 @@
+ * side of the tradeoff (documented, not accidental).
+ *
+ * ProDOS pathnames cap at 64 characters; with 15-char component
+-* names the reachable depth is a handful of levels, so 8 frames
+-* is ample -- exceeding it is a LOUD failure (stderr message,
+-* exit 2), never a silently truncated walk. The 64-char cap is
+-* an MLI-CALL limit, not an on-disk one (prefix + partial
++* names (30 on the probe's wide Minix v2 entries -- A2-1920/
++* A2-1972) the reachable depth is a handful of levels, so 8
++* frames is ample -- exceeding it is a LOUD failure (stderr
++* message, exit 2), never a silently truncated walk. The 64-char
++* cap is an MLI-CALL limit, not an on-disk one (prefix + partial
+ * pathname reach 128, TRM ch. 2), so a walk CAN meet a child
+ * whose full path no MLI call could open: that entry prints
+ * "find: <path>: pathname too long" to stderr, forces exit 1,
+@@ -186,15 +187,17 @@ EVSTKSZ     equ   140       ;EVALSTACK bytes -- 2/frame, room
+ * -- FULLPATH is sized to BUILDCHILD's own worst case, not to
+ * -- the MLI's: a full PATHBUF (MLI_PTH_MAXLN chars -- PARSE
+ * -- bounds the argv route and CP_FULLPATH only ever copies a
+-* -- checked path) + '/' + a 15-char ProDOS name + NUL. The
++* -- checked path) + '/' + a 30-char name (the widest an RDW_*
++* -- record carries, A2-1972; a classic 15-char record just
++* -- leaves the tail unused) + NUL. The
+ * -- 64-char MLI limit is enforced AFTER the build, at one
+ * -- choke point (BUILDCHILD's carry), because "too long for
+ * -- an MLI path" is a per-ENTRY condition the walk reports
+ * -- and survives -- a 64-char directory with a long-named
+ * -- child is legal on disk (prefix+partial reach 128; TRM
+ * -- ch. 2) and used to overrun this buffer into MLIPATH.
+-FP_BUFLEN   equ   MLI_PTH_MAXLN+17
+-FPMINSZ     equ   MLI_PTH_MAXLN+17
++FP_BUFLEN   equ   MLI_PTH_MAXLN+32
++FPMINSZ     equ   MLI_PTH_MAXLN+32
+ * -- FPMINSZ restates the writers' sum INDEPENDENTLY of
+ * -- FP_BUFLEN so the arena tripwire below still fires if
+ * -- FP_BUFLEN itself is ever edited down.
+@@ -260,8 +263,10 @@ FPMINSZ     equ   MLI_PTH_MAXLN+17
+ *    build cannot overrun; the MLI 64-char limit is a CARRY
+ *    verdict at the same routine, and an over-long child is
+ *    reported and skipped, never copied onward.
+-*  - RD_RECORD: written whole by READDIR before WALK reads it
+-*    (READDIR's own contract -- readdir.s's header).
++*  - RD_RECORD: written whole by READDIRW before WALK reads it
++*    (READDIRW's own contract -- readdir.s's header). find uses
++*    the wide door (A2-1972) so a 30-char Minix v2 name stays
++*    whole; RDW_* is the record's layout.
+ *  - EXECTPL/PWORD: written by TOKENIZE's own -exec/word
+ *    handling (findexpr.s) before ACT_EXEC/BUILD_EXECV ever run
+ *    (a token only reaches ACT_EXEC if TOKENIZE built it, so the
+@@ -325,7 +330,7 @@ EXWSTATUS   ds    1
+ DS_PLEN     ds    FIND_MAXDEP
+ DS_RESN     ds    FIND_MAXDEP*2
+ 
+-RD_RECORD   ds    RD_SIZE
++RD_RECORD   ds    RDW_SIZE  ;the wide record -- READDIRW fills it
+ EXECTPL     ds    FIND_MAXEXEC*FIND_EXSTRD
+ EXECARGV    ds    FIND_MAXEXA*2
+ 
+diff --git a/src/bin/findact.s b/src/bin/findact.s
+index 5be9ef2..5de6dfd 100644
+--- a/src/bin/findact.s
++++ b/src/bin/findact.s
+@@ -217,9 +217,10 @@ BUILD_EXECV lda   PTR0
+ * entry LOUDLY and never CP_FULLPATH/MKPATH it. The copy itself
+ * cannot overrun: FULLPATH is FP_BUFLEN bytes, the sum of this
+ * routine's writers' own maxima (PATHLEN <= MLI_PTH_MAXLN by
+-* CHKPATHARG's bound and the carry contract here; RD_NAME is
+-* at most 15 chars + NUL, readdir.s's record layout, which is
+-* ProDOS's own on-disk name field). CLOBBERS: A, X, Y.
++* CHKPATHARG's bound and the carry contract here; RDW_NAME is
++* at most 30 chars + NUL, readdir.s's WIDE record layout
++* (A2-1972), which is the probe's Minix v2 name ceiling).
++* CLOBBERS: A, X, Y.
+ *---------------------------------------------------------------
+ BUILDCHILD  ldx   #0
+ :cp1        cpx   PATHLEN
+@@ -232,7 +233,7 @@ BUILDCHILD  ldx   #0
+             sta   FULLPATH,x
+             inx
+             ldy   #0
+-:cp2        lda   RD_RECORD+RD_NAME,y
++:cp2        lda   RD_RECORD+RDW_NAME,y
+             sta   FULLPATH,x
+             beq   :cp2done
+             inx
+diff --git a/src/bin/findtop.s b/src/bin/findtop.s
+index 4595b46..da70fd6 100644
+--- a/src/bin/findtop.s
++++ b/src/bin/findtop.s
+@@ -221,7 +221,9 @@ WALK        jsr   MKPATHBUF
+ *---------------------------------------------------------------
+ :mainloop   lda   #<RD_RECORD
+             ldx   #>RD_RECORD
+-            jsr   READDIR
++            jsr   READDIRW          ;wide record (A2-1972): names
++                                    ;reach 30 chars on the wide
++                                    ;Minix v2 entries
+             bcc   :haveent           ;bcs/jmp trampoline -- the
+             jmp   :leveldone         ;too-long path below pushed
+                                      ;:leveldone out of range
+@@ -239,7 +241,7 @@ WALK        jsr   MKPATHBUF
+             bne   :mainloop
+             inc   CURRESN+1
+             bra   :mainloop
+-:fits       ldy   #RD_STYPE
++:fits       ldy   #RDW_STYPE
+             lda   RD_RECORD,y
+             cmp   #STYP_DIR
+             beq   :edir
+@@ -284,7 +286,7 @@ WALK        jsr   MKPATHBUF
+ :ecpr       lda   PRUNEFLAG
+             bne   :mainloop           ;pruned -- never descend,
+                                       ;whatever kind it is
+-            ldy   #RD_STYPE
++            ldy   #RDW_STYPE
+             lda   RD_RECORD,y
+             cmp   #STYP_DIR
+             bne   :mainloop           ;plain file -- next entry
+diff --git a/src/bin/shpth2.s b/src/bin/shpth2.s
+index bb1e500..50ccaab 100644
+--- a/src/bin/shpth2.s
++++ b/src/bin/shpth2.s
+@@ -587,6 +587,10 @@ GLOB_APPEND lda   CURQFLAG
+             lda   #>GREC                 ;record's name is GNAME
+             sta   PTR0+1
+             lda   RD_DFD                 ;the mode SYN_OPEN set
++            stz   RD_FOFF                ;classic RD_* record --
++                                         ;sh links no readdir.s,
++                                         ;so it states the layout
++                                         ;RD_SYNPTR reads (A2-1972)
+             jsr   RD_READSYN
+             bcs   :sorted
+             jsr   GLOB_TRY
+diff --git a/src/liba/libabss.s b/src/liba/libabss.s
+index 7c03458..8093c02 100644
+--- a/src/liba/libabss.s
++++ b/src/liba/libabss.s
+@@ -391,6 +391,21 @@ RD_CASELO   ds    1
+ RD_CASEHI   ds    1
+ RD_DONEFLAG ds    1
+ RD_DONEERR  ds    1
++* -- A2-1972 wide door. RD_FOFF is the record LAYOUT offset in
++* -- the destination record: 0 for the classic RD_* shape
++* -- (READDIR, and shpth2.s's direct RD_READSYN call -- it
++* -- stores 0 there), 15 for the wide RDW_* shape (READDIRW --
++* -- every post-name field moves up by the name field's growth;
++* -- RDW_FTYPE = RD_FTYPE+15 and so on). Stored at a door and
++* -- read after, or stored by shpth2.s before its call; a
++* -- direct caller sets it as part of the call. RDWIDE is
++* -- per-ENTRY (1 = this raw entry really carries the e[40..54]
++* -- continuation); :scan stores 0 at the door and only sets it
++* -- after e[39] has been read as 16..30. The field base is
++* -- PTR0 + RD_FOFF, computed when needed (RD_GFIELD /
++* -- RD_SYNPTR) rather than kept as a pointer cell.
++RD_FOFF     ds    1
++RDWIDE      ds    1
+ 
+ * -- readdir.s's three MLI parmlists, each CONTIGUOUS. OPENDIR
+ * -- stores every constant field (see this block's header) and
+diff --git a/src/liba/readdir.s b/src/liba/readdir.s
+index 2b40b89..fbed219 100644
+--- a/src/liba/readdir.s
++++ b/src/liba/readdir.s
+@@ -46,6 +46,15 @@
+ *            active entries, THIS call filled nothing); carry
+ *            set, A<>0 = a READ failed (A=errno) -- directory
+ *            is left OPEN, caller should still CLOSEDIR.
++*  READDIRW  same contract, but the destination is an
++*            RDW_SIZE-byte WIDE record (A2-1972): a name of up
++*            to 30 characters lands whole in RDW_NAME, drawn
++*            from the 56-byte wide entries A2-1920 synthesizes
++*            for such names (e[39] = length 16..30, e[40..54]
++*            = the characters after the standard 15). The
++*            classic RD_* path is untouched -- callers of
++*            READDIR (ls, du, df, ...) keep their 15-char
++*            record and their binaries do not change shape.
+ *  CLOSEDIR  no IN. Closes the fd OPENDIR opened. Call exactly
+ *            once per successful OPENDIR, whether READDIR ran to
+ *            exhaustion or the caller stopped early.
+@@ -55,6 +64,7 @@
+ * change):
+ *   RD_LEN    1  name length
+ *   RD_NAME  16  name chars (high-bit) + NUL, CASE-DECODED
++*               (RDW_NAME is 31: 30 chars + NUL, A2-1972)
+ *   RD_FTYPE  1  file_type
+ *   RD_STYPE  1  storage_type (high nibble of the entry's own
+ *               offset-0 byte -- NEW: ls.s's private ENTRIES
+@@ -75,7 +85,7 @@
+ * -- above their `put` of this file, and real Merlin-8 rejects
+ * -- a forward `equ` reference in an immediate operand. The
+ * -- layout above is still the documentation; only the equates
+-* -- moved.
++* -- moved (including the RDW_* set, A2-1972).
+ 
+ *---------------------------------------------------------------
+ * SYNTHETIC MODE -- docs/DEVFS.md, 2026-09-30; the walks
+@@ -223,8 +233,23 @@ CLOSEDIR    lda   RD_DFD
+ *---------------------------------------------------------------
+ * READDIR
+ *---------------------------------------------------------------
+-READDIR     sta   PTR0
++READDIR     pha
++            stz   RD_FOFF          ;classic RD_* record layout
++            bra   :rdentry
++READDIRW    pha
++            lda   #15              ;wide RDW_* record layout
++            sta   RD_FOFF
++:rdentry    pla
++            sta   PTR0
+             stx   PTR0+1
++            stz   RDWIDE
++* -- RD_FOFF picks where the post-name fields go: PTR0 for the
++* -- classic layout, PTR0+15 for the wide one. One code path
++* -- below serves both because every field offset is RD_* and
++* -- RDW_* = RD_*+15 (inc/readdir.equ). RD_GFIELD computes
++* -- PTR2 = PTR0 + RD_FOFF at the store sites: an indirect
++* -- indexed store NEEDS a zero-page pointer, and PTR2 is the
++* -- only one this module holds across the copy. --
+             lda   RD_DFD
+             bpl   RD_READREAL
+             jmp   RD_READSYN       ;readsyn.s; A = the mode
+@@ -242,7 +267,37 @@ RD_READREAL ldy   RD_DONEFLAG
+             beq   :skip
+             and   #$0F
+             sta   RD_NAMLEN
+-            bne   :havelen
++            beq   :skip
++* -- A2-1972: on the wide door, a 56-byte entry can carry the
++* -- continuation. e[39] is authoritative once it says 16..30
++* -- (the synthesized block is internally consistent); a
++* -- classic 39-byte block, or one with e[39] <= 15, keeps the
++* -- standard 15-char name -- the backward-compatible path. --
++            lda   RD_FOFF
++            beq   :havelen
++            lda   RD_ENTLEN
++            cmp   #40
++            bcc   :havelen
++            ldy   #39
++            lda   (PTR1),y
++            cmp   #16
++            bcc   :havelen
++            cmp   #31
++            bcc   :wlen
++            lda   #30
++:wlen       sta   RD_NAMLEN
++            lda   #1
++            sta   RDWIDE
++:havelen    jsr   RD_GFIELD
++            ldy   #0
++            lda   (PTR1),y
++            lsr   a
++            lsr   a
++            lsr   a
++            lsr   a
++            ldy   #RD_STYPE
++            sta   (PTR2),y
++            bra   :haveentry
+ :skip       jsr   RD_ADVANCE
+             bcc   :scan
+             sta   RD_DONEERR
+@@ -253,18 +308,11 @@ RD_READREAL ldy   RD_DONEFLAG
+             rts
+ 
+ *-- an active entry sits at PTR1 -- copy every field into the
+-*-- caller's record (PTR0), case-decoding the name as we go
+-*-- (same bit-consuming algorithm ls.s's old PRINTENTNAME used,
+-*-- just running once here instead of once per print). --
+-:havelen    ldy   #0
+-            lda   (PTR1),y
+-            lsr   a
+-            lsr   a
+-            lsr   a
+-            lsr   a
+-            ldy   #RD_STYPE
+-            sta   (PTR0),y
+-            lda   RD_NAMLEN
++*-- caller's record (PTR0 for the name, PTR2 for the post-name
++*-- fields, A2-1972), case-decoding the name as we go (same
++*-- bit-consuming algorithm ls.s's old PRINTENTNAME used, just
++*-- running once here instead of once per print). --
++:haveentry  lda   RD_NAMLEN
+             ldy   #RD_LEN
+             sta   (PTR0),y
+ 
+@@ -283,9 +331,22 @@ RD_READREAL ldy   RD_DONEFLAG
+ :cpname     lda   RD_CHARIDX
+             cmp   RD_NAMLEN
+             beq   :cpnamedone
++* -- character 15 and up live at entry offsets 40..54 in a wide
++* -- entry; 0..14 stay where they always were. The case word
++* -- below runs out of bits after 15 shifts, so continuation
++* -- characters are never case-folded -- same as msh's walk. --
++            cmp   #15
++            bcc   :cplow
++            lda   RDWIDE
++            beq   :cplow
++            lda   RD_CHARIDX
++            clc
++            adc   #25              ;15 -> 40, 16 -> 41, ...
++            bra   :cpfetch
++:cplow      lda   RD_CHARIDX
+             clc
+             adc   #1               ;name starts at offset 1
+-            tay
++:cpfetch    tay
+             lda   (PTR1),y
+             ora   #$80
+             pha
+@@ -314,46 +375,47 @@ RD_READREAL ldy   RD_DONEFLAG
+             lda   #0
+             sta   (PTR0),y          ;NUL terminator
+ 
++            jsr   RD_GFIELD
+             ldy   #$10
+             lda   (PTR1),y
+             ldy   #RD_FTYPE
+-            sta   (PTR0),y
++            sta   (PTR2),y
+             ldy   #$13
+             lda   (PTR1),y
+             ldy   #RD_BLOCKS
+-            sta   (PTR0),y
++            sta   (PTR2),y
+             ldy   #$14
+             lda   (PTR1),y
+             ldy   #RD_BLOCKS+1
+-            sta   (PTR0),y
++            sta   (PTR2),y
+             ldy   #$15
+             lda   (PTR1),y
+             ldy   #RD_EOF
+-            sta   (PTR0),y
++            sta   (PTR2),y
+             ldy   #$16
+             lda   (PTR1),y
+             ldy   #RD_EOF+1
+-            sta   (PTR0),y
++            sta   (PTR2),y
+             ldy   #$17
+             lda   (PTR1),y
+             ldy   #RD_EOF+2
+-            sta   (PTR0),y
++            sta   (PTR2),y
+             ldy   #$21
+             lda   (PTR1),y
+             ldy   #RD_MDATE
+-            sta   (PTR0),y
++            sta   (PTR2),y
+             ldy   #$22
+             lda   (PTR1),y
+             ldy   #RD_MDATE+1
+-            sta   (PTR0),y
++            sta   (PTR2),y
+             ldy   #$23
+             lda   (PTR1),y
+             ldy   #RD_MTIME
+-            sta   (PTR0),y
++            sta   (PTR2),y
+             ldy   #$24
+             lda   (PTR1),y
+             ldy   #RD_MTIME+1
+-            sta   (PTR0),y
++            sta   (PTR2),y
+ 
+             inc   RD_ACNT
+             bne   :adv
+@@ -374,6 +436,26 @@ RD_READREAL ldy   RD_DONEFLAG
+                                       ;above is deferred to the
+                                       ;NEXT call
+ 
++*---------------------------------------------------------------
++* RD_GFIELD -- PTR2 := PTR0 + RD_FOFF, the destination base for
++* every post-name field store. The stores below are all
++* `sta (PTR2),y` because Merlin's indirect indexed store takes
++* a ZERO-PAGE pointer; a base held in the arena cannot be used
++* directly, only loaded into one. One latch serves both record
++* layouts: RD_FOFF is 0 on READDIR (classic) or 15 on READDIRW
++* (wide), and every field keeps its own RD_* offset, which
++* lands on the RDW_* cell in the wide layout by construction.
++* CLOBBERS: A, PTR2.
++*---------------------------------------------------------------
++RD_GFIELD   lda   PTR0
++            clc
++            adc   RD_FOFF
++            sta   PTR2
++            lda   PTR0+1
++            adc   #0
++            sta   PTR2+1
++            rts
++
+ *---------------------------------------------------------------
+ * RD_ADVANCE -- move PTR1 to the next raw slot, reading a fresh
+ * block when the current one is exhausted. First checks whether
+diff --git a/src/liba/readsyn.s b/src/liba/readsyn.s
+index 9d5618e..71f3f57 100644
+--- a/src/liba/readsyn.s
++++ b/src/liba/readsyn.s
+@@ -77,6 +77,25 @@ SYN_OPEN    sta   RD_OPARM_PATH
+ :notsyn     sec
+             rts
+ 
++*---------------------------------------------------------------
++* RD_SYNPTR -- PTR2 := PTR0 + RD_FOFF: this file's own copy of
++* readdir.s's RD_GFIELD (A2-1972). It cannot share that label:
++* sh reaches the walkers through RD_READSYN DIRECTLY (shpth2.s)
++* and never links readdir.s, and a direct caller sets PTR0 to
++* its record itself, so the base must come from PTR0. shpth2.s
++* clears RD_FOFF (classic RD_* record, the only shape sh
++* reads); READDIRW sets 15 (find's wide RDW_* record).
++* CLOBBERS: A, PTR2.
++*---------------------------------------------------------------
++RD_SYNPTR   lda   PTR0
++            clc
++            adc   RD_FOFF
++            sta   PTR2
++            lda   PTR0+1
++            adc   #0
++            sta   PTR2+1
++            rts
++
+ RD_READSYN  cmp   #RD_SYN_DEV
+             bne   :nd
+             jmp   RD_READDEV
+@@ -105,13 +124,18 @@ RD_SYN_DEVLST
+ 
+ *---------------------------------------------------------------
+ * RD_ZEROSIZE -- zero a fresh record's RD_EOF/RD_MDATE/RD_MTIME/
+-* RD_BLOCKS (9 bytes, offsets RD_EOF..RD_BLOCKS+1) at (PTR0) --
+-* every synthetic record (a volume, `dev`, or a device) reports
+-* zero size/date. CLOBBERS: A, Y.
++* RD_BLOCKS (9 bytes, offsets RD_EOF..RD_BLOCKS+1) at the
++* caller's post-name field base (PTR0 + RD_FOFF: 0 on the
++* classic door, +15 on READDIRW -- A2-1972), latched into PTR2
++* because
++* an indirect indexed store needs zero page. Every synthetic
++* record (a volume, `dev`, or a device) reports zero size/date.
++* CLOBBERS: A, Y, PTR2.
+ *---------------------------------------------------------------
+-RD_ZEROSIZE ldy   #RD_EOF
++RD_ZEROSIZE jsr   RD_SYNPTR
++            ldy   #RD_EOF
+             lda   #0
+-:zloop      sta   (PTR0),y
++:zloop      sta   (PTR2),y
+             iny
+             cpy   #RD_EOF+9
+             bne   :zloop
+@@ -130,8 +154,9 @@ RD_ZEROSIZE ldy   #RD_EOF
+ *---------------------------------------------------------------
+ RD_READMNT  lda   RD_ENTLEN
+             cmp   RD_FCNT
+-            bcs   RD_RREOF
+-            ldx   RD_ENTLEN
++            bcc   :mntgo
++            jmp   RD_RREOF         ;out of bcs range since
++:mntgo      ldx   RD_ENTLEN       ;A2-1972's field base
+             inc   RD_ENTLEN
+             lda   RD_DIRBUF,x
+             and   #3
+@@ -182,12 +207,13 @@ RD_RRNAME   pha
+             tay
+             lda   #0
+             sta   (PTR0),y
++            jsr   RD_SYNPTR
+             ldy   #RD_FTYPE
+             lda   #$0F
+-            sta   (PTR0),y
++            sta   (PTR2),y
+             ldy   #RD_STYPE
+             pla
+-            sta   (PTR0),y
++            sta   (PTR2),y
+             jsr   RD_ZEROSIZE
+             clc
+             rts
+@@ -273,12 +299,13 @@ RD_READDEV  lda   RD_EPB
+             tay
+             lda   #0
+             sta   (PTR0),y
++            jsr   RD_SYNPTR
+             ldy   #RD_FTYPE
+             lda   #0
+-            sta   (PTR0),y
++            sta   (PTR2),y
+             ldy   #RD_STYPE
+             lda   #RD_STYPE_CHR
+-            sta   (PTR0),y
++            sta   (PTR2),y
+             jsr   RD_ZEROSIZE
+             clc
+             rts
+@@ -329,12 +356,13 @@ RD_READDEV  lda   RD_EPB
+             iny
+             lda   #0
+             sta   (PTR0),y
++            jsr   RD_SYNPTR
+             ldy   #RD_FTYPE
+             lda   #0
+-            sta   (PTR0),y
++            sta   (PTR2),y
+             ldy   #RD_STYPE
+             lda   #RD_STYPE_BLK
+-            sta   (PTR0),y
++            sta   (PTR2),y
+             jsr   RD_ZEROSIZE
+             clc
+             rts
+-- 
+2.53.0
+

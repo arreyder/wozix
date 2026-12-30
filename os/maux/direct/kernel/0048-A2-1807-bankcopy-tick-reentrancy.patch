@@ -1,0 +1,128 @@
+From 4fee76faf1552c0952c27ca5d8bac07e77cde732 Mon Sep 17 00:00:00 2001
+From: agent-3 <agent-3@wozix.invalid>
+Date: Fri, 18 Dec 2026 14:00:14 -0600
+Subject: [PATCH] A2-1807: the tick keeps the console poll off an in-flight
+ BankCopy
+
+BankCopy is not re-entrant: its K_BC_* parameters, the saved 80STORE
+(K_BC_SAVE80), K_BOUNCEBUF and the K_CPY_* window cells are global, and
+IRQs are open between its masked windows.  The tick's TTY_POLL reaches
+BankCopy (TTY_COOK1 -> TTY_ED_CMIT -> TTY_EDH_SAV on a line end;
+TTY_PUT_BYTE -> CSI -> VC_SWITCH -> VC_SAVE_X/VC_LOAD_X).  A tick landing
+inside a process-context copy overwrote the outer call's state: the
+nested copy saved "80STORE off" (the outer had cleared it) into the same
+K_BC_SAVE80, so the outer copy then restored 80STORE OFF -- every later
+80-column write that relies on 80STORE+PAGE2 to reach the aux half went
+astray -- and a bank->bank outer copy could resume with the nested
+call's DSTBANK/DSTADDR or a rewritten bounce buffer.
+
+- bankcopy.s: K_BC_BUSY, set at BC_ENTRY, cleared at BC_RESTORE (every
+  exit, including the empty-length and refusal paths, goes there).
+- tty.s TTY_TICK: while K_BC_BUSY, skip TTY_POLL (the key waits in the
+  latch/ring); otherwise save K_BC_SRCKIND..K_BC_ZPAGE and K_CPY_* to a
+  static area around the poll, so a caller interrupted between its
+  K_BC_* setup and its jsr BankCopy keeps its parameters.  SER_TICK and
+  SLP_TICK still run every tick.  Static, not stacked (the tick cannot
+  nest; kernel stack low-water ~$0196 vs the $0180 floor).
+---
+ src/kernel/bankcopy.s | 15 ++++++++++++++-
+ src/kernel/tty.s      | 36 +++++++++++++++++++++++++++++++++++-
+ 2 files changed, 49 insertions(+), 2 deletions(-)
+
+diff --git a/src/kernel/bankcopy.s b/src/kernel/bankcopy.s
+index bce505a..8e0551c 100644
+--- a/src/kernel/bankcopy.s
++++ b/src/kernel/bankcopy.s
+@@ -83,6 +83,16 @@ K_BC_SAVEHI   ds    1        ;incoming RDHIRES bit (ditto)
+ * -- field exists. DSTKIND must be BANK (both spawn call sites
+ * -- are); a main-side dest would need no bank window at all.
+ K_BC_ZPAGE    ds    1
++*-- A2-1807: nonzero while a BankCopy is in flight (BC_ENTRY sets it,
++*-- BC_RESTORE clears it on every exit).  BankCopy is NOT re-entrant:
++*-- its parameters, the saved 80STORE (K_BC_SAVE80), K_BOUNCEBUF and the
++*-- K_CPY_* window cells are global, and IRQs are open between its masked
++*-- windows.  The tick (tty.s TTY_TICK) reads this flag and keeps the
++*-- console poll -- which can reach BankCopy (history save, VC_SWITCH) --
++*-- off while it is set; when it is clear, TTY_TICK saves and restores
++*-- the parameter block around the poll so a caller interrupted between
++*-- its K_BC_* setup and its jsr BankCopy keeps its values.
++K_BC_BUSY     ds    1
+ 
+ * -- the bank<->bank staging page (docs/MEMMAP.md K_BNCBF_SIZE).
+ * -- K_BOUNCEBUF is NOT assembled here: it is a 256-byte
+@@ -128,9 +138,11 @@ BC_DSTHZ    sta   K_BC_DSTADDR+1
+ BankCopyZ   lda   #1
+             sta   K_BC_ZPAGE
+             bra   BC_ENTRY
+ 
+ BankCopy    stz   K_BC_ZPAGE     ;every OTHER caller in the tree
+ BC_ENTRY
++            lda   #1                    ;A2-1807/A2-1860: in flight; shared by
++            sta   K_BC_BUSY             ;both entries (A2-1821: was dead code)
+             ;-- capture incoming switch state (contract:
+             ;restore-exact,
+             ;-- see CONTRACT above) BEFORE touching anything --
+@@ -458,4 +470,5 @@ BC_RESTORE  ;-- restore-exact tail (CONTRACT above): 80STORE
+             sta   SET80STORE
+             bra   :done
+ :off        sta   CLR80STORE
+-:done       rts
++:done       stz   K_BC_BUSY             ;A2-1807: every exit comes here
++            rts
+diff --git a/src/kernel/tty.s b/src/kernel/tty.s
+index 421a2b2..c39b56b 100644
+--- a/src/kernel/tty.s
++++ b/src/kernel/tty.s
+@@ -526,6 +526,13 @@ TTY_SHDW_TAP
+             inc   VC_OSHDW_LEN
+ :done       rts
+ 
++*-- A2-1807: TTY_TICK's save areas for the BankCopy parameter block
++*-- (K_BC_SRCKIND..K_BC_ZPAGE, contiguous in bankcopy.s) and K_CPY_*.
++*-- Static, not stacked: the tick cannot nest (the ISR runs masked) and
++*-- the kernel stack's low-water mark is ~$0196 against a $0180 floor.
++TT_BCN      equ   K_BC_ZPAGE-K_BC_SRCKIND+1
++TT_BCSAV    ds    TT_BCN
++TT_CPSAV    ds    6
+ * See K.TTY.TXT: "TTY_TICK -- the K_TICK_HOOK entry point."
+ TTY_TICK
+             lda   PRC_BYTE
+@@ -552,7 +559,34 @@ TTY_TICK
+             bra   :nf1
+ :rst        jsr   TTY_FLTOGL
+             stz   TTY_FLSH
+-:nf1        jsr   TTY_POLL
++:nf1        lda   K_BC_BUSY   ;A2-1807: a process-context BankCopy
++            bne   :nopoll     ;is mid-flight -- its globals, the saved
++                              ;80STORE and K_BOUNCEBUF are live, and the
++                              ;poll can reach BankCopy (TTY_EDH_SAV,
++                              ;VC_SWITCH): skip it; the key waits in the
++                              ;latch/ring for the next tick
++            ldx   #TT_BCN-1   ;caller may be between its K_BC_* setup
++:bcs        lda   K_BC_SRCKIND,x ;and jsr BankCopy: save the block
++            sta   TT_BCSAV,x
++            dex
++            bpl   :bcs
++            ldx   #5
++:cps        lda   K_CPY_PROC,x ;and the COPYIN/COPYOUT cells ($F7-$FC)
++            sta   TT_CPSAV,x
++            dex
++            bpl   :cps
++            jsr   TTY_POLL
++            ldx   #TT_BCN-1
++:bcr        lda   TT_BCSAV,x
++            sta   K_BC_SRCKIND,x
++            dex
++            bpl   :bcr
++            ldx   #5
++:cpr        lda   TT_CPSAV,x
++            sta   K_CPY_PROC,x
++            dex
++            bpl   :cpr
++:nopoll
+             jsr   SER_TICK    ;ser.s -> SER_POLL: the 6551,
+                               ;if the SSC was detected at boot
+             lda   K_SLP_ARM   ;SLEEP-1: a sleep deadline
+-- 
+2.53.0
+

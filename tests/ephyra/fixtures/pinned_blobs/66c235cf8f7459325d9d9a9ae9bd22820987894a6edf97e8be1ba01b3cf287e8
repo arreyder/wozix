@@ -1,0 +1,229 @@
+#!/usr/bin/env python3
+"""A2-1789 -- maux text-decode differential for awk, tac and less.
+
+Every tool must read a shell-redirected text file (maux encoding: every byte
+`| 0x80`, LF stored as 0x8D) exactly like the same bytes through a pipe, and
+exactly like the decoded text through any fd.  The canonical rule is
+`c = raw & 0x7F; if (c == '\\r') c = '\\n'` (sdkmaux/llvm-mos/rw.c for fds
+0-2, bsort.c:184, msh.c:562).
+
+For each logical fixture the matrix is
+    encoding: plain ASCII | maux (| 0x80, LF -> 0x8D) | literal CR line ends
+    leg:      file operand | stdin (fd 0)
+    build:    plain cc -O2   | ASan+UBSan
+and every run must match a Python reference computed on the *decoded* text
+byte for byte, with exit code 0.  less runs its non-tty ("piped") render
+path because stdout is a pipe.
+
+  python3 -I -B scripts/test-a21789-text-decode.py [--keep]
+
+Exit status 0 = all checks passed.
+"""
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+WORK = ROOT / 'build/a21789-diff'
+
+CC = 'cc'
+PLAIN = ['-std=c99', '-O2', '-w']
+SAN = ['-std=c99', '-O1', '-g', '-w', '-fsanitize=address,undefined',
+       '-fno-sanitize-recover=all']
+ENV = {**os.environ, 'ASAN_OPTIONS': 'detect_leaks=0'}
+
+
+def mxenc(data):
+    """How the shell stores text: every byte | 0x80, LF stored as 0x0D."""
+    return bytes((0x0D if c == 0x0A else c) | 0x80 for c in data)
+
+
+def mxdec(data):
+    """Canonical maux text decode: mask bit 7, CR (0x0D/0x8D) -> LF."""
+    return bytes(0x0A if (c & 0x7F) == 0x0D else (c & 0x7F) for c in data)
+
+
+def enc_cr(data):
+    """Literal CR line ends (a verbatim Apple II text file)."""
+    return data.replace(b'\n', b'\r')
+
+
+# ------------------------------------------------------------------ refs ----
+
+
+def ref_awk_print(text):
+    recs = text.split(b'\n')
+    if text.endswith(b'\n'):
+        recs = recs[:-1]
+    if text == b'':
+        recs = []
+    return b''.join(r + b'\n' for r in recs)
+
+
+def ref_awk_nr(text):
+    recs = text.split(b'\n')
+    if text.endswith(b'\n'):
+        recs = recs[:-1]
+    if text == b'':
+        recs = []
+    return b''.join(b'%d %s\n' % (i + 1, r) for i, r in enumerate(recs))
+
+
+def ref_tac(text):
+    """Reverse the line order, keeping each line's terminator."""
+    if text == b'':
+        return b''
+    lines, cur = [], b''
+    for ch in text.split(b'\n')[:-1]:
+        lines.append(ch + b'\n')
+    if not text.endswith(b'\n'):
+        lines.append(text.split(b'\n')[-1])
+    return b''.join(reversed(lines))
+
+
+def ref_less(text, nums):
+    if text == b'':
+        return b''
+    lines = text.split(b'\n')
+    if text.endswith(b'\n'):
+        lines = lines[:-1]
+    out = bytearray()
+    for i, l in enumerate(lines):
+        if nums:
+            out += b'%4d ' % (i + 1)
+        out += l + b'\n'
+    return bytes(out)
+
+
+# ----------------------------------------------------------------- cases ----
+# (name, logical text, argv-file (with {f} placeholder), argv-stdin, ref)
+AWK_CASES = [
+    ('lines', b'a\nb\nc\n', ['awk', '{ print }', '{f}'], ['awk', '{ print }'],
+     ref_awk_print),
+    ('fields', b'a b\tc\nx  y\n', ['awk', '{ print }', '{f}'],
+     ['awk', '{ print }'], ref_awk_print),
+    ('nofinal', b'one\ntwo', ['awk', '{ print }', '{f}'], ['awk', '{ print }'],
+     ref_awk_print),
+    ('empty', b'', ['awk', '{ print }', '{f}'], ['awk', '{ print }'],
+     ref_awk_print),
+    ('spaces', b'  lead\ntrail  \n', ['awk', '{ print }', '{f}'],
+     ['awk', '{ print }'], ref_awk_print),
+    ('nr', b'a\n\nb\n', ['awk', '{ print NR, $0 }', '{f}'],
+     ['awk', '{ print NR, $0 }'], ref_awk_nr),
+]
+
+TAC_CASES = [
+    ('lines', b'a\nb\nc\n', ['tac', '{f}'], ['tac'], ref_tac),
+    ('nofinal', b'one\ntwo', ['tac', '{f}'], ['tac'], ref_tac),
+    ('empty', b'', ['tac', '{f}'], ['tac'], ref_tac),
+    ('one', b'only\n', ['tac', '{f}'], ['tac'], ref_tac),
+    ('spaces', b'  spaced  \nplain\n', ['tac', '{f}'], ['tac'], ref_tac),
+]
+
+LESS_CASES = [
+    ('lines', b'l1\nl2\nl3\n', ['less', '{f}'], ['less'], ref_less, False),
+    ('blank', b'x\n\nz\n', ['less', '{f}'], ['less'], ref_less, False),
+    ('nofinal', b'noln', ['less', '{f}'], ['less'], ref_less, False),
+    ('empty', b'', ['less', '{f}'], ['less'], ref_less, False),
+    ('numbered', b'a\nb\nc\nd\n', ['less', '-N', '{f}'], ['less', '-N'],
+     ref_less, True),
+    ('forty', b''.join(b'line %02d\n' % i for i in range(40)),
+     ['less', '{f}'], ['less'], ref_less, False),
+]
+
+TOOLS = {'awk': AWK_CASES, 'tac': TAC_CASES, 'less': LESS_CASES}
+
+
+def build(tool, kind):
+    exe = WORK / f'{tool}-{kind}'
+    args = [CC] + (PLAIN if kind == 'plain' else SAN)
+    if tool == 'awk':
+        args += ['-I', str(ROOT / 'apps/maux')]
+    if tool == 'less':
+        args += ['-include', 'getopt.h', '-D_GNU_SOURCE']
+    args += ['-o', str(exe), str(ROOT / f'apps/maux/{tool}.c')]
+    r = subprocess.run(args, capture_output=True, text=True)
+    if r.returncode != 0:
+        sys.exit(f'{tool} {kind}: build failed\n{r.stderr}')
+    return exe
+
+
+def run(exe, argv, cwd, stdin=b''):
+    p = subprocess.run([str(exe)] + argv, cwd=cwd, input=stdin,
+                       capture_output=True, env=ENV)
+    return p.returncode, p.stdout, p.stderr
+
+
+def main():
+    keep = '--keep' in sys.argv
+    if WORK.exists():
+        shutil.rmtree(WORK)
+    WORK.mkdir(parents=True)
+    exes = {}
+    for tool in TOOLS:
+        for kind in ('plain', 'asan'):
+            exes[(tool, kind)] = build(tool, kind)
+    checks = 0
+    failures = []
+
+    def check(label, got, want):
+        nonlocal checks
+        checks += 1
+        if got != want:
+            failures.append(f'{label}: got {got[:90]!r} want {want[:90]!r}')
+
+    for tool, cases in TOOLS.items():
+        for name, text, argv_f, argv_s, ref, *rest in cases:
+            nums = rest[0] if rest else False
+            for enc_name, encoded in (('plain', text), ('maux', mxenc(text)),
+                                      ('cr', enc_cr(text))):
+                decoded = mxdec(encoded)
+                want = ref(decoded, nums) if tool == 'less' \
+                    else ref(decoded)
+                d = WORK / f'{tool}-{name}-{enc_name}'
+                d.mkdir(exist_ok=True)
+                fx = d / 'f'
+                fx.write_bytes(encoded)
+                if tool == 'awk' and name == 'nr':
+                    af = d / 'prog.awk'
+                    af.write_bytes(mxenc(b'{ print NR, $0 }'))
+                    argv_file = ['-f', 'prog.awk', 'f']
+                else:
+                    argv_file = [a.replace('{f}', 'f') for a in argv_f][1:]
+                argv_stdin = [a.replace('{f}', 'f') for a in argv_s][1:]
+                for kind in ('plain', 'asan'):
+                    exe = exes[(tool, kind)]
+                    rc, out, err = run(exe, argv_file, d)
+                    checks += 1
+                    if rc != 0 or out != want or err:
+                        failures.append(
+                            f'{tool} {kind} {name}/{enc_name} file: '
+                            f'rc={rc} out={out[:80]!r} err={err[:80]!r}')
+                    rc, out, err = run(exe, argv_stdin, d, stdin=encoded)
+                    checks += 1
+                    if rc != 0 or out != want or err:
+                        failures.append(
+                            f'{tool} {kind} {name}/{enc_name} stdin: '
+                            f'rc={rc} out={out[:80]!r} err={err[:80]!r}')
+    # error leg: a missing file must fail loudly, never print a record
+    for tool in TOOLS:
+        for kind in ('plain', 'asan'):
+            margv = ['{ print }', 'missing-xyz'] if tool == 'awk' \
+                else ['missing-xyz']
+            rc, out, err = run(exes[(tool, kind)], margv, WORK)
+            checks += 1
+            if rc == 0 or not err:
+                failures.append(f'{tool} {kind} missing file: rc={rc} '
+                                f'err={err[:60]!r}')
+    print(f'test-a21789-text-decode: {checks} checks, {len(failures)} failures')
+    for f in failures[:16]:
+        print('  FAIL', f)
+    if not keep:
+        shutil.rmtree(WORK, ignore_errors=True)
+    return 1 if failures else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

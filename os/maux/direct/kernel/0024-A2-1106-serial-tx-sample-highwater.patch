@@ -1,0 +1,65 @@
+From 1989634481603cb69fba45c44106273d1183efa3 Mon Sep 17 00:00:00 2001
+From: apple2-lab <apple2-lab@wozix.invalid>
+Date: Tue, 15 Dec 2026 01:53:35 -0600
+Subject: [PATCH] Direct kernel: the masked-TX serial sampler respects the RX
+ high water (A2-1106)
+
+SER_SAMPLE -- the 6551 receiver probe SER_TXWAIT runs inside every
+transmit window -- called SER_TAKE unconditionally, unlike SER_POLL
+(which stops reading at SER_HIWATER and holds the sender). A burst
+arriving during a long write window walked SER_BYTES to 255, where
+SER_TAKE dropped the byte into NET_STATB+4 and the SLIP frame lost it.
+
+On the A2-1106 merged P4.10c line the flat layout changed the window
+timing enough to trip this deterministically (ssc-burst: drops=3,
+59/60 replies, 13/13 runs; both parents clean).
+
+Fix: at the high water the sample asserts the same RTS hold SER_POLL's
+:xoff does (inline: SER_HOLD reaches SER_SAMPLE through its tail jump)
+and then still takes, because the peer may deliver its in-flight
+allowance after RTS goes high; SER_TAKE drops only at 255, sixty-three
+bytes above the watermark. Cost +21 B flat.
+---
+ src/kernel/ser.s | 26 +++++++++++++++++++++++---
+ 1 file changed, 23 insertions(+), 3 deletions(-)
+
+diff --git a/src/kernel/ser.s b/src/kernel/ser.s
+index b4903b4..fe3701d 100644
+--- a/src/kernel/ser.s
++++ b/src/kernel/ser.s
+@@ -154,9 +154,29 @@ SER_SAMPLE  ldx   SER_BASELO
+             beq   :done
+             ldy   NET_ON
+             beq   :done
+-            pha
+-            jsr   SER_TAKE
+-            pla
++            pha                     ;keep the status for the caller
++*-- A2-1106: this masked-TX sampler must respect the ring's high
++*-- water like SER_POLL does. Without it a burst arriving during a
++*-- write window walks SER_BYTES to 255 and SER_TAKE drops the byte
++*-- (NET_STATB+4); on the merged P4.10c line the layout tipped that
++*-- window into three drops and one lost SLIP frame. At the water
++*-- mark, hold the sender first (SER_HOLD's body inline, because its
++*-- tail jump re-enters this probe), then still take: the peer may
++*-- deliver its in-flight allowance after RTS goes high, and
++*-- SER_TAKE drops only at 255, sixty-three bytes above here.
++            lda   SER_BYTES
++            cmp   #SER_HIWATER
++            bcc   :take
++            lda   #1
++            sta   SER_HELD
++            ldx   SER_BASELO
++            inx
++            inx
++            stx   :cmd+1
++            lda   #SER_CMD_OFF
++:cmd        sta   $C0AA           ;absolute COMMAND store
++:take       jsr   SER_TAKE
++:out        pla
+ :done       rts
+ 
+ *---------------------------------------------------------------
+-- 
+2.53.0
+

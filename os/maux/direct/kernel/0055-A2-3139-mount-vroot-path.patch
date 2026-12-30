@@ -1,0 +1,57 @@
+From c93bfc832b0ff9a272bab4725def556d2aa3da3a Mon Sep 17 00:00:00 2001
+From: Agent 6 <agent-6@wozix.invalid>
+Date: Mon, 21 Dec 2026 14:30:45 -0600
+Subject: [PATCH] A2-3139: SYS_VROOT mount ops pass Main-side paths to Bank 59
+
+The mount wrapper gives SYS_VROOT a user-bank pointer for op 1/2, and
+op 6 an output pointer there, but 0039/0043 forwarded the raw pointer to
+the Bank-59 VFS. Its pd_cin/pd_cout hooks reach Main only, so path_arg
+read the wrong bytes and returned E_PATH (0x40); MNTROW wrote Main at
+the user address instead of the caller's buffer.
+
+
+Copy ops 1/2 into PRC_PATHBUF with PCPY_MLI_RAW and point the MLI
+parmlist there using PRC_PBUF_PARM. Retain A2-3306's separate op 6
+Main-side row staging in PRC_PARM+6 and its caller copyout.
+
+KERN-01 contracts:
+* Carry: bcs :perr4 falls through with C=0 and PRC_PBUF_PARM (0019)
+is only lda/sta/lda/sta/rts, which preserves carry, so lda #$F0 +
+adc PRC_PARM selects $F1 for op 1 and $F2 for op 2.
+* Serialization: VR_OTHER runs in the SYS_VROOT syscall context. The
+door (ffpage.s SEI -> KRN_ENTRY) keeps interrupts masked while
+PCPY_MLI_RAW fills the kernel-private PRC_PATHBUF; :send then raises
+K_NOSWITCH before CLI and the MLI call, so no task switch or nested
+syscall can reuse PRC_PATHBUF while Bank 59 reads the staged path.
+* Error/stack: PCPY_MLI_RAW rejects a path length >= 65 (or an invalid
+user read) with C=1 before K_NOSWITCH is raised; bcs :perr4 reaches a
+bare rts. PCPY_MLI_RAW and PRC_PBUF_PARM each balance their own
+JSR/RTS frame, so page-1 stack depth is unchanged on success and error.
+---
+ src/kernel/procdev.s | 12 ++++++------
+ 1 file changed, 6 insertions(+), 6 deletions(-)
+
+diff --git a/src/kernel/procdev.s b/src/kernel/procdev.s
+--- a/src/kernel/procdev.s
++++ b/src/kernel/procdev.s
+@@ -782,14 +782,14 @@ VR_OTHER
+ *-- VROOT parmlist passes through as the MLI parms: $F1 mount,
+ *-- $F2 umount, $F3 the table rows. The Disk ][ bookkeeping
+ *-- these replace has no ProDOS to serve on this kernel.
+-:mount      lda   PRC_PARM
+-            cmp   #1
+-            bne   :umount
+-            lda   #$F1
+-            bra   :send
+-:umount     lda   #$F2
++*-- A2-3139: Bank 59 reads Main only, so stage the user path.
++:mount      jsr   PCPY_MLI_RAW
++            bcs   :perr4
++            jsr   PRC_PBUF_PARM
++            lda   #$F0
++            adc   PRC_PARM
+             bra   :send
+ *-- A2-3306: the op 6 pointer is the caller's AUX address and
+ *-- Bank 59 writes only Main: give it PRC_PARM+6 and keep the
+ *-- caller's in +4 (a Main write there hit the IRQ exit).
+ :mntrow     lda   PRC_PARM+1

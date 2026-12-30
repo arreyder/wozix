@@ -1,0 +1,5 @@
+# A2-925 nested level 1: run by the driver; runs level 2.
+echo NEST-LEVEL-1
+msh /root/soak-a2925-n2.msh
+echo N2-RC=$?
+echo NEST-LEVEL-1-DONE

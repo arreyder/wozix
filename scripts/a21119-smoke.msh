@@ -1,0 +1,13 @@
+echo A21119-START > /root/a21119.log
+uname -a >> /root/a21119.log 2>&1
+echo TMPFSPROBE > /tmp/a21119-tmp
+cat /tmp/a21119-tmp >> /root/a21119.log 2>&1
+echo TMPFS-READBACK-DONE >> /root/a21119.log
+ls -l /tmp >> /root/a21119.log 2>&1
+df /tmp >> /root/a21119.log 2>&1
+df / >> /root/a21119.log 2>&1
+ps >> /root/a21119.log 2>&1
+ls /bin >> /root/a21119.log 2>&1
+echo A21119-DONE >> /root/a21119.log
+sync
+shutdown

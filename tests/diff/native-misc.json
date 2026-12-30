@@ -1,0 +1,409 @@
+{
+ "suite": "native-misc",
+ "image": "build/disks/maux-unix.po",
+ "reference_versions": [
+  "gnucp",
+  "gnumv",
+  "gnurmdir",
+  "gnuenv",
+  "gnupr",
+  "patch",
+  "gnurealpath",
+  "gnuunexpand",
+  "gnutimeout",
+  "xargs"
+ ],
+ "cases": [
+  {
+   "name": "cp-file",
+   "args": [
+    "/bin/cp",
+    "a",
+    "b"
+   ],
+   "ref_args": [
+    "gnucp",
+    "a",
+    "b"
+   ],
+   "files": {
+    "a": {
+     "text": "hello\n"
+    }
+   },
+   "input": "hicr"
+  },
+  {
+   "name": "cp-overwrite",
+   "args": [
+    "/bin/cp",
+    "a",
+    "b"
+   ],
+   "ref_args": [
+    "gnucp",
+    "a",
+    "b"
+   ],
+   "files": {
+    "a": {
+     "text": "new\n"
+    },
+    "b": {
+     "text": "old\n"
+    }
+   },
+   "input": "hicr"
+  },
+  {
+   "name": "cp-missing",
+   "args": [
+    "/bin/cp",
+    "nope",
+    "b"
+   ],
+   "ref_args": [
+    "gnucp",
+    "nope",
+    "b"
+   ]
+  },
+  {
+   "name": "cp-no-dest",
+   "args": [
+    "/bin/cp",
+    "a"
+   ],
+   "ref_args": [
+    "gnucp",
+    "a"
+   ],
+   "files": {
+    "a": {
+     "text": "x\n"
+    }
+   },
+   "input": "hicr",
+   "known": "maux cp may report the missing-destination error differently from GNU cp"
+  },
+  {
+   "name": "mv-file",
+   "args": [
+    "/bin/mv",
+    "a",
+    "b"
+   ],
+   "ref_args": [
+    "gnumv",
+    "a",
+    "b"
+   ],
+   "files": {
+    "a": {
+     "text": "hello\n"
+    }
+   },
+   "input": "hicr"
+  },
+  {
+   "name": "mv-overwrite",
+   "args": [
+    "/bin/mv",
+    "a",
+    "b"
+   ],
+   "ref_args": [
+    "gnumv",
+    "a",
+    "b"
+   ],
+   "files": {
+    "a": {
+     "text": "new\n"
+    },
+    "b": {
+     "text": "old\n"
+    }
+   },
+   "input": "hicr"
+  },
+  {
+   "name": "mv-missing",
+   "args": [
+    "/bin/mv",
+    "nope",
+    "b"
+   ],
+   "ref_args": [
+    "gnumv",
+    "nope",
+    "b"
+   ]
+  },
+  {
+   "name": "rmdir-file",
+   "args": [
+    "/bin/rmdir",
+    "a"
+   ],
+   "ref_args": [
+    "gnurmdir",
+    "a"
+   ],
+   "files": {
+    "a": {
+     "text": "x\n"
+    }
+   },
+   "input": "hicr",
+   "known": "maux rmdir is ProDOS MLI_DESTROY ($C1): removes an empty dir or a plain file, exit 0; GNU refuses non-directories (exit 1)"
+  },
+  {
+   "name": "rmdir-missing",
+   "args": [
+    "/bin/rmdir",
+    "nope"
+   ],
+   "ref_args": [
+    "gnurmdir",
+    "nope"
+   ]
+  },
+  {
+   "name": "env-set",
+   "args": [
+    "/bin/env",
+    "FOO=bar",
+    "/bin/echo",
+    "hi"
+   ],
+   "ref_args": [
+    "gnuenv",
+    "FOO=bar",
+    "/bin/echo",
+    "hi"
+   ]
+  },
+  {
+   "name": "env-missing",
+   "args": [
+    "/bin/env",
+    "/nonexistent-xyz"
+   ],
+   "ref_args": [
+    "gnuenv",
+    "/nonexistent-xyz"
+   ],
+   "known": "env exec-not-found exit code and message differ between maux and GNU env"
+  },
+  {
+   "name": "pr-t",
+   "args": [
+    "/bin/pr",
+    "-t",
+    "a"
+   ],
+   "ref_args": [
+    "gnupr",
+    "-t",
+    "a"
+   ],
+   "files": {
+    "a": {
+     "text": "one\ntwo\nthree\n"
+    }
+   },
+   "input": "hicr"
+  },
+  {
+   "name": "pr-two",
+   "args": [
+    "/bin/pr",
+    "-t",
+    "-2",
+    "a"
+   ],
+   "ref_args": [
+    "gnupr",
+    "-t",
+    "-2",
+    "a"
+   ],
+   "files": {
+    "a": {
+     "text": "a\nb\nc\nd\n"
+    }
+   },
+   "input": "hicr"
+  },
+  {
+   "name": "patch-apply",
+   "args": [
+    "/bin/patch",
+    "-i",
+    "p.diff",
+    "a"
+   ],
+   "ref_args": [
+    "patch",
+    "-i",
+    "p.diff",
+    "a"
+   ],
+   "files": {
+    "a": {
+     "text": "one\ntwo\n"
+    },
+    "p.diff": {
+     "text": "--- a\n+++ a\n@@ -1,2 +1,2 @@\n one\n-two\n+TWO\n"
+    }
+   },
+   "known": "maux patch reports apply/reject diagnostics differently from GNU patch; target file bytes are the oracle"
+  },
+  {
+   "name": "realpath-file",
+   "args": [
+    "/bin/realpath",
+    "a"
+   ],
+   "ref_args": [
+    "gnurealpath",
+    "a"
+   ],
+   "files": {
+    "a": {
+     "text": "x\n"
+    }
+   },
+   "input": "hicr",
+   "known": "realpath prints the absolute path, which embeds the working directory (guest /tmp/dt/cN vs host temp dir)"
+  },
+  {
+   "name": "realpath-missing",
+   "args": [
+    "/bin/realpath",
+    "nope"
+   ],
+   "ref_args": [
+    "gnurealpath",
+    "nope"
+   ],
+   "known": "realpath failure message/exit differ; the absolute-path output is cwd-dependent"
+  },
+  {
+   "name": "unexpand-leading",
+   "args": [
+    "/bin/unexpand",
+    "a"
+   ],
+   "ref_args": [
+    "gnuunexpand",
+    "a"
+   ],
+   "files": {
+    "a": {
+     "text": "        x\n        y\n"
+    }
+   },
+   "input": "hicr"
+  },
+  {
+   "name": "unexpand-all",
+   "args": [
+    "/bin/unexpand",
+    "-a",
+    "a"
+   ],
+   "ref_args": [
+    "gnuunexpand",
+    "-a",
+    "a"
+   ],
+   "files": {
+    "a": {
+     "text": "a        b\nc        d\n"
+    }
+   },
+   "input": "hicr"
+  },
+  {
+   "name": "timeout-ok",
+   "args": [
+    "/bin/timeout",
+    "5",
+    "/bin/echo",
+    "hi"
+   ],
+   "ref_args": [
+    "gnutimeout",
+    "5",
+    "/bin/echo",
+    "hi"
+   ]
+  },
+  {
+   "name": "timeout-zero",
+   "args": [
+    "/bin/timeout",
+    "0",
+    "/bin/sleep",
+    "1"
+   ],
+   "ref_args": [
+    "gnutimeout",
+    "0",
+    "/bin/sleep",
+    "1"
+   ],
+   "known": "GNU timeout exits 124 when the limit trips; maux timeout's signal/exit mapping may differ"
+  },
+  {
+   "name": "xargs-echo",
+   "args": [
+    "/bin/xargs",
+    "/bin/echo"
+   ],
+   "ref_args": [
+    "xargs",
+    "/bin/echo"
+   ],
+   "stdin": {
+    "text": "a b c\n"
+   },
+   "input": "hicr"
+  },
+  {
+   "name": "xargs-n1",
+   "args": [
+    "/bin/xargs",
+    "-n1",
+    "/bin/echo"
+   ],
+   "ref_args": [
+    "xargs",
+    "-n1",
+    "/bin/echo"
+   ],
+   "stdin": {
+    "text": "a b c\n"
+   },
+   "input": "hicr"
+  },
+  {
+   "name": "xargs-empty",
+   "args": [
+    "/bin/xargs",
+    "/bin/echo"
+   ],
+   "ref_args": [
+    "xargs",
+    "/bin/echo"
+   ],
+   "stdin": {
+    "text": ""
+   },
+   "input": "hicr",
+   "known": "empty stdin: GNU xargs still runs the command once with no arguments"
+  }
+ ]
+}

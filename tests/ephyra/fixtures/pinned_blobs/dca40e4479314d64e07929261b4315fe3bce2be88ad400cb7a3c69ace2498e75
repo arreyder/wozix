@@ -1,0 +1,1821 @@
+#!/usr/bin/env python3
+"""A2-1696: matched a2emu65 cycle benchmarks for the seq and base64 tools.
+
+Same shape as scripts/bench-core-cycles.py (A2-1080): each tool's source is
+compiled twice -- the base commit's version and the working tree's -- with the
+same workload appended, so the tool's own functions are callable and
+production codegen is preserved.  The workload drives the tool's real code
+path (seq through its argument parser and output loop, base64 through its
+encode/decode loops) over deterministic fixtures.
+
+The tool's I/O entry points are replaced with -D in the tool's own translation
+unit, so no maux syscall is ever executed: every byte the tool emits lands in
+a fixed .bss output buffer that is dumped and compared byte for byte between
+the two builds, and the emitted byte count must match too.  The cycle delta is
+the proof; the call counters (one per stub invocation) show how many guest
+write/putchar calls each build makes.
+
+  python3 -I -B scripts/bench-userland-cycles.py [--tools seq,base64]
+      [--base 0303be45] [--rounds N] [--keep]
+
+The stubs are deliberately trivial (bounds check + store) so the measured
+cycles are the tool's own code; a real maux write() costs several hundred
+cycles more than the stub call, so the guest-side win is larger than the
+stub-based delta (reported as the call-count drop).
+"""
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+EMU = Path('~/wozix/tools/a2emu65')
+NM = ROOT / 'toolchains/.install/llvm-mos-repaired/bin/llvm-nm'
+CLANG = 'sdk/maux/bin/mos-maux-clang'
+BASE = '0303be45'
+ROUNDS = 16
+OUT = 32768
+
+WORKLOADS = {}
+
+# ------------------------------------------------------------------ seq -----
+WORKLOADS['seq'] = ("""
+#include <unistd.h>
+
+static volatile unsigned char s_out[%(out)d];
+static unsigned long s_len, s_writes, s_ret;
+
+/* capture the byte stream at the maux write() boundary; the tool's stdout
+ * path stays real (ministdio putchar/fputs for the base build), so the
+ * measured cycles include the actual stdio cost and s_writes counts the
+ * guest write() calls each build makes */
+ssize_t write(int fd, const void *p, size_t n)
+{
+    const unsigned char *q = (const unsigned char *)p;
+    size_t i;
+    (void)fd;
+    ++s_writes;
+    for (i = 0; i < n; ++i) {
+        if (s_len < sizeof s_out)
+            s_out[s_len] = q[i];
+        ++s_len;
+    }
+    return (ssize_t)n;
+}
+
+static char s_a0[] = "seq", s_a1[] = "1", s_a2[] = "100";
+static char s_aw[] = "-w", s_am[] = "-s", s_ac[] = ",";
+static char *s_v1[] = { s_a0, s_a1, s_a2, 0 };              /* seq 1 100 */
+static char *s_v2[] = { s_a0, s_aw, s_a1, s_a2, 0 };        /* seq -w 1 100 */
+static char *s_v3[] = { s_a0, s_am, s_ac, s_a1, s_a2, 0 };  /* seq -s , 1 100 */
+
+static void s_workload(unsigned rounds)
+{
+    unsigned r;
+    for (r = 0; r < rounds; ++r) {
+        s_ret += (unsigned long)seq_prod_main(3, s_v1);
+        s_ret += (unsigned long)seq_prod_main(4, s_v2);
+        s_ret += (unsigned long)seq_prod_main(5, s_v3);
+    }
+}
+""" % {'out': OUT}, [])
+
+# ------------------------------------------------------------- hexdump -----
+WORKLOADS['hexdump'] = ("""
+#include <unistd.h>
+
+static volatile unsigned char h_out[%(out)d];
+static unsigned char h_row[16];
+static unsigned long h_len, h_writes, h_ret;
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    const unsigned char *q = (const unsigned char *)p;
+    size_t i;
+    (void)fd;
+    ++h_writes;
+    for (i = 0; i < n; ++i) {
+        if (h_len < sizeof h_out)
+            h_out[h_len] = q[i];
+        ++h_len;
+    }
+    return (ssize_t)n;
+}
+
+static const int h_modes[7] = { MODE_DEF, MODE_X, MODE_C, MODE_B,
+                                MODE_CH, MODE_D, MODE_O };
+
+static void h_workload(unsigned rounds)
+{
+    unsigned r, m, i;
+    for (i = 0; i < sizeof h_row; ++i)
+        h_row[i] = (unsigned char)(i * 19 + 3);
+    h_row[0] = 0;
+    h_row[1] = (unsigned char)'A';
+    h_row[2] = 0x7F;
+    h_row[3] = (unsigned char)'\\n';
+    for (r = 0; r < rounds; ++r) {
+        for (m = 0; m < 7; ++m) {
+            mode = h_modes[m];
+            print_row(0x1234UL + r, h_row, 16);
+            print_row(0x2000UL + r, h_row, 5);   /* short row + padding */
+        }
+    }
+    h_ret += (unsigned long)mode;
+}
+""" % {'out': OUT}, [])
+
+# --------------------------------------------------------------- stat ------
+WORKLOADS['stat'] = (r"""
+#include <unistd.h>
+
+static volatile unsigned char t_out[32768];
+static unsigned long t_len, t_writes;
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    const unsigned char *q = (const unsigned char *)p;
+    size_t i;
+    (void)fd;
+    ++t_writes;
+    for (i = 0; i < n; ++i) {
+        if (t_len < sizeof t_out)
+            t_out[t_len] = q[i];
+        ++t_len;
+    }
+    return (ssize_t)n;
+}
+
+static char t_name[] = "/bin/sha256sum";
+static struct stat t_st;
+static const char *t_fmts[] = {
+    "%n %s %b %F %a %f %u %g",
+    "%s %n",
+    "%n",
+    "mode=%a type=%F size=%s blocks=%b uid=%u gid=%g",
+    "name=%n size=%s",
+    "%%literal%% %n",
+    "%q %n",
+    "plain text with no directives",
+    "%F/%a/%f/%u/%g"
+};
+
+static void t_workload(unsigned rounds)
+{
+    unsigned r, i;
+    t_st.st_mode = 0100644;
+    t_st.st_size = 12345;
+    t_st.st_uid = 0;
+    t_st.st_gid = 0;
+    for (r = 0; r < rounds; ++r) {
+        for (i = 0; i < sizeof t_fmts / sizeof t_fmts[0]; ++i) {
+            t_st.st_mode = (r & 1) ? 0040755 : 0100644;
+            t_st.st_size = 1000 + (long)r * 7 + (long)i;
+            t_st.st_uid = r & 3;
+            t_st.st_gid = i & 3;
+            print_fmt(t_fmts[i], t_name, &t_st);
+        }
+        print_default(t_name, &t_st);
+        t_st.st_mode = 0040755;
+        print_default("/tmp", &t_st);
+        t_st.st_mode = 0020666;
+        print_default("/dev/tty", &t_st);
+    }
+}
+""", [])
+
+# ----------------------------------------------------------------- jq ------
+WORKLOADS['jq'] = (r"""
+#include <unistd.h>
+
+static volatile unsigned char j_out[8192];
+static unsigned long j_len, j_writes, j_ret;
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    const unsigned char *q = (const unsigned char *)p;
+    size_t i;
+    (void)fd;
+    ++j_writes;
+    for (i = 0; i < n; ++i) {
+        if (j_len < sizeof j_out)
+            j_out[j_len] = q[i];
+        ++j_len;
+    }
+    return (ssize_t)n;
+}
+
+static const char *j_docs[] = {
+    "{\"a\":[1,2,3],\"b\":{\"c\":\"hello\",\"d\":true},\"e\":null,\"f\":12345,\"g\":[{\"h\":\"x\"},{\"h\":\"y\"}]}",
+    "[1,2,3,4,5,6,7,8,9,10]",
+    "{\"x\":[true,false,null,0,1]}",
+    "\"just a string\"",
+    "12345"
+};
+
+static void j_workload(unsigned rounds)
+{
+    unsigned r, i, len;
+    for (r = 0; r < rounds; ++r) {
+        for (i = 0; i < sizeof j_docs / sizeof j_docs[0]; ++i) {
+            len = (unsigned)strlen(j_docs[i]);
+            memcpy(g_in, j_docs[i], len + 1);
+            j_ret += (unsigned long)run_one(g_in, len, ".", 0, 1);
+            memcpy(g_in, j_docs[i], len + 1);
+            j_ret += (unsigned long)run_one(g_in, len, ".", 0, 0);
+        }
+    }
+}
+""", [])
+
+# -------------------------------------------------------------- rgrep ------
+WORKLOADS['rgrep'] = (r"""
+#include <unistd.h>
+
+static volatile unsigned char r_out[32768];
+static unsigned char r_in[4096];
+static unsigned r_inlen, r_pos;
+static volatile unsigned long r_len, r_writes, r_ret;
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    const unsigned char *q = (const unsigned char *)p;
+    size_t i;
+    (void)fd;
+    ++r_writes;
+    for (i = 0; i < n; ++i) {
+        if (r_len < sizeof r_out)
+            r_out[r_len] = q[i];
+        ++r_len;
+    }
+    return (ssize_t)n;
+}
+
+ssize_t read(int fd, void *p, size_t n)
+{
+    unsigned char *q = (unsigned char *)p;
+    unsigned i;
+    (void)fd;
+    if (r_pos >= r_inlen) {
+        r_pos = 0;
+        return 0;
+    }
+    if (n > r_inlen - r_pos)
+        n = r_inlen - r_pos;
+    if (n > 255)
+        n = 255;
+    for (i = 0; i < n; ++i)
+        q[i] = r_in[r_pos + i];
+    r_pos += n;
+    return (ssize_t)n;
+}
+
+static char r_block[] = "alpha one two|gamma beta two|alpha three four|delta five six";
+static char r_pat[] = "alpha";
+
+static void r_workload(unsigned rounds)
+{
+    unsigned r, i;
+    r_inlen = 0;
+    for (i = 0; i < 8; ++i) {
+        int k;
+        for (k = 0; r_block[k]; ++k)
+            r_in[r_inlen++] = (r_block[k] == '|') ? 10 : (unsigned char)r_block[k];
+        r_in[r_inlen++] = 10;
+    }
+    fixed = 1;
+    icase = 0;
+    multi = 0;
+    force_H = 0;
+    force_h = 0;
+    npats = 1;
+    fixed_pats[0] = r_pat;
+    for (r = 0; r < rounds; ++r) {
+        r_pos = 0;
+        r_ret += (unsigned long)scan(0, "file.txt");
+    }
+}
+""", [])
+
+# ----------------------------------------------------------------- bc ------
+WORKLOADS['bc'] = (r"""
+#include <unistd.h>
+
+static volatile unsigned char b_out[16384];
+static unsigned long b_len, b_writes;
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    const unsigned char *q = (const unsigned char *)p;
+    size_t i;
+    (void)fd;
+    ++b_writes;
+    for (i = 0; i < n; ++i) {
+        if (b_len < sizeof b_out)
+            b_out[b_len] = q[i];
+        ++b_len;
+    }
+    return (ssize_t)n;
+}
+
+static const char *b_lines[] = {
+    "1+2",
+    "2^30",
+    "scale=9; 1/3",
+    "scale=4; 10/3",
+    "obase=16; 255",
+    "obase=2; 255",
+    "obase=10; 12345",
+    "a=7; a*a",
+    "scale=0; 100/7",
+    "scale=6; 2/7",
+    "ibase=16; FF",
+    "ibase=10; 99"
+};
+
+static void b_workload(unsigned rounds)
+{
+    unsigned r, i;
+    bc_init(&g_c);
+    for (r = 0; r < rounds; ++r)
+        for (i = 0; i < sizeof b_lines / sizeof b_lines[0]; ++i)
+            run_line(b_lines[i]);
+}
+""", [])
+
+# --------------------------------------------------------------- lsx ------
+WORKLOADS['lsx'] = (r"""
+#include <unistd.h>
+
+static volatile unsigned char l_out[16384];
+static unsigned long l_len, l_writes;
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    const unsigned char *q = (const unsigned char *)p;
+    size_t i;
+    (void)fd;
+    ++l_writes;
+    for (i = 0; i < n; ++i) {
+        if (l_len < sizeof l_out)
+            l_out[l_len] = q[i];
+        ++l_len;
+    }
+    return (ssize_t)n;
+}
+
+static char l_name[] = "some-file-name.txt";
+static char l_long[] = "a-very-long-file-name-for-padding.dat";
+static struct stat l_st;
+static const unsigned long l_sizes[] = { 0UL, 1UL, 511UL, 512UL, 4096UL,
+                                         123456UL, 4294967295UL };
+
+static void l_entry(const char *nm, unsigned i, unsigned r)
+{
+    l_st.st_mode = (i & 1) ? 0100644 : 0040755;
+    l_st.st_nlink = 1 + i;
+    l_st.st_uid = 1000 + i;
+    l_st.st_gid = 100 + i;
+    l_st.st_size = (long)l_sizes[i % 7];
+    l_st.st_ino = 4096 + i;
+    l_st.st_mtime = (i % 5 == 4)
+                        ? 1700000000UL + (unsigned long)r * 60UL + i
+                        : 1700000000UL + (unsigned long)r * 60UL;
+    print_entry(nm, &l_st, nm);
+}
+
+static void l_workload(unsigned rounds)
+{
+    unsigned r, i;
+    opts.long_fmt = 1;
+    opts.numeric = 1;
+    opts.inode = 0;
+    color_on = 0;
+    for (r = 0; r < rounds; ++r)
+        for (i = 0; i < 7; ++i)
+            l_entry(i & 2 ? l_long : l_name, i, r);
+    opts.inode = 1;
+    color_on = 1;
+    for (r = 0; r < rounds; ++r)
+        for (i = 0; i < 7; ++i)
+            l_entry(l_name, i, r);
+    opts.inode = 0;
+    color_on = 0;
+    opts.long_fmt = 0;
+    for (r = 0; r < rounds; ++r)
+        for (i = 0; i < 7; ++i)
+            l_entry(l_name, i, r);
+}
+""", [])
+
+# --------------------------------------------------------------- mem ------
+WORKLOADS['mem'] = (r"""
+#include <unistd.h>
+
+static volatile unsigned char m_out[32768];
+static unsigned long m_len, m_writes;
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    const unsigned char *q = (const unsigned char *)p;
+    size_t i;
+    (void)fd;
+    ++m_writes;
+    for (i = 0; i < n; ++i) {
+        if (m_len < sizeof m_out)
+            m_out[m_len] = q[i];
+        ++m_len;
+    }
+    return (ssize_t)n;
+}
+
+/* mem_asm.S's globals and entry point, replaced by a deterministic byte
+ * source; the workload only uses the non-main-bank path so nothing here
+ * touches real bank switching. */
+volatile unsigned mx_addr;
+volatile unsigned char mx_bank, mx_own, mx_main, mx_write, mx_value;
+
+unsigned char mx_access(void)
+{
+    return (unsigned char)(mx_addr * 7u + 3u);
+}
+
+int maux_ttygeo(int fd, struct maux_ttygeo *out)
+{
+    (void)fd;
+    out->cols = 80;
+    out->rows = 24;
+    out->flags = 0;
+    out->extra = 0;
+    return 0;
+}
+
+static struct mem_req m_req;
+
+static void m_workload(unsigned rounds)
+{
+    unsigned r;
+    own_bank = 0;
+    m_req.bank = 3;
+    m_req.cmd = 0;
+    m_req.io = 0;
+    m_req.write = 0;
+    m_req.addr = 0x0900UL;
+    m_req.len = 256;
+    for (r = 0; r < rounds; ++r)
+        dump(&m_req);
+}
+""", [])
+
+# ----------------------------------------------------------------- df ------
+WORKLOADS['df'] = (r"""
+#include <unistd.h>
+
+static volatile unsigned char d_out[32768];
+static unsigned long d_len, d_writes;
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    const unsigned char *q = (const unsigned char *)p;
+    size_t i;
+    (void)fd;
+    ++d_writes;
+    for (i = 0; i < n; ++i) {
+        if (d_len < sizeof d_out)
+            d_out[d_len] = q[i];
+        ++d_len;
+    }
+    return (ssize_t)n;
+}
+
+static const char *d_paths[] = { "/", "/mnt/data", "/mnt/src", "/tmp" };
+static struct df_opts d_o;
+static struct df_usage d_zu, d_iu;
+
+static void d_one(unsigned i, unsigned r)
+{
+    d_zu.total = 200000UL + (unsigned long)r * 37UL + i;
+    d_zu.free_n = 60000UL + (unsigned long)i * 11UL;
+    d_zu.used = d_zu.total - d_zu.free_n;
+    d_zu.pct = 60u + i;
+    d_iu.total = 8192UL + i;
+    d_iu.free_n = 2048UL + (unsigned long)i * 3UL;
+    d_iu.used = d_iu.total - d_iu.free_n;
+    d_iu.pct = 70u + i;
+    print_rows(d_paths[i], &d_zu, &d_iu, &d_o);
+}
+
+static void d_workload(unsigned rounds)
+{
+    unsigned r, i;
+    d_o.inodes_only = 0;
+    d_o.human = 0;
+    d_o.path = 0;
+    for (r = 0; r < rounds; ++r)
+        for (i = 0; i < 4; ++i)
+            d_one(i, r);
+    d_o.human = 1;
+    for (r = 0; r < rounds; ++r)
+        for (i = 0; i < 4; ++i)
+            d_one(i, r);
+    d_o.inodes_only = 1;
+    d_o.human = 0;
+    for (r = 0; r < rounds; ++r)
+        for (i = 0; i < 4; ++i)
+            d_one(i, r);
+}
+""", [])
+
+# -------------------------------------------------------------- pgrep ------
+WORKLOADS['pgrep'] = (r"""
+#include <unistd.h>
+
+static volatile unsigned char p_out[16384];
+static unsigned long p_len, p_writes, p_ret;
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    const unsigned char *q = (const unsigned char *)p;
+    size_t i;
+    (void)fd;
+    ++p_writes;
+    for (i = 0; i < n; ++i) {
+        if (p_len < sizeof p_out)
+            p_out[p_len] = q[i];
+        ++p_len;
+    }
+    return (ssize_t)n;
+}
+
+static struct maux_pstat p_st[16];
+static char p_cmds[16][24];
+static unsigned p_live = 12;
+
+int maux_pstat(unsigned char slot, struct maux_pstat *out)
+{
+    if ((unsigned)slot >= p_live)
+        return -1;
+    *out = p_st[slot];
+    return 0;
+}
+
+int maux_pstat_cmd(unsigned char slot, char *buf, unsigned len)
+{
+    const char *s;
+    unsigned i = 0;
+    if ((unsigned)slot >= p_live)
+        return -1;
+    s = p_cmds[slot];
+    while (s[i] && i + 1 < len) {
+        buf[i] = s[i];
+        ++i;
+    }
+    buf[i] = 0;
+    return 0;
+}
+
+static char p_a0[] = "pgrep", p_a1[] = "-l", p_a2[] = "sh";
+static char *p_argv[] = { p_a0, p_a1, p_a2, 0 };
+
+static void p_fill(void)
+{
+    unsigned i;
+    for (i = 0; i < 16; ++i) {
+        p_st[i].pid = (unsigned char)(3 + i);
+        p_st[i].state = 1;
+        p_cmds[i][0] = 's';
+        p_cmds[i][1] = 'h';
+        p_cmds[i][2] = (char)('0' + (i % 10));
+        p_cmds[i][3] = 0;
+    }
+}
+
+static void p_workload(unsigned rounds)
+{
+    unsigned r;
+    p_fill();
+    for (r = 0; r < rounds; ++r)
+        p_ret += (unsigned long)pgrep_prod_main(3, p_argv);
+}
+""", [])
+
+# -------------------------------------------------------------- free ------
+WORKLOADS['free'] = (r"""
+#include <unistd.h>
+
+static volatile unsigned char f_out[32768];
+static volatile unsigned long f_len, f_writes, f_ret;
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    const unsigned char *q = (const unsigned char *)p;
+    size_t i;
+    (void)fd;
+    ++f_writes;
+    for (i = 0; i < n; ++i) {
+        if (f_len < sizeof f_out)
+            f_out[f_len] = q[i];
+        ++f_len;
+    }
+    return (ssize_t)n;
+}
+
+int maux_kstat_sys(struct maux_kstat_sys *out)
+{
+    out->banks_total = 8;
+    out->banks_free = 2;
+    out->banks_lazy = 1;
+    out->pool_total = 3;
+    out->pool_free = 1;
+    out->oft_used = 5;
+    out->oft_max = 32;
+    out->pipes_used = 2;
+    out->pipes_max = 8;
+    return 0;
+}
+
+static char f_a0[] = "free";
+static char *f_argv[] = { f_a0, 0 };
+
+static void f_workload(unsigned rounds)
+{
+    unsigned r;
+    for (r = 0; r < rounds; ++r)
+        f_ret += (unsigned long)free_prod_main(1, f_argv);
+}
+""", [])
+
+# --------------------------------------------------------------- who ------
+WORKLOADS['who'] = (r"""
+#include <unistd.h>
+
+static volatile unsigned char w_out[32768];
+static volatile unsigned long w_len, w_writes, w_ret;
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    const unsigned char *q = (const unsigned char *)p;
+    size_t i;
+    (void)fd;
+    ++w_writes;
+    for (i = 0; i < n; ++i) {
+        if (w_len < sizeof w_out)
+            w_out[w_len] = q[i];
+        ++w_len;
+    }
+    return (ssize_t)n;
+}
+
+/* one synthetic utmp file of UT_MAX records, served through read/open so
+ * who's own ut_read_any/ut_decode run unchanged */
+static unsigned char w_utmp[UT_MAX * UT_SIZE];
+static unsigned w_utmp_len;
+static unsigned w_pos;
+
+int open(const char *path, int flags, ...)
+{
+    (void)path;
+    (void)flags;
+    w_pos = 0;
+    return 3;
+}
+
+int close(int fd)
+{
+    (void)fd;
+    return 0;
+}
+
+ssize_t read(int fd, void *p, size_t n)
+{
+    unsigned char *q = (unsigned char *)p;
+    unsigned i;
+    (void)fd;
+    if (w_pos >= w_utmp_len)
+        return 0;
+    if (n > w_utmp_len - w_pos)
+        n = w_utmp_len - w_pos;
+    for (i = 0; i < n; ++i)
+        q[i] = w_utmp[w_pos + i];
+    w_pos += (unsigned)n;
+    return (ssize_t)n;
+}
+
+/* slot i (0..5) is session shell pid 10+i; slot 6 is init pid 1 */
+int maux_pstat(unsigned char slot, struct maux_pstat *out)
+{
+    if (slot > 6)
+        return -1;
+    out->pid = (unsigned char)(slot == 6 ? 1 : 10 + slot);
+    out->parent = (unsigned char)(slot == 6 ? 0 : 1);
+    out->state = MAUX_PCB_RUNNABLE;
+    return 0;
+}
+
+int maux_kstat_proc(unsigned char slot, struct maux_kstat_proc *out)
+{
+    (void)slot;
+    (void)out;
+    return -1;
+}
+
+static void w_fill(void)
+{
+    unsigned i;
+    static const char *lines[6] = { "ttya0", "ttya1", "ttyb0", "ttyb1",
+                                    "ttyc0", "ttyc1" };
+    static const char *users[6] = { "root", "alice", "bob", "carol", "dave",
+                                    "erin" };
+    for (i = 0; i < 6; ++i) {
+        struct utmp_ent e;
+        memset(&e, 0, sizeof e);
+        e.type = UT_USER;
+        e.pid = (unsigned char)(10 + i);
+        e.getty = 1;
+        strncpy(e.line, lines[i], UT_LINE - 1);
+        strncpy(e.user, users[i], UT_NAME - 1);
+        e.login = 1700000000UL + (unsigned long)i * 3600UL;
+        ut_encode(&e, w_utmp + i * UT_SIZE);
+    }
+    w_utmp_len = 6 * UT_SIZE;
+}
+
+static void w_workload(unsigned rounds)
+{
+    unsigned r;
+    w_fill();
+    for (r = 0; r < rounds; ++r)
+        w_ret += (unsigned long)who_prod_main();
+}
+""", [])
+
+# ------------------------------------------------------------- iostat ------
+WORKLOADS['iostat'] = (r"""
+#include <unistd.h>
+
+static volatile unsigned char i_out[16384];
+static volatile unsigned long i_len, i_writes, i_ret;
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    const unsigned char *q = (const unsigned char *)p;
+    size_t i;
+    (void)fd;
+    ++i_writes;
+    for (i = 0; i < n; ++i) {
+        if (i_len < sizeof i_out)
+            i_out[i_len] = q[i];
+        ++i_len;
+    }
+    return (ssize_t)n;
+}
+
+int maux_devlist(unsigned char *buf, unsigned maxn)
+{
+    if (maxn < 3)
+        return 0;
+    buf[0] = 0x70;
+    buf[1] = 0x60;
+    buf[2] = 0x50;
+    return 3;
+}
+
+int maux_kstat_sys(struct maux_kstat_sys *out)
+{
+    static unsigned long t;
+    t += 600;
+    out->ticks = t;
+    out->idle_ticks = t - 200;
+    out->kern_ticks = 50;
+    out->mli_reads = 1000 + t / 10;
+    out->mli_writes = 500 + t / 20;
+    out->pipe_reads = 200 + t / 30;
+    out->pipe_writes = 100 + t / 40;
+    out->oft_used = 5;
+    out->oft_max = 32;
+    out->pipes_used = 2;
+    out->pipes_max = 8;
+    return 0;
+}
+
+static char i_a0[] = "iostat";
+static char *i_argv[] = { i_a0, 0 };
+
+static void i_workload(unsigned rounds)
+{
+    unsigned r;
+    for (r = 0; r < rounds; ++r)
+        i_ret += (unsigned long)iostat_prod_main(1, i_argv);
+}
+""", [])
+
+# ----------------------------------------------------------------- w -------
+WORKLOADS['w'] = (r"""
+#include <unistd.h>
+
+static volatile unsigned char v_out[32768];
+static volatile unsigned long v_len, v_writes, v_ret;
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    const unsigned char *q = (const unsigned char *)p;
+    size_t i;
+    (void)fd;
+    ++v_writes;
+    for (i = 0; i < n; ++i) {
+        if (v_len < sizeof v_out)
+            v_out[v_len] = q[i];
+        ++v_len;
+    }
+    return (ssize_t)n;
+}
+
+static unsigned char v_utmp[UT_MAX * UT_SIZE];
+static unsigned v_utmp_len;
+static unsigned v_pos;
+
+int open(const char *path, int flags, ...)
+{
+    (void)path;
+    (void)flags;
+    v_pos = 0;
+    return 3;
+}
+
+int close(int fd)
+{
+    (void)fd;
+    return 0;
+}
+
+ssize_t read(int fd, void *p, size_t n)
+{
+    unsigned char *q = (unsigned char *)p;
+    unsigned i;
+    (void)fd;
+    if (v_pos >= v_utmp_len)
+        return 0;
+    if (n > v_utmp_len - v_pos)
+        n = v_utmp_len - v_pos;
+    for (i = 0; i < n; ++i)
+        q[i] = v_utmp[v_pos + i];
+    v_pos += (unsigned)n;
+    return (ssize_t)n;
+}
+
+static const char *v_cmds[7] = { "msh", "getty", "msh", "msh", "msh", "msh", "init" };
+
+int maux_pstat(unsigned char slot, struct maux_pstat *out)
+{
+    if (slot > 6)
+        return -1;
+    out->pid = (unsigned char)(slot == 6 ? 1 : 10 + slot);
+    out->parent = (unsigned char)(slot == 6 ? 0 : 1);
+    out->state = MAUX_PCB_RUNNABLE;
+    return 0;
+}
+
+int maux_pstat_cmd(unsigned char slot, char *buf, unsigned len)
+{
+    const char *s;
+    unsigned i = 0;
+    if (slot > 6)
+        return -1;
+    s = v_cmds[slot];
+    while (s[i] && i + 1 < len) {
+        buf[i] = s[i];
+        ++i;
+    }
+    buf[i] = 0;
+    return 0;
+}
+
+int maux_kstat_proc(unsigned char slot, struct maux_kstat_proc *out)
+{
+    (void)out;
+    return slot > 6 ? -1 : 0;
+}
+
+int maux_tick(struct maux_tickinfo *out)
+{
+    out->mode = 1;
+    out->ticks = 36000;
+    return 0;
+}
+
+time_t time(time_t *t)
+{
+    time_t v = 1700000000L;
+    if (t)
+        *t = v;
+    return v;
+}
+
+int maux_kstat_sys(struct maux_kstat_sys *out)
+{
+    out->ticks = 36000;
+    out->idle_ticks = 35000;
+    return 0;
+}
+
+static void v_fill(void)
+{
+    unsigned i;
+    static const char *lines[6] = { "ttya0", "ttya1", "ttyb0", "ttyb1",
+                                    "ttyc0", "ttyc1" };
+    static const char *users[6] = { "root", "alice", "bob", "carol", "dave",
+                                    "erin" };
+    for (i = 0; i < 6; ++i) {
+        struct utmp_ent e;
+        memset(&e, 0, sizeof e);
+        e.type = UT_USER;
+        e.pid = (unsigned char)(10 + i);
+        e.getty = 1;
+        strncpy(e.line, lines[i], UT_LINE - 1);
+        strncpy(e.user, users[i], UT_NAME - 1);
+        e.login = 1700000000UL + (unsigned long)i * 3600UL;
+        ut_encode(&e, v_utmp + i * UT_SIZE);
+    }
+    v_utmp_len = 6 * UT_SIZE;
+}
+
+static void v_workload(unsigned rounds)
+{
+    unsigned r;
+    v_fill();
+    for (r = 0; r < rounds; ++r)
+        v_ret += (unsigned long)w_prod_main();
+}
+""", [])
+
+# -------------------------------------------------------------- tree ------
+WORKLOADS['tree'] = (r"""
+#include <unistd.h>
+
+static volatile unsigned char t_out[32768];
+static volatile unsigned long t_len, t_writes, t_ret;
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    const unsigned char *q = (const unsigned char *)p;
+    size_t i;
+    (void)fd;
+    ++t_writes;
+    for (i = 0; i < n; ++i) {
+        if (t_len < sizeof t_out)
+            t_out[t_len] = q[i];
+        ++t_len;
+    }
+    return (ssize_t)n;
+}
+
+/* a synthetic directory tree served through opendir/readdir: "." holds
+ * three directories and five files; each directory holds eight files */
+struct td_ctx {
+    char path[64];
+    unsigned idx;
+    unsigned n;
+};
+static struct td_ctx td_ctx[4];
+static unsigned td_depth;
+static struct dirent td_de;
+
+static unsigned td_count(const char *path)
+{
+    if (strcmp(path, ".") == 0)
+        return 9;                       /* ".", "..", dir0-2, file0-4 */
+    if (strncmp(path, "./dir", 5) == 0)
+        return 10;                      /* ".", "..", f0-7 */
+    return 0;
+}
+
+DIR *opendir(const char *path)
+{
+    unsigned n = td_count(path);
+    if (n == 0 || td_depth >= 4)
+        return 0;
+    strncpy(td_ctx[td_depth].path, path, sizeof td_ctx[0].path - 1);
+    td_ctx[td_depth].path[sizeof td_ctx[0].path - 1] = 0;
+    td_ctx[td_depth].idx = 0;
+    td_ctx[td_depth].n = n;
+    return (DIR *)&td_ctx[td_depth++];
+}
+
+struct dirent *readdir(DIR *dir)
+{
+    struct td_ctx *c = (struct td_ctx *)dir;
+    if (!c || c->idx >= c->n)
+        return 0;
+    memset(td_de.d_name, 0, sizeof td_de.d_name);
+    if (c->idx == 0) {
+        strcpy(td_de.d_name, ".");
+        td_de.d_type = DT_DIR;
+    } else if (c->idx == 1) {
+        strcpy(td_de.d_name, "..");
+        td_de.d_type = DT_DIR;
+    } else if (strcmp(c->path, ".") == 0) {
+        if (c->idx < 5) {
+            td_de.d_name[0] = 'd';
+            td_de.d_name[1] = 'i';
+            td_de.d_name[2] = 'r';
+            td_de.d_name[3] = (char)('0' + (c->idx - 2));
+            td_de.d_name[4] = 0;
+            td_de.d_type = DT_DIR;
+        } else {
+            td_de.d_name[0] = 'f';
+            td_de.d_name[1] = 'i';
+            td_de.d_name[2] = 'l';
+            td_de.d_name[3] = 'e';
+            td_de.d_name[4] = (char)('0' + (c->idx - 5));
+            td_de.d_name[5] = 0;
+            td_de.d_type = DT_REG;
+        }
+    } else {
+        td_de.d_name[0] = 'f';
+        td_de.d_name[1] = (char)('0' + (c->idx - 2));
+        td_de.d_name[2] = '.';
+        td_de.d_name[3] = 't';
+        td_de.d_name[4] = 'x';
+        td_de.d_name[5] = 't';
+        td_de.d_name[6] = 0;
+        td_de.d_type = DT_REG;
+    }
+    c->idx++;
+    return &td_de;
+}
+
+int closedir(DIR *dir)
+{
+    (void)dir;
+    if (td_depth)
+        --td_depth;
+    return 0;
+}
+
+static char ta0[] = "tree";
+static char *t_argv[] = { ta0, 0 };
+
+static void t_workload(unsigned rounds)
+{
+    unsigned r;
+    for (r = 0; r < rounds; ++r) {
+        td_depth = 0;
+        t_ret += (unsigned long)tree_prod_main(1, t_argv);
+    }
+}
+""", [])
+
+# ----------------------------------------------------------- netstat ------
+WORKLOADS['netstat'] = (r"""
+#include <unistd.h>
+
+static volatile unsigned char n_out[32768];
+static volatile unsigned long n_len, n_writes, n_ret;
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    const unsigned char *q = (const unsigned char *)p;
+    size_t i;
+    (void)fd;
+    ++n_writes;
+    for (i = 0; i < n; ++i) {
+        if (n_len < sizeof n_out)
+            n_out[n_len] = q[i];
+        ++n_len;
+    }
+    return (ssize_t)n;
+}
+
+/* the tool's kernel calls: zeroed stats, idle line lock, no SSC */
+unsigned char maux_syscall(unsigned char call, void *parm)
+{
+    (void)call;
+    (void)parm;
+    return 0;
+}
+
+unsigned maux_syscall_a(unsigned char call, void *parm)
+{
+    (void)call;
+    (void)parm;
+    return 0x100;
+}
+
+int maux_kstat_sys(struct maux_kstat_sys *out)
+{
+    out->pipes_used = 2;
+    out->pipes_max = 8;
+    out->pipe_reads = 1234;
+    out->pipe_writes = 567;
+    out->oft_used = 5;
+    out->oft_max = 32;
+    out->spawns = 11;
+    out->forks = 3;
+    return 0;
+}
+
+static char n_a0[] = "netstat", n_a1[] = "-s";
+static char *n_argv[] = { n_a0, n_a1, 0 };
+
+static void n_workload(unsigned rounds)
+{
+    unsigned r;
+    for (r = 0; r < rounds; ++r)
+        n_ret += (unsigned long)netstat_prod_main(2, n_argv);
+}
+""", [])
+
+# ------------------------------------------------------------- a2dump ------
+WORKLOADS['a2dump'] = (r"""
+#include <unistd.h>
+
+static volatile unsigned char a_out[16384];
+static volatile unsigned long a_len, a_writes, a_ret;
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    const unsigned char *q = (const unsigned char *)p;
+    size_t i;
+    (void)fd;
+    ++a_writes;
+    for (i = 0; i < n; ++i) {
+        if (a_len < sizeof a_out)
+            a_out[a_len] = q[i];
+        ++a_len;
+    }
+    return (ssize_t)n;
+}
+
+static char a_tap[4096];
+static unsigned a_taplen;
+static unsigned a_pos;
+
+int open(const char *path, int flags, ...)
+{
+    (void)path;
+    (void)flags;
+    a_pos = 0;
+    return 3;
+}
+
+int close(int fd)
+{
+    (void)fd;
+    return 0;
+}
+
+ssize_t read(int fd, void *p, size_t n)
+{
+    unsigned char *q = (unsigned char *)p;
+    unsigned i;
+    (void)fd;
+    if (a_pos >= a_taplen)
+        return 0;
+    if (n > a_taplen - a_pos)
+        n = a_taplen - a_pos;
+    if (n > 255)
+        n = 255;
+    for (i = 0; i < n; ++i)
+        q[i] = (unsigned char)a_tap[a_pos + i];
+    a_pos += (unsigned)n;
+    return (ssize_t)n;
+}
+
+static char a_a0[] = "a2dump";
+static char *a_argv[] = { a_a0, 0 };
+
+static void a_fill(void)
+{
+    static const char hexd[] = "0123456789abcdef";
+    unsigned rec, k;
+    a_taplen = 0;
+    for (rec = 0; rec < 12; ++rec) {
+        unsigned char pkt[30];
+        pkt[0] = 0x45;
+        pkt[1] = 0x00;
+        pkt[2] = 0x00;
+        pkt[3] = (unsigned char)sizeof pkt;
+        pkt[8] = 64;
+        pkt[9] = 1;                    /* ICMP */
+        pkt[12] = 10; pkt[13] = 0; pkt[14] = 0; pkt[15] = 1;
+        pkt[16] = 10; pkt[17] = 0; pkt[18] = 0; pkt[19] = 2;
+        pkt[20] = 8;                   /* echo request */
+        pkt[21] = 0;
+        pkt[24] = 0x12; pkt[25] = 0x34;/* id */
+        pkt[26] = 0; pkt[27] = (unsigned char)rec;   /* seq */
+        for (k = 28; k < sizeof pkt; ++k)
+            pkt[k] = (unsigned char)(k + rec);
+        a_tap[a_taplen++] = (char)((rec & 1) ? 'T' : 'R');
+        a_tap[a_taplen++] = 'X';
+        a_tap[a_taplen++] = ' ';
+        for (k = 0; k < sizeof pkt; ++k) {
+            a_tap[a_taplen++] = hexd[(pkt[k] >> 4) & 15];
+            a_tap[a_taplen++] = hexd[pkt[k] & 15];
+        }
+        a_tap[a_taplen++] = '\n';
+    }
+    a_tap[a_taplen] = 0;
+}
+
+static void a_workload(unsigned rounds)
+{
+    unsigned r;
+    a_fill();
+    for (r = 0; r < rounds; ++r)
+        a_ret += (unsigned long)a2dump_prod_main(1, a_argv);
+}
+""", [])
+
+# -------------------------------------------------------------- less ------
+WORKLOADS['less'] = (r"""
+#include <unistd.h>
+
+static volatile unsigned char ls_out[24576];
+static volatile unsigned long ls_len, ls_writes, ls_ret;
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    const unsigned char *q = (const unsigned char *)p;
+    size_t i;
+    (void)fd;
+    ++ls_writes;
+    for (i = 0; i < n; ++i) {
+        if (ls_len < sizeof ls_out)
+            ls_out[ls_len] = q[i];
+        ++ls_len;
+    }
+    return (ssize_t)n;
+}
+
+#define LS_NLINES 60
+static char ls_buf[LS_NLINES * 80];
+static size_t ls_lines[LS_NLINES];
+
+static void ls_fill(void)
+{
+    unsigned i, k;
+    char *p = ls_buf;
+    for (i = 0; i < LS_NLINES; ++i) {
+        unsigned len = 30 + (i * 7) % 45;
+        ls_lines[i] = (size_t)(p - ls_buf);
+        for (k = 0; k < len; ++k)
+            *p++ = (char)('!' + (i + k) % 60);
+        *p++ = 0;
+    }
+    buf = ls_buf;
+    lines = ls_lines;
+    nlines = LS_NLINES;
+    show_nums = 1;
+    quit_eof = 0;
+}
+
+static void ls_workload(unsigned rounds)
+{
+    unsigned r;
+    ls_fill();
+    /* one wide render takes the non-cached fallback path (per-char output) */
+    draw_page(20, 12, 100, "file.txt", 0);
+    for (r = 0; r < rounds; ++r) {
+        draw_page((size_t)(r * 7) % 45, 12, 80, "file.txt", 0);
+        ls_ret += (unsigned long)ls_len;
+    }
+}
+""", [])
+
+# --------------------------------------------------------------- tar ------
+WORKLOADS['tar'] = (r"""
+#include <unistd.h>
+
+static volatile unsigned char ta_out[16384];
+static volatile unsigned long ta_len, ta_writes, ta_ret;
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    const unsigned char *q = (const unsigned char *)p;
+    size_t i;
+    (void)fd;
+    ++ta_writes;
+    for (i = 0; i < n; ++i) {
+        if (ta_len < sizeof ta_out)
+            ta_out[ta_len] = q[i];
+        ++ta_len;
+    }
+    return (ssize_t)n;
+}
+
+#define TA_NMEM 16
+static unsigned char ta_arch[TA_NMEM * 512 + 1024];
+static unsigned ta_archlen;
+static unsigned ta_pos;
+
+ssize_t read(int fd, void *p, size_t n)
+{
+    unsigned char *q = (unsigned char *)p;
+    unsigned i;
+    (void)fd;
+    if (ta_pos >= ta_archlen)
+        return 0;
+    if (n > ta_archlen - ta_pos)
+        n = ta_archlen - ta_pos;
+    for (i = 0; i < n; ++i)
+        q[i] = ta_arch[ta_pos + i];
+    ta_pos += (unsigned)n;
+    return (ssize_t)n;
+}
+
+static void ta_oct(unsigned char *p, int n, unsigned long v)
+{
+    int i;
+    p[n - 1] = 0;
+    for (i = n - 2; i >= 0; --i) {
+        p[i] = (unsigned char)('0' + (v & 7));
+        v >>= 3;
+    }
+}
+
+static void ta_fill(void)
+{
+    static const char *names[TA_NMEM] = {
+        "alpha.txt", "beta.txt", "gamma.dat", "delta.bin",
+        "sub/nested-one.txt", "sub/nested-two.dat",
+        "a-very-long-member-name-for-padding-and-more.bin",
+        "epsilon", "zeta", "eta", "theta", "iota", "kappa",
+        "lambda", "mu", "nu"
+    };
+    unsigned i, k;
+    ta_archlen = 0;
+    for (i = 0; i < TA_NMEM; ++i) {
+        unsigned char *h = ta_arch + i * 512;
+        unsigned long sum;
+        for (k = 0; k < 512; ++k)
+            h[k] = 0;
+        for (k = 0; names[i][k]; ++k)
+            h[k] = (unsigned char)names[i][k];
+        ta_oct(h + 100, 8, 0644);
+        ta_oct(h + 108, 8, 0);
+        ta_oct(h + 116, 8, 0);
+        ta_oct(h + 124, 12, 0);
+        ta_oct(h + 136, 12, 1700000000UL / 100);
+        h[156] = '0';
+        h[257] = 'u'; h[258] = 's'; h[259] = 't';
+        h[260] = 'a'; h[261] = 'r';
+        for (k = 148; k < 156; ++k)
+            h[k] = ' ';
+        sum = header_checksum(h);
+        for (k = 155; k >= 148; --k) {
+            h[k] = (unsigned char)('0' + (sum & 7));
+            sum >>= 3;
+        }
+        h[148] = '0';
+        ta_archlen += 512;
+    }
+    for (k = 0; k < 1024; ++k)
+        ta_arch[ta_archlen + k] = 0;
+    ta_archlen += 1024;
+}
+
+static void ta_workload(unsigned rounds)
+{
+    unsigned r;
+    ta_fill();
+    opt_verbose = 1;
+    for (r = 0; r < rounds; ++r) {
+        ta_pos = 0;
+        ta_ret += (unsigned long)read_archive(0, 0, 0, 0);
+    }
+}
+""", [])
+
+# ----------------------------------------------------------- service ------
+WORKLOADS['service'] = (r"""
+#include <unistd.h>
+
+static volatile unsigned char sv_out[8192];
+static volatile unsigned long sv_len, sv_writes, sv_ret;
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    const unsigned char *q = (const unsigned char *)p;
+    size_t i;
+    (void)fd;
+    ++sv_writes;
+    for (i = 0; i < n; ++i) {
+        if (sv_len < sizeof sv_out)
+            sv_out[sv_len] = q[i];
+        ++sv_len;
+    }
+    return (ssize_t)n;
+}
+
+/* no pid files, no runlevel file: current_runlevel falls back to the conf */
+int open(const char *path, int flags, ...)
+{
+    (void)path;
+    (void)flags;
+    return -1;
+}
+
+int close(int fd)
+{
+    (void)fd;
+    return 0;
+}
+
+static struct rc_conf sv_c;
+
+static void sv_fill(void)
+{
+    memset(&sv_c, 0, sizeof sv_c);
+    sv_c.default_runlevel = 2;
+    sv_c.enable_dmesg = 1;
+    sv_c.enable_timesync = 1;
+    sv_c.enable_inetd = 1;
+    sv_c.enable_crond = 0;
+    sv_c.enable_netd = 1;
+    sv_c.enable_httpd = 0;
+    sv_c.enable_gopherd = 1;
+}
+
+static void sv_workload(unsigned rounds)
+{
+    unsigned r;
+    sv_fill();
+    for (r = 0; r < rounds; ++r)
+        sv_ret += (unsigned long)cmd_list(&sv_c);
+}
+""", [])
+
+# ------------------------------------------------------------ sysmon ------
+WORKLOADS['sysmon'] = (r"""
+#include <unistd.h>
+
+static volatile unsigned char sy_out[8192];
+static volatile unsigned long sy_len, sy_writes, sy_ret;
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    const unsigned char *q = (const unsigned char *)p;
+    size_t i;
+    (void)fd;
+    ++sy_writes;
+    for (i = 0; i < n; ++i) {
+        if (sy_len < sizeof sy_out)
+            sy_out[sy_len] = q[i];
+        ++sy_len;
+    }
+    return (ssize_t)n;
+}
+
+static struct maux_kstat_sys sy_a, sy_b;
+
+static void sy_workload(unsigned rounds)
+{
+    unsigned r;
+    memset(&sy_a, 0, sizeof sy_a);
+    memset(&sy_b, 0, sizeof sy_b);
+    sy_b.ticks = 3600;
+    sy_b.idle_ticks = 2000;
+    sy_b.switches = 600;
+    sy_b.banks_total = 8;
+    sy_b.banks_free = 3;
+    for (r = 0; r < rounds; ++r) {
+        sy_a = sy_b;
+        sy_b.ticks += 60;
+        sy_b.idle_ticks += 20 + (r % 3);
+        sy_b.switches += 3 + (r % 5);
+        sy_b.banks_free = (unsigned char)(3 - (r % 3));
+        render(&sy_a, &sy_b, 7 + (int)(r % 4), 0, 0);
+        sy_ret = sy_len;
+    }
+}
+""", [])
+
+# --------------------------------------------------------------- tac ------
+WORKLOADS['tac'] = (r"""
+#include <unistd.h>
+
+static volatile unsigned char tc_out[16384];
+static volatile unsigned long tc_len, tc_writes, tc_ret;
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    const unsigned char *q = (const unsigned char *)p;
+    size_t i;
+    (void)fd;
+    ++tc_writes;
+    for (i = 0; i < n; ++i) {
+        if (tc_len < sizeof tc_out)
+            tc_out[tc_len] = q[i];
+        ++tc_len;
+    }
+    return (ssize_t)n;
+}
+
+static char tc_in[8192];
+static unsigned tc_inlen;
+static unsigned tc_pos;
+
+ssize_t read(int fd, void *p, size_t n)
+{
+    unsigned char *q = (unsigned char *)p;
+    unsigned i;
+    (void)fd;
+    if (tc_pos >= tc_inlen)
+        return 0;
+    if (n > tc_inlen - tc_pos)
+        n = tc_inlen - tc_pos;
+    if (n > 255)
+        n = 255;
+    for (i = 0; i < n; ++i)
+        q[i] = (unsigned char)tc_in[tc_pos + i];
+    tc_pos += (unsigned)n;
+    return (ssize_t)n;
+}
+
+static void tc_fill(void)
+{
+    unsigned i, k;
+    tc_inlen = 0;
+    for (i = 0; i < 120; ++i) {
+        unsigned len = 10 + (i * 7) % 40;
+        for (k = 0; k < len; ++k)
+            tc_in[tc_inlen++] = (char)('a' + (i + k) % 26);
+        tc_in[tc_inlen++] = 10;
+    }
+}
+
+static void tc_workload(unsigned rounds)
+{
+    unsigned r;
+    tc_fill();
+    for (r = 0; r < rounds; ++r) {
+        tc_pos = 0;
+        tc_ret += (unsigned long)tac_fd(0, "-");
+    }
+}
+""", [])
+
+# --------------------------------------------------------------- top ------
+WORKLOADS['top'] = (r"""
+#include <unistd.h>
+
+static volatile unsigned char tp_out[4096];
+static volatile unsigned long tp_len, tp_writes, tp_ret;
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    const unsigned char *q = (const unsigned char *)p;
+    size_t i;
+    (void)fd;
+    ++tp_writes;
+    for (i = 0; i < n; ++i) {
+        if (tp_len < sizeof tp_out)
+            tp_out[tp_len] = q[i];
+        ++tp_len;
+    }
+    return (ssize_t)n;
+}
+
+#define TP_LIVE 4
+
+int isatty(int fd)
+{
+    (void)fd;
+    return 0;                       /* batch mode */
+}
+
+int maux_kstat_sys(struct maux_kstat_sys *out)
+{
+    static unsigned long t;
+    t += 600;
+    out->ticks = t;
+    out->idle_ticks = t - 200;
+    out->kern_ticks = 50;
+    out->switches = t / 10;
+    out->syscalls = t / 2;
+    out->mli_reads = t / 5;
+    out->mli_writes = t / 7;
+    out->pipe_reads = 10 + t / 11;
+    out->pipe_writes = 5 + t / 13;
+    out->spawns = 3;
+    out->forks = 1;
+    out->banks_total = 8;
+    out->banks_free = 3;
+    out->banks_lazy = 1;
+    out->pool_total = 3;
+    out->pool_free = 1;
+    out->oft_used = 5;
+    out->oft_max = 32;
+    out->pipes_used = 2;
+    out->pipes_max = 8;
+    return 0;
+}
+
+int maux_kstat_mask(struct maux_kstat_mask *out)
+{
+    unsigned i;
+    for (i = 0; i < sizeof out->bits; ++i)
+        out->bits[i] = 0;
+    for (i = 0; i < TP_LIVE; ++i)
+        out->bits[i >> 3] |= (unsigned char)(1u << (i & 7));
+    out->count = TP_LIVE;
+    out->reserved = 0;
+    return 0;
+}
+
+int maux_kstat_proc(unsigned char slot, struct maux_kstat_proc *out)
+{
+    static const char *names[TP_LIVE] = {
+        "init", "getty", "msh", "netd", "crond", "httpd", "inetd", "top"
+    };
+    if (slot >= TP_LIVE)
+        return -1;
+    out->pid = (unsigned char)(1 + slot * 3);
+    out->state = (unsigned char)(slot == 0 ? MAUX_PCB_BLOCKED : MAUX_PCB_RUNNABLE);
+    out->bank = (unsigned char)(slot + 1);
+    out->parent = 1;
+    out->wchan = 0;
+    out->brk_pages = (unsigned char)(slot * 2);
+    out->open_fds = (unsigned char)(slot & 7);
+    out->reserved = 0;
+    out->cpu_ticks = 100UL * (unsigned long)(TP_LIVE - slot);
+    (void)names;
+    return 0;
+}
+
+int maux_getpriority(int pid)
+{
+    (void)pid;
+    return 0;
+}
+
+int maux_pstat_cmd(unsigned char slot, char *buf, unsigned len)
+{
+    static const char *cmds[TP_LIVE] = {
+        "init", "getty -P ttya0", "msh", "netd -t", "crond",
+        "/bin/httpd -v", "inetd", "top -b -n 1"
+    };
+    const char *s;
+    unsigned i = 0;
+    if (slot >= TP_LIVE)
+        return -1;
+    s = cmds[slot];
+    while (s[i] && i + 1 < len) {
+        buf[i] = s[i];
+        ++i;
+    }
+    buf[i] = 0;
+    return 0;
+}
+
+int maux_tick(struct maux_tickinfo *out)
+{
+    (void)out;
+    return -1;
+}
+
+static char tp_a0[] = "top", tp_a1[] = "-b", tp_a2[] = "-n", tp_a3[] = "1";
+static char *tp_argv[] = { tp_a0, tp_a1, tp_a2, tp_a3, 0 };
+
+static void tp_workload(unsigned rounds)
+{
+    unsigned r;
+    for (r = 0; r < rounds; ++r)
+        tp_ret += (unsigned long)top_prod_main(4, tp_argv);
+}
+""", [])
+
+DUMP = {'seq': ['s_len', 's_writes', 's_ret', 's_out'],
+        'hexdump': ['h_len', 'h_writes', 'h_ret', 'h_out'],
+        'stat': ['t_len', 't_writes', 't_out'],
+        'jq': ['j_len', 'j_writes', 'j_ret', 'j_out'],
+        'rgrep': ['r_len', 'r_writes', 'r_ret', 'r_out'],
+        'bc': ['b_len', 'b_writes', 'b_out'],
+        'lsx': ['l_len', 'l_writes', 'l_out'],
+        'mem': ['m_len', 'm_writes', 'm_out'],
+        'df': ['d_len', 'd_writes', 'd_out'],
+        'pgrep': ['p_len', 'p_writes', 'p_ret', 'p_out'],
+        'free': ['f_len', 'f_writes', 'f_ret', 'f_out'],
+        'who': ['w_len', 'w_writes', 'w_ret', 'w_out'],
+        'iostat': ['i_len', 'i_writes', 'i_ret', 'i_out'],
+        'w': ['v_len', 'v_writes', 'v_ret', 'v_out'],
+        'tree': ['t_len', 't_writes', 't_ret', 't_out'],
+        'netstat': ['n_len', 'n_writes', 'n_ret', 'n_out'],
+        'a2dump': ['a_len', 'a_writes', 'a_ret', 'a_out'],
+        'less': ['ls_len', 'ls_writes', 'ls_ret', 'ls_out'],
+        'tar': ['ta_len', 'ta_writes', 'ta_ret', 'ta_out'],
+        'service': ['sv_len', 'sv_writes', 'sv_ret', 'sv_out'],
+        'sysmon': ['sy_len', 'sy_writes', 'sy_ret', 'sy_out'],
+        'tac': ['tc_len', 'tc_writes', 'tc_ret', 'tc_out'],
+        'top': ['tp_len', 'tp_writes', 'tp_ret', 'tp_out']}
+WFN = {'seq': 's', 'hexdump': 'h', 'stat': 't', 'jq': 'j', 'rgrep': 'r', 'bc': 'b',
+       'lsx': 'l', 'mem': 'm', 'df': 'd', 'pgrep': 'p', 'free': 'f', 'who': 'w', 'iostat': 'i', 'w': 'v', 'tree': 't', 'netstat': 'n', 'a2dump': 'a', 'less': 'ls', 'tar': 'ta', 'service': 'sv', 'sysmon': 'sy', 'tac': 'tc', 'top': 'tp'}
+DUMP_SIZE = {'s_out': OUT, 'h_out': OUT, 't_out': OUT, 'j_out': 8192,
+             'r_out': OUT, 'b_out': 16384, 'l_out': 16384, 'm_out': OUT, 'd_out': OUT,
+             'p_out': 16384, 'f_out': OUT, 'w_out': OUT, 'i_out': 16384,
+             'v_out': OUT, 't_out': OUT, 'n_out': OUT, 'a_out': 16384, 'ls_out': 24576, 'ta_out': 16384, 'sv_out': 8192, 'sy_out': 8192, 'tc_out': 16384, 'tp_out': 4096}
+
+
+def symbols(elf):
+    text = subprocess.check_output([NM, str(elf)], text=True)
+    return {k: int(v, 16) for v, k in re.findall(r'^(\w+) \w (\w+)$', text, re.M)}
+
+
+def make_bench(tool, source_text, tmp, tag, extra=()):
+    workload, flags = WORKLOADS[tool]
+    body = (f'/* generated A2-1696 bench for {tool} */\n'
+            f'#define main {tool}_prod_main\n'
+            f'{source_text}\n'
+            f'#undef main\n'
+            f'{workload}\n'
+            f'int main(void)\n{{\n'
+            f'    {WFN[tool]}_workload({ROUNDS});\n'
+            f'    __asm__ volatile("jmp $0780");\n'
+            f'    return 0;\n}}\n')
+    src = tmp / f'{tag}.c'
+    src.write_text(body)
+    out = tmp / f'{tag}.bin'
+    args = ([CLANG] + list(flags) + list(extra) +
+            ['-I', 'apps/maux', '-Wl,--allow-multiple-definition',
+             '-Oz', '-o', str(out), str(src)])
+    r = subprocess.run(args, cwd=ROOT, capture_output=True, text=True)
+    if r.returncode != 0:
+        sys.exit(f'{tool}: build failed\n{r.stdout}\n{r.stderr}')
+    return out
+
+
+def run(binary, tool, tmp):
+    sym = symbols(str(binary) + '.elf')
+    args = []
+    for name in DUMP[tool]:
+        args += ['--dump', f'main:0x{sym[name]:04X}:{DUMP_SIZE.get(name, 4)}']
+    out = subprocess.check_output([
+        str(EMU), '--load', f'main:0x800:{binary}', '--pc', '0x800',
+        '--halt-pc', '0x780', '--max-cycles', '2000000000'] + args, text=True)
+    m = re.search(r'HALT=HALT_PC cycles=(\d+)', out)
+    if not m:
+        sys.exit(f'{tool}: did not halt\n{out}')
+    vals = []
+    for name in DUMP[tool]:
+        raw = re.search(rf'main:\$%04X: ([0-9a-fA-F ]+)' % sym[name], out)
+        if raw is None:
+            sys.exit(f'{tool}: no dump for {name}\n{out}')
+        vals.append(bytes.fromhex(raw.group(1).replace(' ', '')))
+    return int(m.group(1)), vals
+
+
+def main():
+    tools = ['seq', 'hexdump']
+    if '--tools' in sys.argv:
+        tools = sys.argv[sys.argv.index('--tools') + 1].split(',')
+    base = sys.argv[sys.argv.index('--base') + 1] if '--base' in sys.argv else BASE
+    global ROUNDS
+    if '--rounds' in sys.argv:
+        ROUNDS = int(sys.argv[sys.argv.index('--rounds') + 1])
+    keep = '--keep' in sys.argv
+    tmp = ROOT / 'build/a21696-bench'
+    if tmp.exists():
+        shutil.rmtree(tmp)
+    tmp.mkdir(parents=True)
+    rc = 0
+    for tool in tools:
+        src = f'apps/maux/{tool}.c'
+        base_src = subprocess.check_output(['git', 'show', f'{base}:{src}'],
+                                           cwd=ROOT, text=True)
+        new_src = (ROOT / src).read_text()
+        b_bin = make_bench(tool, base_src, tmp, f'{tool}-base')
+        n_bin = make_bench(tool, new_src, tmp, f'{tool}-new')
+        b_cyc, b_v = run(b_bin, tool, tmp)
+        n_cyc, n_v = run(n_bin, tool, tmp)
+        names = DUMP[tool]
+        # the emitted bytes (last dump) and the counters that describe the
+        # stream (length, return values) must match; the call counter may
+        # differ (that is the point of the exercise)
+        br = dict(zip(names, b_v))
+        nr = dict(zip(names, n_v))
+        same = all(br[k] == nr[k] for k in names
+                   if k not in ('s_writes', 'h_writes', 't_writes',
+                                'j_writes', 'r_writes', 'b_writes', 'l_writes', 'm_writes', 'd_writes',
+                                'p_writes', 'f_writes', 'w_writes', 'i_writes', 'v_writes', 't_writes', 'n_writes', 'a_writes', 'ls_writes', 'ta_writes', 'sv_writes', 'sy_writes', 'tc_writes', 'tp_writes'))
+        pct = 100.0 * (b_cyc - n_cyc) / b_cyc if b_cyc else 0.0
+        print(f'{tool:7s} base={b_cyc:>12d} new={n_cyc:>12d} '
+              f'delta={n_cyc - b_cyc:>+12d} ({pct:+6.1f}%) '
+              f'output={"same" if same else "DIFFER"}')
+        for k in names:
+            if DUMP_SIZE.get(k):
+                print(f'        {k:8s} {len(br[k])} B, '
+                      f'{"same" if br[k] == nr[k] else "DIFFER"}')
+            else:
+                print(f'        {k:8s} base={int.from_bytes(br[k], "little"):>12d} '
+                      f'new={int.from_bytes(nr[k], "little"):>12d}')
+        if not same:
+            rc = 1
+    if not keep:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return rc
+
+
+if __name__ == '__main__':
+    sys.exit(main())

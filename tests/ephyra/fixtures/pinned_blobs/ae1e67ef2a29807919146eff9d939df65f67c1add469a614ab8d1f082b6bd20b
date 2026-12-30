@@ -1,0 +1,31 @@
+# A2-1677 HOST build: bus-snoop coherence model, tests, A/B bench.
+CC      ?= cc
+CFLAGS  ?= -std=c11 -O2 -Wall -Wextra -Werror
+ASAN_CFLAGS := $(CFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all -g
+SRC := wpu_coh.c
+
+.PHONY: all test test-asan bench clean
+all: test
+
+build/test_wpu_coh: test/test_wpu_coh.c $(SRC) wpu_coh.h
+	mkdir -p build
+	$(CC) $(CFLAGS) -o $@ test/test_wpu_coh.c $(SRC)
+build/test_wpu_coh_asan: test/test_wpu_coh.c $(SRC) wpu_coh.h
+	mkdir -p build
+	$(CC) $(ASAN_CFLAGS) -o $@ test/test_wpu_coh.c $(SRC)
+build/bench_wpu_coh: test/bench_wpu_coh.c $(SRC) wpu_coh.h
+	mkdir -p build
+	$(CC) $(CFLAGS) -o $@ test/bench_wpu_coh.c $(SRC)
+
+test: build/test_wpu_coh build/bench_wpu_coh
+	./build/test_wpu_coh
+	./build/bench_wpu_coh
+
+test-asan: build/test_wpu_coh_asan
+	ASAN_OPTIONS=detect_leaks=0 ./build/test_wpu_coh_asan
+
+bench: build/bench_wpu_coh
+	./build/bench_wpu_coh
+
+clean:
+	rm -rf build

@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# test-rescue-image-host.sh -- HOST verification for maux-rescue.hdv.
+#
+#   scripts/test-rescue-image-host.sh [--image PATH]
+#
+# Checks: (a) boot blocks spliced from carrier + volume mounts and walks
+# clean under a2til (the ProDOS host-integrity equivalent; this tree has
+# no Minix v2 filesystem to fsck), (b) every staged rescue binary present
+# and non-empty in /BIN, (c) zero excluded heavy/network daemons anywhere
+# in the volume tree, (d) deterministic SHA-256 across x2 fresh builds,
+# (e) slim 2 MiB size, well below the 32 MiB full image / 4 MiB play image.
+set -uo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+IMG="${1:-$ROOT/build/disks/maux-rescue.hdv}"
+[[ "$IMG" == --image ]] && IMG="${2:-$ROOT/build/disks/maux-rescue.hdv}"
+MAUX_PATCHED="${MAUX_PATCHED:-$ROOT/third_party/src/maux-patched}"
+PY="$MAUX_PATCHED/.deps/venv/bin/python"
+FAIL=0
+note() { printf '[rescue-test] %s\n' "$*"; }
+bad() { printf '[rescue-test] FAIL: %s\n' "$*" >&2; FAIL=1; }
+ok() { printf '[rescue-test] PASS: %s\n' "$*"; }
+
+TMPD="$(mktemp -d)"; trap 'rm -rf "$TMPD"' EXIT
+note "build x1"; "$ROOT/scripts/build-rescue-image.sh" --out "$TMPD/r1.hdv" >/dev/null || bad "build x1 failed"
+note "build x2"; "$ROOT/scripts/build-rescue-image.sh" --out "$TMPD/r2.hdv" >/dev/null || bad "build x2 failed"
+H1=$(sha256sum "$TMPD/r1.hdv" 2>/dev/null | cut -d' ' -f1); H2=$(sha256sum "$TMPD/r2.hdv" 2>/dev/null | cut -d' ' -f1)
+[[ -n $H1 && $H1 == "$H2" ]] && ok "(d) deterministic SHA-256 x2: $H1" || bad "(d) SHA mismatch x1=$H1 x2=$H2"
+if [[ -f $IMG ]]; then
+  HI=$(sha256sum "$IMG" | cut -d' ' -f1)
+  [[ $HI == "$H1" ]] && ok "(d) --image matches fresh builds" || bad "(d) --image sha $HI != fresh $H1 (rebuild with build-rescue-image.sh)"
+else
+  note "(d) no --image at $IMG; verifying fresh builds only"
+  IMG="$TMPD/r1.hdv"
+fi
+SZ=$(stat -c %s "$IMG")
+[[ $SZ -eq 2097152 ]] && ok "(e) slim size 2 MiB ($SZ)" || bad "(e) size $SZ != 2097152"
+(( SZ < 16777216 )) && ok "(e) well below 16 MiB" || bad "(e) size not below 16 MiB"
+
+A2_RESCUE_IMG="$IMG" A2_RESCUE_PATCHED="$MAUX_PATCHED" "$PY" - <<'PYEOF' || FAIL=1
+import os, sys
+sys.path.insert(0, os.path.join(os.environ["A2_RESCUE_PATCHED"], "scripts"))
+from a2til import prodos
+img = os.environ["A2_RESCUE_IMG"]; P = os.environ["A2_RESCUE_PATCHED"]
+TOOLS = ["sh","echo","pwd","cat","ls","cp","rm","mv","mkdir","mount","umount","dd","df","ps","kill","bye","uname","ed","vi"]
+EXCLUDED = ["httpd","inetd","cron","a2xterm","as","ld","plasma","nas","make","proshim","bpatch"]
+fails = 0
+def ck(cond, msg):
+    global fails
+    print(f"[rescue-test] {'PASS' if cond else 'FAIL'}: {msg}"); fails += 0 if cond else 1
+boot = open(img, "rb").read(1024)
+carrier = open(os.path.join(P, "vendor", "prodos-basic.po"), "rb").read(1024)
+ck(boot == carrier and boot != bytes(1024), "(a) boot blocks spliced from carrier, non-zero")
+vol = prodos.Volume(img, readonly=True)
+names = {}
+def walk(path):
+    for e in vol.scandir(path):
+        p = f"{path}/{e.name}"; names[e.name.upper()] = (p, e)
+        if e.is_dir(): walk(p)
+try:
+    root = f"/{vol.name}"; walk(root)
+    ck(True, f"(a) volume {vol.name} mounts + walks clean ({len(names)} entries)")
+    for req in ("PRODOS", "MAUX.SYSTEM", "BYERES", "KSEG", "LSEG", "ISSUE", "MOTD", "RC"):
+        ck(req in names, f"(a) root/etc entry {req} present")
+    for t in TOOLS:
+        ck(t.upper() in names, f"(b) rescue binary {t} present")
+    for x in EXCLUDED:
+        ck(x.upper() not in names, f"(c) excluded {x} absent")
+    # banner/RC content round-trip
+    motd = vol.read_file(f"{root}/ETC/MOTD") if hasattr(vol, "read_file") else None
+    if motd is not None:
+        plain = bytes(b & 0x7F for b in motd).lower()
+        ck(b"rescue" in plain, "(a) ETC/MOTD rescue banner content")
+finally:
+    vol.close()
+sys.exit(1 if fails else 0)
+PYEOF
+[[ $FAIL -eq 0 ]] && { ok "ALL HOST CHECKS PASS"; exit 0; }
+echo "[rescue-test] FAILURES present" >&2; exit 1

@@ -1,0 +1,87 @@
+From: apple2-lab (local port patch, not upstream)
+Subject: [PATCH] sha256sum: Slot-1 WPU streaming route (A2-3696, A2-3896)
+
+A2-3696 (A2-3687 RFC section 10): try the Slot-1 WPU fast plane
+(firmware/wpu-rp2350 ops 3-8, CAPS bit 0x10) through the SDK
+wpu_slot1_stream context before the CoGS one-shot offer. Seekable
+files stream in 2048 B (4 x 512 B) blocks under the fd-held
+/var/run/wpu-stream.lck lease (docs/architecture/
+slot1-wpu-streaming-ownership.md); contention, poll timeout, or
+ERR_NO_STREAM fails the context, rewinds to the saved offset, and
+falls through to the existing CoGS/software path with the digest
+unchanged. A2-3896: the Slot-1 read chunk is 2048 B rather than
+SHA_CAP's 2046 B probe size, and the shared CoGS frame buffer grows by
+2 bytes so every full read stays 512-byte offset-aligned for the VFS
+direct Minix2 fast path; the 2045-byte CoGS one-shot offer and the
+software route keep their SHA_CAP semantics. Non-regular-file inputs
+(TTYs/pipes/sockets) never attempt hardware: the caller gates on an
+explicit SYS_FDSTAT kind check (maux_fdstat == MAUX_FDSTAT_FILE), not
+a lseek failure, so nothing is consumed twice. WOZIX_NO_OFFLOAD=1 /
+WOZIX_OFFLOAD=0 force software inside the SDK probe.
+WOZIX_OFFLOAD_TRACE=1 prints "backend=slot1-wpu-stream" on stderr
+for the hardware route (the existing trace names the fallback).
+---
+--- a/sha256sum.c
++++ b/sha256sum.c
+@@ -16,0 +17 @@
++#include <wpu_slot1_stream.h>
+@@ -55 +56 @@
+-static unsigned char cogssha_buf[COGS_HASH_HDR + COGS_HASH_MAX + 1];
++static unsigned char cogssha_buf[COGS_HASH_HDR + 2048u]; /* A2-3896 */
+@@ -70 +71 @@
+-sha256sum_fd(int fd, const char *f, uint8_t *md, size_t sz)
++sha256sum_fd(int fd, const char *f, uint8_t *md, size_t sz, int can_stream)
+@@ -75,0 +77,45 @@
++	/* A2-3696 (A2-3687 RFC section 10): Slot-1 WPU streaming first --
++	 * arbitrary file length in 2048 B (4 x 512 B) blocks through the SDK stream
++	 * context (fd-held lease; contention/timeout/ERR_NO_STREAM fail
++	 * the context and rewind below).  Non-regular-file inputs (ttys,
++	 * pipes, sockets) never attempt hardware: the caller passes
++	 * can_stream from an explicit SYS_FDSTAT regular-file check, not from a
++	 * lseek() failure probe, so nothing is consumed twice.  Any
++	 * failure rewinds to the saved offset and falls through to the
++	 * CoGS offer / software path unchanged. */
++	{
++		if (can_stream) {
++			off_t pos = lseek(fd, 0, SEEK_CUR);
++			if (pos >= 0) {
++				wpu_s1_sha256_ctx ctx;
++				int bad = 0;
++				wpu_s1_sha256_init(&ctx);
++				if (ctx.on_device) {
++					while ((n = read(fd, SHA_DATA, 2048u)) > 0) {
++						if (wpu_s1_sha256_update(&ctx, SHA_DATA,
++									 (size_t)n) != 0) {
++							bad = 1;
++							break;
++						}
++					}
++					if (n < 0) {
++						wpu_s1_sha256_abort(&ctx);
++						bad = 1;
++					}
++					if (!bad &&
++					    wpu_s1_sha256_finish(&ctx, md) == 0) {
++						if (wpu_s1_stream_trace())
++							fprintf(stderr,
++								"sha256sum: %s: backend=slot1-wpu-stream\n",
++								f);
++						return 0;
++					}
++					if (lseek(fd, pos, SEEK_SET) < 0) {
++						weprintf("%s: read error:", f);
++						return 1;
++					}
++				}
++			}
++		}
++	}
++
+@@ -112 +158,2 @@
+-		if (sha256sum_fd(0, "<stdin>", md, sz))
++		if (sha256sum_fd(0, "<stdin>", md, sz,
++		    maux_fdstat(0) == MAUX_FDSTAT_FILE))
+@@ -126 +173,2 @@
+-			if (sha256sum_fd(fd, *argv, md, sz))
++			if (sha256sum_fd(fd, *argv, md, sz,
++			    maux_fdstat(fd) == MAUX_FDSTAT_FILE))

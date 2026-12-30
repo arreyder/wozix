@@ -1,0 +1,21 @@
+# A2-753 diagnostic: WHICH call hangs against the A2-750 kernel + glue.
+# Run as `msh /bin/P5DIAG`; each marker is printed BEFORE the next risky
+# call, so the last marker on the frozen screen names the hung statement.
+# A2-749's run reached all of these (SF refused with NOVOL); A2-753's
+# Launch 1 hung at the Minix statfs, so the order here is ProDOS first.
+run() { out=$($@ 2>&1); rc=$?; echo "$out"; }
+echo P5DATA > /mnt/MINIX/P5A
+echo D1-after-create
+run df /mnt/MAUX/x
+echo D2-after-prodos-df
+run df /nope
+echo D3-after-nope-df
+run df /mnt/MINIX
+echo D4-after-minix-df
+run cat /mnt/MINIX/P5A
+echo D5-after-cat
+run ln /mnt/MINIX/P5A /mnt/MINIX/P5B
+echo D6-after-ln
+run df -k
+echo D7-after-df-k
+echo DIAG-DONE

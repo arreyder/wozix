@@ -1,0 +1,244 @@
+From: apple2-lab (local port patch, not upstream)
+Subject: [PATCH] sha256sum: check mode uses raw fd reader, no stdio heap
+
+A2-3718 regression fix: with the Slot-1 lease rework, /bin/sha256sum's
+heap_start moved up to $BCD2, leaving only 558 B between it and the
+$BF00 soft-stack top. Upstream cryptcheck() reads the check list via
+fopen()+getline(), which malloc a 256 B FILE buffer plus the 64/128 B
+getline buffer; on a raw list file the active line buffer landed in the
+deep cryptsum() soft-stack frame (buf[256]) and >=88-byte list lines
+were corrupted. Keep check-mode semantics (LF-only raw fd>=3 split, fd0
+text decoding through read(), exact grammar/diagnostics/hash order) but
+read the list via read() into a bounded stack buffer and open the list
+with open(); no fopen/getline/malloc/free in sha256sum -c. The unused
+cryptcheck/mdchecklist/getline path is dropped from sha256sum by
+--gc-sections, also removing ~4.2 KiB and restoring 4.8 KiB of room.
+
+A2-3724 (CHK-01/CHK-02): an overlong list line (>191 B incl. LF)
+now returns -2 from check_getline and is counted improperly formatted
+with no open of the truncated name; a mid-list read error returns -1
+through sha256check_list and is diagnosed (read error, exit 1) instead
+of silently exiting 0.
+
+--- a/sha256sum.c
++++ b/sha256sum.c
+@@ -149,6 +149,192 @@
+ 	return 0;
+ }
+ 
++
++/* A2-3718: check mode without stdio/heap.  Upstream cryptcheck() reads the
++ * list with fopen()+getline(); on this small-RAM target fopen allocates a
++ * 256-byte FILE buffer plus the 64/128-byte getline buffer from the heap,
++ * which overlaps the deep cryptsum() soft-stack frame in sha256sum's tight
++ * $BF00 stack window.  Read the list through the fd layer with a bounded
++ * stack buffer instead: same LF-only split, same line grammar/diagnostics,
++ * same software cryptsum() hashing, no heap allocation. */
++struct listread {
++	int fd;
++	unsigned pos, len;
++	unsigned char buf[64];
++};
++
++static int
++check_getline(struct listread *r, char *line, size_t cap)
++{
++	int c, got, overflow = 0;
++	size_t n = 0;
++
++	for (;;) {
++		if (r->pos >= r->len) {
++			got = read(r->fd, r->buf, sizeof(r->buf));
++			if (got < 0)
++				return -1;
++			if (got == 0) {
++				if (overflow)
++					return -2;	/* A2-3724 CHK-01: line longer than cap */
++				if (n) {
++					line[n] = '\0';
++					return (int)n;
++				}
++				return 0;
++			}
++			r->pos = 0;
++			r->len = (unsigned)got;
++		}
++		c = r->buf[r->pos++];
++		if (n + 1 < cap)
++			line[n++] = (char)c;
++		else
++			overflow = 1;	/* keep consuming to EOL, never truncate silently */
++		if (c == '\n') {
++			if (overflow)
++				return -2;	/* A2-3724 CHK-01: caller counts improperly formatted */
++			line[n] = '\0';
++			return (int)n;
++		}
++	}
++}
++
++static int
++check_hexdec(int c)
++{
++	if (c >= '0' && c <= '9')
++		return c - '0';
++	if (c >= 'A' && c <= 'F')
++		return c - 'A' + 10;
++	if (c >= 'a' && c <= 'f')
++		return c - 'a' + 10;
++	return -1;
++}
++
++static int
++check_mdline(const char *s, uint8_t *md, size_t sz)
++{
++	size_t i;
++	int b1, b2;
++
++	for (i = 0; i < sz; i++) {
++		if (!*s || (b1 = check_hexdec(*s++)) < 0)
++			return -1;
++		if (!*s || (b2 = check_hexdec(*s++)) < 0)
++			return -1;
++		if ((uint8_t)((b1 << 4) | b2) != md[i])
++			return 0;
++	}
++	return 1;
++}
++
++static int
++sha256check_list(int fd, struct crypt_ops *ops, uint8_t *md, size_t sz,
++                 int *formatsucks, int *noread, int *nonmatch)
++{
++	char line[192], *file, *p;
++	struct listread in;
++	int n, cfd, r;
++
++	in.fd = fd;
++	in.pos = in.len = 0;
++	for (;;) {
++		n = check_getline(&in, line, sizeof(line));
++		if (n == -2) {	/* A2-3724 CHK-01: overlong line, never open the truncated name */
++			(*formatsucks)++;
++			continue;
++		}
++		if (n < 0)
++			return -1;	/* A2-3724 CHK-02: read error must not exit 0 */
++		if (n == 0)
++			break;
++		file = strchr(line, ' ');
++		if (file == NULL || (file[1] != ' ' && file[1] != '*')) {
++			(*formatsucks)++;
++			continue;
++		}
++		if ((size_t)(file - line) != sz * 2) {
++			(*formatsucks)++;
++			continue;
++		}
++		*file = '\0';
++		file += 2;
++		for (p = file; *p && *p != '\n' && *p != '\r'; p++)
++			;
++		*p = '\0';
++		if ((cfd = open(file, O_RDONLY)) < 0) {
++			weprintf("open %s:", file);
++			(*noread)++;
++			continue;
++		}
++		if (cryptsum(ops, cfd, file, md)) {
++			(*noread)++;
++			close(cfd);
++			continue;
++		}
++		r = check_mdline(line, md, sz);
++		if (r == 1) {
++			printf("%s: OK\n", file);
++		} else if (r == 0) {
++			printf("%s: FAILED\n", file);
++			(*nonmatch)++;
++		} else {
++			(*formatsucks)++;
++		}
++		close(cfd);
++	}
++	return 0;
++}
++
++static int
++sha256check(int argc, char *argv[], struct crypt_ops *ops, uint8_t *md, size_t sz)
++{
++	int formatsucks = 0, noread = 0, nonmatch = 0, ret = 0;
++
++	if (argc == 0) {
++		if (sha256check_list(0, ops, md, sz, &formatsucks, &noread,
++		                     &nonmatch) < 0) {
++			weprintf("read error: %s:", "-");
++			ret = 1;
++		}
++	} else {
++		for (; *argv; argc--, argv++) {
++			int fd;
++			if ((*argv)[0] == '-' && !(*argv)[1]) {
++				fd = 0;
++			} else if ((fd = open(*argv, O_RDONLY)) < 0) {
++				weprintf("fopen %s:", *argv);
++				ret = 1;
++				continue;
++			}
++			if (sha256check_list(fd, ops, md, sz, &formatsucks, &noread,
++			                     &nonmatch) < 0) {
++				weprintf("read error: %s:", (*argv)[0] == '-' && !(*argv)[1] ? "-" : *argv);
++				ret = 1;
++			}
++			if (fd != 0)
++				close(fd);
++		}
++	}
++	if (formatsucks) {
++		weprintf("%d improperly formatted line%s\n",
++		         formatsucks, formatsucks > 1 ? "s" : "");
++		ret = 1;
++	}
++	if (noread) {
++		weprintf("%d listed file%s could not be read\n",
++		         noread, noread > 1 ? "s" : "");
++		ret = 1;
++	}
++	if (nonmatch) {
++		weprintf("%d computed checksum%s did NOT match\n",
++		         nonmatch, nonmatch > 1 ? "s" : "");
++		ret = 1;
++	}
++	return ret;
++}
++
+ static int
+ sha256main(int argc, char *argv[], uint8_t *md, size_t sz)
+ {
+@@ -191,7 +377,7 @@
+ int
+ main(int argc, char *argv[])
+ {
+-	int ret = 0, (*cryptfunc)(int, char **, struct crypt_ops *, uint8_t *, size_t) = cryptmain;
++	int ret = 0, check = 0;
+ 	uint8_t md[SHA256_DIGEST_LENGTH];
+ 
+ 	ARGBEGIN {
+@@ -200,14 +386,14 @@
+ 		/* ignore */
+ 		break;
+ 	case 'c':
+-		cryptfunc = cryptcheck;
++		check = 1;
+ 		break;
+ 	default:
+ 		usage();
+ 	} ARGEND
+ 
+-	if (cryptfunc == cryptcheck)
+-		ret |= cryptfunc(argc, argv, &sha256_ops, md, sizeof(md));
++	if (check)
++		ret |= sha256check(argc, argv, &sha256_ops, md, sizeof(md));
+ 	else
+ 		ret |= sha256main(argc, argv, md, sizeof(md));
+ 	ret |= fshut(stdin, "<stdin>") | fshut(stdout, "<stdout>");

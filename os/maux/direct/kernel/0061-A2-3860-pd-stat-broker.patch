@@ -1,0 +1,111 @@
+From 56d159745856edb8a398bc4ae1fe43db4ce48a97 Mon Sep 17 00:00:00 2001
+From: Agent 6 <agent-6@wozix.invalid>
+Date: Sun, 27 Dec 2026 04:20:00 -0600
+Subject: [PATCH] A2-3860: native PD_STAT broker (direct, bank 1 island)
+
+Add SYS_STAT (0xDE, never 0xDD) to the file-call delegate and a
+6-byte flat PRC_STAT stub that enters the Apple LC bank 1 island
+at B1_STAT ($D02D). The island broker resolves fd refs via
+PRC_OFT_RES, resolves paths via PCPY_MLI_RAW, answers / and
+synthetic rows in-kernel, and re-issues 0xDE through the BF00
+pdos layer via PMLI_ST_CALL with a 22-byte XFER bounce, copying
+back only the result. Keeps direct flat free >= 1024 B.
+---
+ inc/direct.equ        |   2 +
+ inc/sc.file.equ       |   8 ++++
+ src/kernel/procfile.s |   3 ++
+ src/kernel/procfile2.s|   8 ++
+ src/kernel/procmli.s  |  13 +++++
+ 5 files changed, 34 insertions(+)
+
+diff --git a/inc/direct.equ b/inc/direct.equ
+index 44007f1..4b0fb3d 100644
+--- a/inc/direct.equ
++++ b/inc/direct.equ
+@@ -36,3 +36,5 @@ B1_SIG_DSP   equ   $D01E
+ *-- A2-1619: SYS_CRED ops 7/8 (get/set nice), after the A2-1381 PTY
+ *-- three ($D021/$D024/$D027, equ'd in procdev.s).
+ B1_NICE      equ   $D02A
++*-- A2-3860: native PD_STAT (0xDE) broker in the bank 1 island.
++B1_STAT      equ   $D02D
+diff --git a/inc/sc.file.equ b/inc/sc.file.equ
+index 718c65a..6a4edb7 100644
+--- a/inc/sc.file.equ
++++ b/inc/sc.file.equ
+@@ -95,6 +95,14 @@ SYS_GETDENTS equ  $DC    ;PD_GETDENTS (gh#33/34), NOT ProDOS
+ *  pdos layer, and copies transferred back. Parm: count9, fd,
+ *  buf(2), len(2, capped 512), flags(1: 1=NO_TYPE, 2=WITH_STAT),
+ *  transferred(2).
++SYS_STAT    equ   $DE    ;PD_STAT (gh#35/A2-3860), NOT ProDOS
++*  PRC_STAT (procfile2.s): native PD_STAT for fd, path or
++*  access. Parm: count6, kind, a(2), b(2), pad; kind 2 path
++*  stat (a=path, b=22B out), kind 3 ref stat (a=fd, b=out),
++*  kind 4 access (a=path, b low=mask). Paths are resolved via
++*  PCPY_MLI_RAW; / and synthetic rows are answered in-kernel,
++*  otherwise $DE is re-issued through the $BF00 pdos layer with
++*  the result staged in PMLI_XFER_BUF. Replies are POSIX errno.
+ 
+ * -- readdir is NOT a separate call number -- it's the standard
+ * MLI -- pattern (TRM ch. 4): OPEN the directory as a file, then
+diff --git a/src/kernel/procfile.s b/src/kernel/procfile.s
+index 965c827..16cbaad 100644
+--- a/src/kernel/procfile.s
++++ b/src/kernel/procfile.s
+@@ -51,10 +51,13 @@ PRC_FILECALL
+             beq   :online
+             cmp   #SYS_GETDENTS
+             beq   :getdents
++            cmp   #SYS_STAT
++            beq   :stat
+             lda   #ERR_P8_UNWIRE
+             jmp   PRC_FAIL_A
+ :online     jmp   PRC_ONLINE
+ :getdents   jmp   PRC_GETDENTS
++:stat       jmp   PRC_STAT
+ :creat      jmp   PRC_CREAT
+ :unlink     jmp   PRC_UNLINK
+ :open       jmp   PRC_OPEN
+diff --git a/src/kernel/procfile2.s b/src/kernel/procfile2.s
+index 543ce69..3a89659 100644
+--- a/src/kernel/procfile2.s
++++ b/src/kernel/procfile2.s
+@@ -198,6 +198,15 @@ PRC_GETDENTS
+ :copyout    lda   #9
+             jmp   PCPO_PARM_LEN
+ 
++*---------------------------------------------------------------
++* PRC_STAT ($DE, A2-3860): 6-byte flat stub into the Apple LC
++* bank 1 island (bank1_stat.inc) to keep flat headroom >= 1024 B.
++*---------------------------------------------------------------
++PRC_STAT
++            jsr   B1_CALL
++            da    B1_STAT
++            rts
++
+ PRC_FILE_WR
+             stx   P_OBJ
+             jsr   PRC_OFT_REFW
+diff --git a/src/kernel/procmli.s b/src/kernel/procmli.s
+index 71dbfb8..b110e54 100644
+--- a/src/kernel/procmli.s
++++ b/src/kernel/procmli.s
+@@ -147,6 +147,19 @@ PMLI_GD_CALL
+             stz   K_NOSWITCH
+             rts
+ 
++*-- A2-3860: PD_STAT (0xDE) from the bank 1 island; returns A = pdos
++*-- result (0 success, POSIX errno otherwise), preserving carry-free
++*-- contract for the island broker. Same interrupt bracket as above.
++PMLI_ST_CALL
++            inc   K_NOSWITCH
++            cli
++            jsr   MLI
++            dfb   SYS_STAT
++            da    PRC_PARM
++            sei
++            stz   K_NOSWITCH
++            rts
++
+ PMLI_WR_CALL
+             lda   #4
+             jsr   KSTAT_EVTT

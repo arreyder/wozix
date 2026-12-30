@@ -1,0 +1,8 @@
+echo A21469-BEGIN
+top -c -n 1 > /root/a21469-topc.txt 2>&1
+echo A21469-RC=$? >> /root/a21469-topc.txt
+echo A21469-DONE >> /root/a21469-topc.txt
+echo A21469-DONE
+echo A21469-SHUTDOWN >> /root/a21469-topc.txt
+sync
+shutdown

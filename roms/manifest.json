@@ -1,0 +1,143 @@
+{
+  "schema": 1,
+  "comment": "ROM identities expected by MAME 0.285 (mame -listroms) and where to obtain them. This file contains hashes and URLs only; ROM bytes live in the git-ignored roms/ tree. Verified 2026-11-29. See docs/references/roms.md.",
+  "roms": [
+    {
+      "name": "342-0304-a.e10",
+      "desc": "Enhanced IIe CD system ROM ($C000-$DFFF; $C000-$C0FF is hidden under I/O)",
+      "sets": ["apple2ee"],
+      "size": 8192, "crc32": "443aa7c4", "sha1": "3aecc56a26134df51e65e17f33ae80c1f1ac93e6",
+      "cpu_dump": "partial: $C100-$DFFF only. The chip's first page ($C000-$C0FF) is never CPU-visible; both vendor images carry zeros there, matching MAME.",
+      "sources": [
+        {"kind": "url", "vendor": "ReActiveMicro", "url": "https://downloads.reactivemicro.com/Apple%20II%20Items/ROM_and_JEDEC/IIe/Apple%20IIe%20CD%20Enhanced%20-%20342-0304-A%20-%202764.bin", "sha256": "f5255e59b335e738a53e768cb04401738289642fbce5e4229d08d67f9eb3a246"},
+        {"kind": "zip", "vendor": "JD Micro (ROMXe factory image 1)", "url": "https://jdmicro.com/rom_images/romxce/ROMXe%20V1_20%20Factory%20Images.zip", "sha256": "c819d388ccaeb4c87c59d135ebdf7185ad8c54f33e92e9d9dc077655af0989ca", "member": "IMAGE1.RMX", "offset": 0}
+      ]
+    },
+    {
+      "name": "342-0303-a.e8",
+      "desc": "Enhanced IIe EF system ROM ($E000-$FFFF)",
+      "sets": ["apple2ee"],
+      "size": 8192, "crc32": "95e10034", "sha1": "afb09bb96038232dc757d40c0605623cae38088e",
+      "cpu_dump": "full, via language-card ROM read ($C082) with ALTZP off",
+      "sources": [
+        {"kind": "url", "vendor": "ReActiveMicro", "url": "https://downloads.reactivemicro.com/Apple%20II%20Items/ROM_and_JEDEC/IIe/Apple%20IIe%20EF%20Enhanced%20-%20342-0303-A%20-%202764.bin", "sha256": "3ccfd0bf9f2c87b4555cf6763be14aab0a725339195ac3465afa586037a646be"},
+        {"kind": "zip", "vendor": "JD Micro (ROMXe factory image 1)", "url": "https://jdmicro.com/rom_images/romxce/ROMXe%20V1_20%20Factory%20Images.zip", "sha256": "c819d388ccaeb4c87c59d135ebdf7185ad8c54f33e92e9d9dc077655af0989ca", "member": "IMAGE1.RMX", "offset": 8192}
+      ]
+    },
+    {
+      "name": "342-0265-a.chr",
+      "desc": "Enhanced IIe video (character generator) ROM, 2732",
+      "sets": ["apple2ee"],
+      "size": 4096, "crc32": "2651014d", "sha1": "b2b5d87f52693817fc747df087a4aa1ddcdb1f10",
+      "cpu_dump": "no: read only by the video circuitry. Needs a chip reader (2732).",
+      "sources": [
+        {"kind": "url", "vendor": "ReActiveMicro", "url": "https://downloads.reactivemicro.com/Apple%20II%20Items/ROM_and_JEDEC/IIe/Video%20ROM/Apple%20IIe%20Video%20-%20Enhanced%20-%20342-0265-A%20-%202732.bin", "sha256": "52c3b87900ac939f6525402cab1ccfd8f8259290fc6df54da48fb4c98ae3ed0f"},
+        {"kind": "zip", "vendor": "JD Micro (ROMXce production text ROM V7, bank 0)", "url": "https://jdmicro.com/documentation/romxce/ROMXce%201Mb%20Video%20ROM%20V7.zip", "sha256": "99ccb01ce501bd2c1e15c9531d616327b8eeb0f2881baa6b90774b3fdd0725e6", "member": "ROMXce Production 1Mb Text ROM V7.bin", "offset": 0}
+      ]
+    },
+    {
+      "name": "341-0132-d.e12",
+      "desc": "IIe keyboard encoder ROM (US), 2716",
+      "sets": ["apple2ee"],
+      "size": 2048, "crc32": "c506efb9", "sha1": "8e14e85c645187504ec9d162b3ea614a0c421d32",
+      "cpu_dump": "no: read only by the AY-3600 keyboard encoder. Needs a chip reader (2716).",
+      "sources": [
+        {"kind": "url", "vendor": "ReActiveMicro", "url": "https://downloads.reactivemicro.com/Apple%20II%20Items/ROM_and_JEDEC/IIe/Keyboard%20ROM/Apple%20IIe%20Keyboard%20-%20342-0132-D%20-%202716.bin", "sha256": "a1989da84ea4381d309e7e08783771f884e913236b9bcc71c3d649aacf76537a"}
+      ]
+    },
+    {
+      "name": "sc01a.bin",
+      "desc": "Votrax SC-01-A speech chip internal mask ROM (Mockingboard Sound/Speech I)",
+      "sets": ["votrsc01a"],
+      "size": 512, "crc32": "fc416227", "sha1": "1d6da90b1807a01b5e186ef08476119a862b5e6d",
+      "cpu_dump": "no: internal to the SC-01-A die. Not dumpable without decapping.",
+      "placeholder_ok": true,
+      "placeholder_note": "512 zero bytes. MAME reports a bad checksum but runs; only speech synthesis is affected. A2FPGA's Mockingboard has no SC-01 anyway.",
+      "sources": [
+        {"kind": "placeholder"}
+      ]
+    },
+    {
+      "name": "appleiisd.bin",
+      "desc": "AppleIISd firmware (GPL-3.0), used for MAME's a2sd SmartPort-style storage stand-in for A2retroNET",
+      "sets": ["a2sd"],
+      "size": 2048, "crc32": "e82eea8a", "sha1": "7e0acef01e622eeed6f8e87893d07c701bbef016",
+      "cpu_dump": "n/a (open-source firmware)",
+      "sources": [
+        {"kind": "url", "vendor": "freitz85/AppleIISd (GPL-3.0)", "url": "https://raw.githubusercontent.com/freitz85/AppleIISd/master/Binary/AppleIISd.bin", "sha256": "595e4022ccf0f8d8bd982015f704ee177a88713ff2a8033d8fd33bf5573108fc"}
+      ]
+    },
+    {
+      "name": "341-0065-a.bin",
+      "desc": "Super Serial Card firmware, 2716",
+      "sets": ["a2ssc"],
+      "size": 2048, "crc32": "b7539d4c", "sha1": "6dab633470c6bc4cb3e81d09fda46597caf8ee57",
+      "cpu_dump": "full: ROM $000-$6FF via $C800-$CEFF (after selecting the card by touching $Cn00), $700-$7FF via $Cn00-$CnFF. Do not read $CFFF first (it releases the window). Procedure: docs/hardware/rom-dump.md.",
+      "sources": [
+        {"kind": "dump"}
+      ]
+    },
+    {
+      "name": "341-0027-a.p5",
+      "desc": "Disk II controller boot PROM (P5), 256x8",
+      "sets": ["a2diskiing"],
+      "size": 256, "crc32": "ce7144f6", "sha1": "d4181c9f046aafc3fb326b381baac809d9e38d16",
+      "cpu_dump": "full: $Cn00-$CnFF of the controller's slot (normally $C600), with INTCXROM off.",
+      "sources": [
+        {"kind": "dump"}
+      ]
+    },
+    {
+      "name": "341-0028-a.rom",
+      "desc": "Disk II controller logic state sequencer PROM (P6), 256x8 bipolar",
+      "sets": ["d2fdc"],
+      "size": 256, "crc32": "b72a2c70", "sha1": "bc39fbd5b9a8d2287ac5d0a42e639fc4d3c2f9d4",
+      "cpu_dump": "no: drives the read/write state machine, never on the data bus. Needs a programmer that can READ 256x4/256x8 bipolar PROMs (P6 is a 74S287/82S129-class part).",
+      "sources": [
+        {"kind": "dump"}
+      ]
+    },
+    {
+      "name": "342-0135-b.64",
+      "desc": "Unenhanced IIe CD ROM (reference for the Rev A board's factory ROMs)",
+      "sets": ["apple2e"],
+      "size": 8192, "crc32": "e248835e", "sha1": "523838c19c79f481fa02df56856da1ec3816d16e",
+      "cpu_dump": "partial: $C100-$DFFF only (see 342-0304-a.e10).",
+      "sources": [
+        {"kind": "url", "vendor": "ReActiveMicro", "url": "https://downloads.reactivemicro.com/Apple%20II%20Items/ROM_and_JEDEC/IIe/Apple%20IIe%20CD%20Unenhanced%20-%20342-0135-B%20-%202764.bin", "sha256": "f119063639c04770ea4a8e6515304560c348ca9bd10da4055623efbbdc198c65"},
+        {"kind": "zip", "vendor": "JD Micro (ROMXe factory image 2)", "url": "https://jdmicro.com/rom_images/romxce/ROMXe%20V1_20%20Factory%20Images.zip", "sha256": "c819d388ccaeb4c87c59d135ebdf7185ad8c54f33e92e9d9dc077655af0989ca", "member": "IMAGE2.RMX", "offset": 0}
+      ]
+    },
+    {
+      "name": "342-0134-a.64",
+      "desc": "Unenhanced IIe EF ROM",
+      "sets": ["apple2e"],
+      "size": 8192, "crc32": "fc3d59d8", "sha1": "8895a4b703f2184b673078f411f4089889b61c54",
+      "cpu_dump": "full (see 342-0303-a.e8).",
+      "sources": [
+        {"kind": "url", "vendor": "ReActiveMicro", "url": "https://downloads.reactivemicro.com/Apple%20II%20Items/ROM_and_JEDEC/IIe/Apple%20IIe%20EF%20Unenhanced%20-%20342-0134-A%20-%202764.bin", "sha256": "ca06c6e6921d5709538fb1a60d3ecbb4623f13c69fca828985963753c95b6285"},
+        {"kind": "zip", "vendor": "JD Micro (ROMXe factory image 2)", "url": "https://jdmicro.com/rom_images/romxce/ROMXe%20V1_20%20Factory%20Images.zip", "sha256": "c819d388ccaeb4c87c59d135ebdf7185ad8c54f33e92e9d9dc077655af0989ca", "member": "IMAGE2.RMX", "offset": 8192}
+      ]
+    },
+    {
+      "name": "342-0133-a.chr",
+      "desc": "Unenhanced IIe video ROM",
+      "sets": ["apple2e"],
+      "size": 4096, "crc32": "b081df66", "sha1": "7060de104046736529c1e8a687a0dd7b84f8c51b",
+      "cpu_dump": "no: chip reader (2732). The ReActiveMicro file named 342-0133-A does NOT match MAME (crc 816a86f1); treat it as a different revision.",
+      "sources": [
+        {"kind": "dump"}
+      ]
+    },
+    {
+      "name": "342-0132-c.e12",
+      "desc": "IIe keyboard ROM rev C (as fitted to early boards)",
+      "sets": ["apple2e"],
+      "size": 2048, "crc32": "e47045f4", "sha1": "12a2e718f5f4acd69b6c33a45a4a940b1440a481",
+      "cpu_dump": "no: chip reader (2716).",
+      "sources": [
+        {"kind": "url", "vendor": "ReActiveMicro", "url": "https://downloads.reactivemicro.com/Apple%20II%20Items/ROM_and_JEDEC/IIe/Keyboard%20ROM/Apple%20IIe%20Keyboard%20-%20342-0132-C%20-%202716.bin", "sha256": "fbb9620e01f4f728e5a8ba86544900978d7803f6a7d577d384e288dfed9a4907"}
+      ]
+    }
+  ]
+}

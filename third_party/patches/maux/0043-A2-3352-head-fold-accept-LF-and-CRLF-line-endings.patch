@@ -1,0 +1,152 @@
+From 84195c3e58d259bb14e42d72a679b23444a38163 Mon Sep 17 00:00:00 2001
+From: Agent 3 <agent-3@wozix.invalid>
+Date: Tue, 22 Dec 2026 10:20:45 -0600
+Subject: [PATCH] A2-3352: head/fold accept LF and CRLF line endings
+
+The release head and fold treated only CR ($8D/$0D) as a line end, so
+head copied a Unix-LF file whole and fold folded across its newlines.
+CR, LF and a CRLF pair are now one terminator, either high bit; fold
+also expands tab/backspace and breaks at blanks in high-bit-clear text.
+head still copies bytes through unchanged.
+---
+ src/bin/fold.s | 28 ++++++++++++++++++++++++----
+ src/bin/head.s | 29 ++++++++++++++++++++++++++---
+ 2 files changed, 50 insertions(+), 7 deletions(-)
+
+diff --git a/src/bin/fold.s b/src/bin/fold.s
+index ef4b08c..af1eb85 100644
+--- a/src/bin/fold.s
++++ b/src/bin/fold.s
+@@ -237,19 +237,34 @@ FOLDFD      stz   BUFPOS
+             stz   COL
+ :floop      jsr   GETBYTE
+             bcs   :feof
+-            cmp   #$8D
++            tax
++            and   #$7F
++            cmp   #$0D             ;CR, LF or CRLF ends a line,
++            beq   :fcr             ;either high bit
++            cmp   #$0A
+             beq   :fcr
+-            cmp   #$0D             ;either terminator ends a
+-            beq   :fcr           ;line -- a foreign file
++            txa
+             jsr   APPEND1
+             bra   :floop
+-:fcr        lda   RLEN
++:fcr        sta   TERMCH
++            lda   RLEN
+             jsr   EMITN
+             lda   #$8D
+             ldx   #FD_STDOUT
+             jsr   PUTC
+             stz   RLEN
+             stz   COL
++            lda   TERMCH
++            cmp   #$0D
++            bne   :floop
++*-- swallow the LF half of a CRLF. The row is already written,
++*-- so a tty reader is not held back by this look-ahead.
++            jsr   GETBYTE
++            bcs   :fdone
++            and   #$7F
++            cmp   #$0A
++            beq   :floop
++            dec   BUFPOS           ;the byte GETBYTE just took
+             bra   :floop
+ :feof       lda   RLEN
+             beq   :fdone
+@@ -268,6 +283,7 @@ APPEND1     sta   AP_BYTE
+ :retry      lda   WANT_B
+             bne   :asbyte
+             lda   AP_BYTE
++            ora   #$80
+             cmp   #TABCH
+             beq   :tab
+             cmp   #BSCH
+@@ -330,6 +346,7 @@ RECOL       pha
+             lda   WANT_B
+             bne   :rbyte
+             pla
++            ora   #$80
+             cmp   #TABCH
+             beq   :rtab
+             cmp   #BSCH
+@@ -387,6 +404,7 @@ FINDBLANK   stz   FB_FOUND
+ :fbloop     cpy   RLEN
+             bcs   :fbdone
+             lda   ROWBUF,y
++            ora   #$80
+             cmp   #BLANKSP
+             beq   :fbmark
+             cmp   #TABCH
+@@ -514,6 +532,7 @@ CPARM_REF   dfb   0
+ *  - BUFPOS/BUFLEN/RLEN/COL: `stz`'d by FOLDFD itself, first
+ *    thing, on EVERY call -- per file, same reasoning as cut.s's
+ *    own CUTFD.
++*  - TERMCH: stored on entry to :fcr, its only reader.
+ *  - AP_BYTE/AP_NEWCOL: APPEND1's own stores before its own
+ *    later reads, every call.
+ *  - FB_FOUND/FB_POS: FINDBLANK's own stores, every call, before
+@@ -546,6 +565,7 @@ AP_NEWCOL   ds    1
+ FB_FOUND    ds    1
+ FB_POS      ds    1
+ FR_CUT      ds    1
++TERMCH      ds    1                 ;7-bit terminator, :fcr
+ 
+ PATHBUF     ds    65
+ CBUF        ds    BUFSZ
+diff --git a/src/bin/head.s b/src/bin/head.s
+index d88bd49..8416935 100644
+--- a/src/bin/head.s
++++ b/src/bin/head.s
+@@ -22,7 +22,7 @@
+ * which ones are "last" until EOF), head knows the moment it has
+ * copied its Nth line terminator that it is done -- there is
+ * nothing to buffer. COPYN below copies bytes through untouched,
+-* counting CR ($8D) terminators, and stops at N of them or EOF,
++* counting CR, LF or CRLF terminators, and stops at N of them or EOF,
+ * whichever comes first. A final unterminated line is therefore
+ * copied AS IS, with no synthesized trailing CR -- verified
+ * against BSD head, which does the same (a file with no trailing
+@@ -293,12 +293,35 @@ HEADCOPY    stz   BUFPOS
+             jsr   PUTC
+             lda   WANT_C
+             bne   :dec1                 ;-c: every byte counts
+-*-- EITHER TERMINATOR counts as a line -- see wc.s's own note.
++*-- CR, LF or a CRLF pair counts as ONE line, either high bit.
++*-- Bytes are copied through unchanged.
+             lda   BYTETMP
+-            cmp   #$8D
++            and   #$7F
++            cmp   #$0A
+             beq   :dec1
+             cmp   #$0D
+             bne   :cpylp
++*-- CR: look one byte ahead for the LF half of a CRLF. Not for a
++*-- native $8D on the LAST line: that is what the keyboard sends,
++*-- and `head -n 1` on a tty must not wait for another byte.
++            lda   BYTETMP
++            bpl   :peek
++            lda   REMAINHI
++            bne   :peek
++            lda   REMAINLO
++            cmp   #1
++            beq   :dec1
++:peek       jsr   GETBYTE
++            bcs   :cpydone
++            tax
++            and   #$7F
++            cmp   #$0A
++            bne   :unget
++            txa
++            ldx   #FD_STDOUT
++            jsr   PUTC
++            bra   :dec1
++:unget      dec   BUFPOS              ;the byte GETBYTE just took
+ :dec1       lda   REMAINLO
+             bne   :declo
+             dec   REMAINHI
+-- 
+2.53.0
+

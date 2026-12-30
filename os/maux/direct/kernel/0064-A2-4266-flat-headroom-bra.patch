@@ -1,0 +1,63 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: a2-agent-6 <agent-6@wozix.invalid>
+Date: Tue, 29 Dec 2026 16:24:00 -0600
+Subject: [PATCH] A2-4266: reclaim 4 B flat headroom with tail BRA branches
+
+Patch 0063's KEXT-bank skip adds 4 B to PRC_BANKPROBE, leaving the flat
+direct kernel at $A3E9 (1,023 B free below PT_HOLD $A7E8), one byte below
+the 1,024 B floor. Four unconditional `jmp` instructions whose targets
+are nearby (three of them the immediately following label) become 65C02
+`bra`: same 3-cycle taken cost, one byte shorter each. This reclaims 4 B
+so the flat endpoint is $A3E5 (1,027 B free) on both plain and --tmpfs
+builds; no Bank-59 or bank/IRQ path is touched.
+---
+ src/kernel/procspawn3.s | 2 +-
+ src/kernel/tty9.s       | 6 +++---
+ 2 files changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/src/kernel/procspawn3.s b/src/kernel/procspawn3.s
+index b606e34..276e722 100644
+--- a/src/kernel/procspawn3.s
++++ b/src/kernel/procspawn3.s
+@@ -485,7 +485,7 @@ PRC_GFI_PATH
+             sta   PML_GFI_PARMS+MLI_PATHLO
+             lda   #>PRC_PATHBUF
+             sta   PML_GFI_PARMS+MLI_PATHHI
+-            jmp   PMLI_GFI_EXEC
++            bra   PMLI_GFI_EXEC
+
+ *---------------------------------------------------------------
+ * PMLI_GFI_EXEC -- A2-896: PMLI_GFI_CALL for a program about to be
+diff --git a/src/kernel/tty9.s b/src/kernel/tty9.s
+index 125b415..1d9c136 100644
+--- a/src/kernel/tty9.s
++++ b/src/kernel/tty9.s
+@@ -63,7 +63,7 @@ TT9_SWALLOW
+             stx   VC_G0
+             bra   :redo
+ :g1         stx   VC_G1
+-:redo       jmp   TT9_ACSSEL             ;re-derive the active
++:redo       bra   TT9_ACSSEL             ;re-derive the active
+                                          ;set's kind
+ :done       rts
+
+@@ -299,7 +299,7 @@ TT9_SCLAMP
+             sec
+             sbc   TTY_SCRL_TOP
+             sta   TT9_RH                  ;region height
+-            jmp   TT9_NCLAMP
++            bra   TT9_NCLAMP
+
+ *-- TT9_NCLAMP -- TTY_SCRL_N = VC_CSI_ROW (0 absent -> 1),
+ *-- clamped to TT9_RH. Shared tail of TT9_SCLAMP and TT9_RGN.
+@@ -430,7 +430,7 @@ TT9_EL1     lda   VC_COL
+
+ *-- 2: the whole line.
+ TT9_EL2     lda   VC_ROW
+-            jmp   TT9_CLRROW
++            bra   TT9_CLRROW
+
+ *---------------------------------------------------------------
+ * TT9_CLRROW -- blank the WHOLE row A (every column), cursor
+--
+2.53.0

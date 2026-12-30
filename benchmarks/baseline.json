@@ -1,0 +1,539 @@
+{
+  "time": "2026-11-30T04:32:41.615174256Z",
+  "cycle_source": "MAME 0.285 apple2ee debugger trace (totalcycles), apps/bench marks 2k+1..2k+2; see docs/profiling.md",
+  "kernels": [
+    {
+      "kernel": "arith",
+      "impl": "c",
+      "toolchain": "cc65",
+      "cycles": 150658,
+      "net_cycles": 150046,
+      "instructions": 45458,
+      "hw_stack_bytes": 4,
+      "sw_stack_bytes": 11,
+      "fn_bytes": 135,
+      "exec_fn_bytes": 216,
+      "cksum": "BFFB",
+      "correct": true,
+      "top_functions": [
+        {
+          "name": "udiv16by8a",
+          "cycles": 56050
+        },
+        {
+          "name": "tosumulax",
+          "cycles": 35828
+        },
+        {
+          "name": "pushwysp",
+          "cycles": 13056
+        },
+        {
+          "name": "_k_arith_c",
+          "cycles": 12089
+        },
+        {
+          "name": "pushax",
+          "cycles": 5590
+        },
+        {
+          "name": "incsp2",
+          "cycles": 5120
+        },
+        {
+          "name": "popptr1",
+          "cycles": 4416
+        },
+        {
+          "name": "staxysp",
+          "cycles": 3741
+        }
+      ]
+    },
+    {
+      "kernel": "arith",
+      "impl": "asm",
+      "toolchain": "ca65",
+      "cycles": 72679,
+      "net_cycles": 72067,
+      "instructions": 21903,
+      "hw_stack_bytes": 2,
+      "sw_stack_bytes": 4,
+      "fn_bytes": 148,
+      "exec_fn_bytes": 148,
+      "cksum": "BFFB",
+      "correct": true,
+      "top_functions": [
+        {
+          "name": "_k_arith_asm",
+          "cycles": 72220
+        },
+        {
+          "name": "_cyc_stop",
+          "cycles": 151
+        },
+        {
+          "name": "_main",
+          "cycles": 89
+        },
+        {
+          "name": "steaxysp",
+          "cycles": 51
+        },
+        {
+          "name": "staxysp",
+          "cycles": 29
+        },
+        {
+          "name": "addysp",
+          "cycles": 26
+        },
+        {
+          "name": "pusha",
+          "cycles": 24
+        },
+        {
+          "name": "_cyc_start",
+          "cycles": 22
+        }
+      ]
+    },
+    {
+      "kernel": "arith",
+      "impl": "c",
+      "toolchain": "llvm-mos",
+      "cycles": 113921,
+      "net_cycles": 113768,
+      "instructions": 36171,
+      "hw_stack_bytes": 4,
+      "sw_stack_bytes": 0,
+      "fn_bytes": 131,
+      "exec_fn_bytes": 396,
+      "cksum": "BFFB",
+      "correct": true,
+      "top_functions": [
+        {
+          "name": "__udivmodhi4",
+          "cycles": 65886
+        },
+        {
+          "name": "__mulhi3",
+          "cycles": 39040
+        },
+        {
+          "name": "k_arith_c",
+          "cycles": 8825
+        },
+        {
+          "name": "main",
+          "cycles": 164
+        },
+        {
+          "name": "main:$2000",
+          "cycles": 6
+        }
+      ]
+    },
+    {
+      "kernel": "copy",
+      "impl": "c",
+      "toolchain": "cc65",
+      "cycles": 509581,
+      "net_cycles": 508969,
+      "instructions": 146253,
+      "hw_stack_bytes": 6,
+      "sw_stack_bytes": 10,
+      "fn_bytes": 98,
+      "exec_fn_bytes": 306,
+      "cksum": "0A00",
+      "correct": true,
+      "top_functions": [
+        {
+          "name": "_sum16",
+          "cycles": 152672
+        },
+        {
+          "name": "addeqysp",
+          "cycles": 88064
+        },
+        {
+          "name": "_k_copy_c",
+          "cycles": 86105
+        },
+        {
+          "name": "staxysp",
+          "cycles": 59421
+        },
+        {
+          "name": "mulax7",
+          "cycles": 55296
+        },
+        {
+          "name": "subeqysp",
+          "cycles": 48175
+        },
+        {
+          "name": "L1",
+          "cycles": 14903
+        },
+        {
+          "name": "addeq0sp",
+          "cycles": 2048
+        }
+      ]
+    },
+    {
+      "kernel": "copy",
+      "impl": "asm",
+      "toolchain": "ca65",
+      "cycles": 76376,
+      "net_cycles": 75764,
+      "instructions": 24241,
+      "hw_stack_bytes": 2,
+      "sw_stack_bytes": 4,
+      "fn_bytes": 115,
+      "exec_fn_bytes": 115,
+      "cksum": "0A00",
+      "correct": true,
+      "top_functions": [
+        {
+          "name": "_k_copy_asm",
+          "cycles": 75970
+        },
+        {
+          "name": "_cyc_stop",
+          "cycles": 98
+        },
+        {
+          "name": "_main",
+          "cycles": 89
+        },
+        {
+          "name": "steaxysp",
+          "cycles": 51
+        },
+        {
+          "name": "staxysp",
+          "cycles": 29
+        },
+        {
+          "name": "addysp",
+          "cycles": 26
+        },
+        {
+          "name": "pusha",
+          "cycles": 24
+        },
+        {
+          "name": "_cyc_start",
+          "cycles": 22
+        }
+      ]
+    },
+    {
+      "kernel": "copy",
+      "impl": "c",
+      "toolchain": "llvm-mos",
+      "cycles": 169049,
+      "net_cycles": 168896,
+      "instructions": 56441,
+      "hw_stack_bytes": 4,
+      "sw_stack_bytes": 0,
+      "fn_bytes": 164,
+      "exec_fn_bytes": 208,
+      "cksum": "0A00",
+      "correct": true,
+      "top_functions": [
+        {
+          "name": "k_copy_c",
+          "cycles": 128904
+        },
+        {
+          "name": "memcpy",
+          "cycles": 39996
+        },
+        {
+          "name": "main",
+          "cycles": 143
+        },
+        {
+          "name": "main:$2000",
+          "cycles": 6
+        }
+      ]
+    },
+    {
+      "kernel": "sieve",
+      "impl": "c",
+      "toolchain": "cc65",
+      "cycles": 165050,
+      "net_cycles": 164438,
+      "instructions": 47069,
+      "hw_stack_bytes": 4,
+      "sw_stack_bytes": 12,
+      "fn_bytes": 265,
+      "exec_fn_bytes": 327,
+      "cksum": "0061",
+      "correct": true,
+      "top_functions": [
+        {
+          "name": "_k_sieve_c",
+          "cycles": 107148
+        },
+        {
+          "name": "addeqysp",
+          "cycles": 44935
+        },
+        {
+          "name": "mul8x8",
+          "cycles": 4330
+        },
+        {
+          "name": "L1",
+          "cycles": 3981
+        },
+        {
+          "name": "pushwysp",
+          "cycles": 1581
+        },
+        {
+          "name": "popptr1",
+          "cycles": 690
+        },
+        {
+          "name": "incsp2",
+          "cycles": 640
+        },
+        {
+          "name": "mul8x16",
+          "cycles": 480
+        }
+      ]
+    },
+    {
+      "kernel": "sieve",
+      "impl": "asm",
+      "toolchain": "ca65",
+      "cycles": 35109,
+      "net_cycles": 34497,
+      "instructions": 11146,
+      "hw_stack_bytes": 5,
+      "sw_stack_bytes": 8,
+      "fn_bytes": 160,
+      "exec_fn_bytes": 160,
+      "cksum": "0061",
+      "correct": true,
+      "top_functions": [
+        {
+          "name": "_k_sieve_asm",
+          "cycles": 34503
+        },
+        {
+          "name": "_cyc_stop",
+          "cycles": 126
+        },
+        {
+          "name": "_main",
+          "cycles": 89
+        },
+        {
+          "name": "tossubeax",
+          "cycles": 58
+        },
+        {
+          "name": "pusheax",
+          "cycles": 56
+        },
+        {
+          "name": "addysp",
+          "cycles": 52
+        },
+        {
+          "name": "steaxysp",
+          "cycles": 51
+        },
+        {
+          "name": "decsp4",
+          "cycles": 36
+        }
+      ],
+      "via_cycles": 34625
+    },
+    {
+      "kernel": "sieve",
+      "impl": "c",
+      "toolchain": "llvm-mos",
+      "cycles": 99335,
+      "net_cycles": 99182,
+      "instructions": 35212,
+      "hw_stack_bytes": 4,
+      "sw_stack_bytes": 0,
+      "fn_bytes": 225,
+      "exec_fn_bytes": 307,
+      "cksum": "0061",
+      "correct": true,
+      "top_functions": [
+        {
+          "name": "k_sieve_c",
+          "cycles": 80519
+        },
+        {
+          "name": "__memset",
+          "cycles": 14363
+        },
+        {
+          "name": "__mulhi3",
+          "cycles": 4283
+        },
+        {
+          "name": "main",
+          "cycles": 164
+        },
+        {
+          "name": "main:$2000",
+          "cycles": 6
+        }
+      ]
+    },
+    {
+      "kernel": "str",
+      "impl": "c",
+      "toolchain": "cc65",
+      "cycles": 29837,
+      "net_cycles": 29225,
+      "instructions": 8727,
+      "hw_stack_bytes": 5,
+      "sw_stack_bytes": 11,
+      "fn_bytes": 326,
+      "exec_fn_bytes": 401,
+      "cksum": "AFE9",
+      "correct": true,
+      "top_functions": [
+        {
+          "name": "_k_str_c",
+          "cycles": 12238
+        },
+        {
+          "name": "mul8x8",
+          "cycles": 5268
+        },
+        {
+          "name": "pushwysp",
+          "cycles": 1887
+        },
+        {
+          "name": "pushax",
+          "cycles": 1591
+        },
+        {
+          "name": "pusha",
+          "cycles": 1320
+        },
+        {
+          "name": "L1",
+          "cycles": 1102
+        },
+        {
+          "name": "staxysp",
+          "cycles": 1102
+        },
+        {
+          "name": "popptr1",
+          "cycles": 828
+        }
+      ],
+      "via_cycles": 29348
+    },
+    {
+      "kernel": "str",
+      "impl": "asm",
+      "toolchain": "ca65",
+      "cycles": 4579,
+      "net_cycles": 3967,
+      "instructions": 1538,
+      "hw_stack_bytes": 5,
+      "sw_stack_bytes": 8,
+      "fn_bytes": 123,
+      "exec_fn_bytes": 123,
+      "cksum": "AFE9",
+      "correct": true,
+      "top_functions": [
+        {
+          "name": "_k_str_asm",
+          "cycles": 3973
+        },
+        {
+          "name": "_cyc_stop",
+          "cycles": 126
+        },
+        {
+          "name": "_main",
+          "cycles": 89
+        },
+        {
+          "name": "tossubeax",
+          "cycles": 58
+        },
+        {
+          "name": "pusheax",
+          "cycles": 56
+        },
+        {
+          "name": "addysp",
+          "cycles": 52
+        },
+        {
+          "name": "steaxysp",
+          "cycles": 51
+        },
+        {
+          "name": "decsp4",
+          "cycles": 36
+        }
+      ],
+      "via_cycles": 4067
+    },
+    {
+      "kernel": "str",
+      "impl": "c",
+      "toolchain": "llvm-mos",
+      "cycles": 19572,
+      "net_cycles": 19419,
+      "instructions": 6136,
+      "hw_stack_bytes": 4,
+      "sw_stack_bytes": 0,
+      "fn_bytes": 213,
+      "exec_fn_bytes": 364,
+      "cksum": "AFE9",
+      "correct": true,
+      "top_functions": [
+        {
+          "name": "__mulhi3",
+          "cycles": 10564
+        },
+        {
+          "name": "k_str_c",
+          "cycles": 5090
+        },
+        {
+          "name": "strlen",
+          "cycles": 2190
+        },
+        {
+          "name": "memcpy",
+          "cycles": 1581
+        },
+        {
+          "name": "main",
+          "cycles": 141
+        },
+        {
+          "name": "main:$2000",
+          "cycles": 6
+        }
+      ],
+      "via_cycles": 19492
+    }
+  ],
+  "pass": true
+}

@@ -1,0 +1,297 @@
+From be5ea4c93842c1286c67aac8cca15bf1d6125d36 Mon Sep 17 00:00:00 2001
+From: a2-agent-5 <a2-agent-5@ci.invalid>
+Date: Sat, 26 Dec 2026 16:22:59 -0600
+Subject: [PATCH] Direct kernel: B1_CALL trampoline and the LC bank 1 procmli2 
+ island (A2-1085)
+
+Move the A2-1077 T1 procmli2.s cluster (PRC_DUP2_SET, PRC_DUP2,
+PRC_FDSTAT) into the Apple LC bank 1 island at $D000-$DFFF:
+
+- procmli2.s: the three routines move to os/maux/direct/bank1.s (lab),
+  staged by a2boot's version-2 lcb1: record. The hosted build keeps
+  them here.
+- kdisp.s: the SYS_DUP2/SYS_FDSTAT slots point at the island vectors
+  ($D003/$D006). A user process traps with bank 1 selected (the direct
+  steady state) and the direct IRQ path never touches an LC bank.
+- procdev.s: B1_CALL, the KSEG_CALL contract with the bank select
+  swapped: save RDLCBNK2, select $C08B (Apple bank 1; the tree name is
+  LCBANK2_RAM), call the inline pointer, restore the entry bank.
+- procfile2.s: PRC_FDACTIONS reaches PRC_DUP2_SET through B1_CALL.
+- inc/direct.equ: the island's fixed vectors B1_DUP2_SET/B1_DUP2/
+  B1_FDSTAT = $D000/$D003/$D006.
+
+The flat kernel shrinks by the moved cluster; the island is loaded by
+a2boot, so no flat staging changes.
+---
+ inc/direct.equ         |   6 ++
+ src/kernel/kdisp.s     |   8 +--
+ src/kernel/procdev.s   |  52 +++++++++++++++++
+ src/kernel/procfile2.s |  13 +++--
+ src/kernel/procmli2.s  | 124 ++---------------------------------------
+ 5 files changed, 76 insertions(+), 127 deletions(-)
+
+diff --git a/inc/direct.equ b/inc/direct.equ
+index 16b1e10..6a6ee3b 100644
+--- a/inc/direct.equ
++++ b/inc/direct.equ
+@@ -6,3 +6,9 @@ FD_COLS     equ   $B400     ;aux bank 0, eight columns at a 64-byte stride
+ FD_COL_READ equ   $E0AC     ;common LC, before the socket mailbox
+ COPYIN_LC   equ   $E000     ;A2-909: COPYIN_ENTRY's long copy, in the card
+                               ;(os/maux/direct/copyin.s; __init puts it there)
++*-- A2-1085: the Apple LC bank 1 island's fixed vector table (os/maux/direct/
++*-- bank1.s, staged by a2boot's version-2 lcb1: record). The vectors must
++*-- stay first in the island image; check-bank1-map.py checks both ends.
++B1_DUP2_SET equ   $D000
++B1_DUP2     equ   $D003
++B1_FDSTAT   equ   $D006
+diff --git a/src/kernel/kdisp.s b/src/kernel/kdisp.s
+index 23e9d96..144b95d 100644
+--- a/src/kernel/kdisp.s
++++ b/src/kernel/kdisp.s
+@@ -74,9 +74,9 @@ K_DISP_LO
+             dfb   <PRC_PSTAT
+             dfb   <PRC_CLOCK
+             dfb   <PRC_FORK
+-            dfb   <PRC_DUP2
++            dfb   <B1_DUP2            ;A2-1085: the LC bank 1 island
+             dfb   <PRC_TICK
+-            dfb   <PRC_FDSTAT
++            dfb   <B1_FDSTAT          ;A2-1085: the LC bank 1 island
+             dfb   <PRC_TTYGEO
+             dfb   <PRC_KILL
+             dfb   <PRC_SIGNAL
+@@ -125,9 +125,9 @@ K_DISP_HI
+             dfb   >PRC_PSTAT
+             dfb   >PRC_CLOCK
+             dfb   >PRC_FORK
+-            dfb   >PRC_DUP2
++            dfb   >B1_DUP2            ;A2-1085: the LC bank 1 island
+             dfb   >PRC_TICK
+-            dfb   >PRC_FDSTAT
++            dfb   >B1_FDSTAT          ;A2-1085: the LC bank 1 island
+             dfb   >PRC_TTYGEO
+             dfb   >PRC_KILL
+             dfb   >PRC_SIGNAL
+diff --git a/src/kernel/procdev.s b/src/kernel/procdev.s
+index 36efce5..298a0e4 100644
+--- a/src/kernel/procdev.s
++++ b/src/kernel/procdev.s
+@@ -124,6 +124,58 @@ KSEG_CALL
+             ora   #0
+             rts
+ 
++*---------------------------------------------------------------
++* B1_CALL -- the Apple LC bank 1 trampoline (A2-1085, P4.10b).
++* One inline pointer per call site, the KSEG_CALL contract with the
++* bank select swapped:
++*     jsr   B1_CALL
++*     da    B1_ROUTINE        ; the island entry
++*     ...                     ; resumes here, in the bank selected
++*                             ; at entry
++* Saves the entry bank (RDLCBNK2, $C011 bit 7), selects Apple bank 1
++* -- $C08B, $C011 bit 7 clear, LCBANK2_RAM in this tree's inverted
++* naming (mm.hw.equ; docs/architecture/banked-kernel-abi.md) --
++* calls the target, restores the entry bank and returns past the
++* inline pointer. X and Y always; A only if the island routine
++* clobbers it. The bank 1 island must not be IRQ-reachable and must
++* not select an LC bank of its own (check-bank1-map.py); KSEG_CALL
++* from it composes, because it restores the bank it found.
++*---------------------------------------------------------------
++B1_CALL
++            pla
++            sta   P_TMP
++            pla
++            sta   P_TMP2
++            inc   P_TMP
++            bne   :b1p1
++            inc   P_TMP2
++:b1p1       ldy   #0
++            lda   (P_TMP),y
++            sta   :b1trg+1
++            iny
++            lda   (P_TMP),y
++            sta   :b1trg+2
++            inc   P_TMP
++            bne   :b1p2
++            inc   P_TMP2
++:b1p2       lda   P_TMP2
++            pha
++            lda   P_TMP
++            pha
++            lda   RDLCBNK2          ;entry bank: bit7 set = $C083 (Apple
++            pha                     ;bank 2) was selected, clear = $C08B
++            lda   LCBANK2_RAM       ;$C08B: APPLE BANK 1 (tree name inverted)
++:b1trg      jsr   $0000
++            pha
++            tsx
++            lda   $0102,x           ;the entry bank byte (A, bank, lo, hi)
++            bpl   :b1keep           ;$C08B at entry: the select stands
++            lda   LCBANK1_RAM       ;$C083 at entry: restore Apple bank 2
++:b1keep     pla
++            ply
++            ora   #0
++            rts
++
+ *-- K_MNT -- one byte per unit nibble (DSSS0000 >> 4): 2 = a
+ *-- Disk ][ the user MOUNTED (docs/VROOT.md). Fast units need
+ *-- no entry.
+diff --git a/src/kernel/procfile2.s b/src/kernel/procfile2.s
+index 2286f30..fe34053 100644
+--- a/src/kernel/procfile2.s
++++ b/src/kernel/procfile2.s
+@@ -437,11 +437,14 @@ PRC_FDACTIONS
+             cmp   P_OBJ
+             beq   :advance
+ *-- close-then-reference-then-set, shared with SYS_DUP2:
+-*-- src/kernel/procfd2.s PRC_DUP2_SET. It was written here
+-*-- first; dup2 needs the identical three steps against the
+-*-- caller's own table instead of the child's, so it moved
+-*-- rather than being copied.
+-            jsr   PRC_DUP2_SET
++*-- PRC_DUP2_SET. It was written here first; dup2 needs the
++*-- identical three steps against the caller's own table instead
++*-- of the child's, so it moved rather than being copied.
++*-- A2-1085: the routine now lives in the LC bank 1 island, so
++*-- reach it through B1_CALL (saves the entry bank, selects
++*-- $C08B, restores; the island returns normally).
++            jsr   B1_CALL
++            da    B1_DUP2_SET
+             bra   :advance
+ 
+ :close      lda   P_TMP
+diff --git a/src/kernel/procmli2.s b/src/kernel/procmli2.s
+index 56a6d9a..e4d014f 100644
+--- a/src/kernel/procmli2.s
++++ b/src/kernel/procmli2.s
+@@ -12,122 +12,10 @@
+ * what check-bytes asserts.
+ *---------------------------------------------------------------
+ *---------------------------------------------------------------
+-* PRC_DUP2_SET -- point one fd slot at an already-open object.
+-*
+-* IN:  P_PID / P_FD = the DESTINATION (whose table, which slot)
+-*      P_OBJ        = the OFT object to point it at
+-* OUT: nothing. CLOBBERS: A, X, Y, P_TMP2. P_OBJ and P_FD are
+-*      preserved across the close -- see below.
+-*
+-* This was PRC_FDACTIONS's `:dup` tail, lifted verbatim so that
+-* SYS_DUP2 and spawn()'s fdactions share one implementation of
+-* the three steps that are easy to get subtly wrong:
+-*
+-*   1. CLOSE whatever the destination held first, or its
+-*      reference leaks for the life of the process.
+-*   2. TAKE a reference on the new object, or the first close of
+-*      either fd frees an object the other still points at.
+-*   3. Do (1) before (2), and survive the fact that PCLS_ONE_FD
+-*      CLOBBERS P_OBJ and P_FD -- which is what the stack dance
+-*      below is for, and why this is worth factoring rather than
+-*      writing twice.
+-*
+-* The device exemption is NOT repeated here: PRC_INC_OBJ_A opens
+-* with its own `cmp #FD_DEV_BASE / bcs :done`, so a tty object
+-* is already left unrefcounted. PCLS_ONE_FD guards its own
+-* decrement the same way.
+-*---------------------------------------------------------------
+-PRC_DUP2_SET
+-            lda   P_FD
+-            pha
+-            lda   P_OBJ
+-            pha
+-            jsr   PCLS_ONE_FD
+-            pla
+-            sta   P_OBJ
+-            pla
+-            sta   P_FD
+-            lda   P_OBJ
+-            sta   P_TMP2
+-            jsr   PRC_INC_OBJ_A
+-            jmp   PRC_SET_FDOBJ
+-
+-*---------------------------------------------------------------
+-* PRC_DUP2 -- SYS_DUP2 (9). dup2(oldfd, newfd).
+-*
+-* Parameters: 2 bytes, oldfd then newfd. Returns newfd.
+-*
+-* POSIX semantics, and the two that implementations differ on
+-* are called out because both fall out of the order below:
+-*
+-*  - dup2(fd, fd) where fd is OPEN returns fd and does NOT close
+-*    it. Checked BEFORE the close, so the close cannot happen.
+-*  - dup2(fd, fd) where fd is CLOSED is an error, not a no-op --
+-*    the open-check runs first and fails it.
+-*  - either fd outside 0..7 is an error, not a silent
+-*    truncation. PCB_FDTABLE is 8 bytes (mm.annex.equ) and
+-*    that is a HARD LIMIT, so refusing is the honest answer.
+-*
+-* Both fds resolve against the CALLER's own table -- that is the
+-* whole difference from spawn()'s fdactions, which resolves the
+-* source against the PARENT's. The shared tail is PRC_DUP2_SET.
+-*---------------------------------------------------------------
+-PRC_DUP2    lda   #2
+-            jsr   PCPI_CALLPARM
+-            bcc   :parmsok
+-            rts
+-:parmsok    lda   PRC_PARM+1             ;newfd range -- checked
+-            cmp   #8                     ;  here because nothing
+-            bcs   :badfd                 ;  else will look at it
+-*-- oldfd's range AND open checks, and the fetch, are all
+-*-- PRC_CUR_FDOBJ's -- it resolves against K_CURPID and reports
+-*-- ERR_INVAL itself for either failure. Reusing it is why this
+-*-- handler is short; writing the checks out again cost 18 bytes
+-*-- of a kernel image that is already over PMLI_IBF_BASE.
+-            lda   PRC_PARM
+-            sta   P_FD
+-            jsr   PRC_CUR_FDOBJ
+-            bcs   :fail
+-            sta   P_OBJ
+-            lda   PRC_PARM               ;dup2(fd,fd) on an open
+-            cmp   PRC_PARM+1             ;  fd: return it, and
+-            beq   :done                  ;  do NOT close it
+-            lda   PRC_PARM+1
+-            sta   P_FD
+-            jsr   PRC_DUP2_SET
+-:done       lda   PRC_PARM+1             ;dup2 returns newfd
+-            jsr   PRC_RET_OK_A
+-:fail       rts
+-:badfd      jmp   PRC_FAILINVAL
+-
+-*---------------------------------------------------------------
+-* PRC_FDSTAT -- SYS_FDSTAT (11): what kind of object does one of
+-* the CALLER'S OWN fd slots hold. maux's isatty (V7 sh gates its
+-* prompt on gtty(0) succeeding; a tty and a pipe are equally
+-* unseekable, so nothing weaker than asking the kernel works --
+-* inc/sc.proc.equ has the caller-facing contract).
+-*
+-* One parameter byte: the fd. Returns the fd-table byte's
+-* MEANING in A: a device slot comes back RAW (>= FD_DEV_BASE --
+-* the high bit IS the isatty answer), an OFT-backed slot comes
+-* back as its OFT_TYPE tag (== the FDST_* names). Range and
+-* open checks, and both failure errnos, are PRC_CUR_FDOBJ's.
+-*
+-* READ-ONLY: no refcount moves, no table writes -- safe at any
+-* point in a process's life, which is what a shell's one-time
+-* startup probe wants.
++* PRC_DUP2_SET / PRC_DUP2 / PRC_FDSTAT MOVED to the Apple LC
++* bank 1 island (A2-1085, P4.10b): os/maux/direct/bank1.s,
++* staged by a2boot's version-2 lcb1: record. The direct kernel
++* reaches them through kdisp.s (the table points at the island
++* vectors) and B1_CALL (procfile2.s PRC_FDACTIONS). The hosted
++* build keeps the code in this file.
+ *---------------------------------------------------------------
+-PRC_FDSTAT  lda   #1
+-            jsr   PCPI_CALLPARM
+-            bcc   :parmsok
+-            rts
+-:parmsok    lda   PRC_PARM
+-            sta   P_FD
+-            jsr   PRC_CUR_FDOBJ
+-            bcs   :fail
+-            cmp   #FD_DEV_BASE
+-            bcs   :dev                   ;device: raw table byte
+-            tax
+-            lda   OFT_TYPE,x             ;OFT slot: its type tag
+-:dev        jsr   PRC_RET_OK_A
+-:fail       rts
+-- 
+2.53.0
+

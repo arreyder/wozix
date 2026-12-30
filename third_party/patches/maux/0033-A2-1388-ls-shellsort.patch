@@ -1,0 +1,185 @@
+From 27541f19f299b58fa0af52dd5532e3266f480590 Mon Sep 17 00:00:00 2001
+From: agent-5 <agent-5@wozix.invalid>
+Date: Wed, 16 Dec 2026 23:47:21 -0600
+Subject: [PATCH] ls: Shellsort SORTENTRIES with stable tie-break (A2-1388)
+
+---
+ src/bin/ls.s     | 13 ++++---
+ src/bin/lssort.s | 99 +++++++++++++++++++++++++++++++++++-------------
+ 2 files changed, 81 insertions(+), 31 deletions(-)
+
+diff --git a/src/bin/ls.s b/src/bin/ls.s
+index 8ffa7dc..86aa3c3 100644
+--- a/src/bin/ls.s
++++ b/src/bin/ls.s
+@@ -297,8 +297,11 @@ LS_RPAR     equ   $36       ;2  -- -R parent path pointer
+ *    CLEAR -- the two carry-set returns (OPENDIR failure, mid-
+ *    walk READ error) leave :p2ok unreached.
+ *  - PRIDX: `stz` at PRINTENTRIES' first instruction.
+-*  - SORTI/SORTJ: SORTI `sta #1` after the <2-entry early out;
+-*    SORTJ `sta` from SORTI-1 before :inner reads it.
++*  - SORTI/SORTJ/SORTGAP/SORTLIM: SORTGAP `sta` ENTRYCOUNT/2
++*    after the <2-entry early out (halved at :nextgap, and the
++*    gaploop exit reads it only after a store); SORTI `sta`
++*    SORTGAP at :gaploop; SORTJ/SORTLIM `sta` from SORTI-SORTGAP
++*    at :dosort before :inner reads them.
+ *  - SORTKEY: `sta` from ENTIDX[SORTI] at :dosort before :place
+ *    reads it.
+ *  - CFLAG/ONEFLAG/DFLAG/FFLAG/SFLAG/RECFLAG: `stz` in
+@@ -388,6 +391,8 @@ PRIDX       ds    1
+ SORTI       ds    1
+ SORTJ       ds    1
+ SORTKEY     ds    1              ;entry index being placed
++SORTGAP     ds    1              ;Shellsort gap (A2-1388)
++SORTLIM     ds    1              ;inner bound i-gap
+ CFLAG       ds    1              ;-C
+ ONEFLAG     ds    1              ;-1
+ DFLAG       ds    1              ;-d list directories as entries
+@@ -420,9 +425,7 @@ LSPAD       ds    1
+ *-- real-Merlin hi-byte-offset caveat, learning:
+ *-- 01M15S5BTYRKFM1FNC7YJRBS7H, that split it in two).
+ ENTIDX      ds    LS_MAXENT+1    ;one byte per ENTRIES slot,
+-                                 ;+1 so the insertion sort's
+-                                 ;`sta ENTIDX+1,x` shift has
+-                                 ;somewhere to land at the top
++                                 ;+1 slack past the top slot
+ 
+ DTDATE      ds    2
+ DTTIME      ds    2
+diff --git a/src/bin/lssort.s b/src/bin/lssort.s
+index 5ef0a3d..7b1798c 100644
+--- a/src/bin/lssort.s
++++ b/src/bin/lssort.s
+@@ -356,6 +356,19 @@ ENTADDR2    jsr   MULT32
+ * a shift is one byte and the key's address is computed once per
+ * outer step. Stable, as before: equal keys keep READDIR order.
+ *
++* SHELLSORT (A2-1388). The outer loop is now over gap = n/2, n/4,
++* ..., 1, with an insertion pass at each gap (Shellsort): a
++* 200-entry /bin went from O(N^2) insertion compares to O(N log N)
++* gap passes. Plain Shellsort is NOT stable, so the tie case is
++* made total here: when ENTCMP says the key TIES the compared
++* record (A=0 -- equal names, or equal -t chronology keys after
++* the name fold), the ORIGINAL record indices decide, ascending.
++* That reproduces the insertion sort's stable order exactly,
++* including under -r (whose ties ENTCMP leaves as 0, directionless,
++* so they keep READDIR order just as the insertion sort left
++* them). The inner bound is SORTLIM = i-gap with an unsigned
++* compare -- never `bmi`, per the 128-cap bug below.
++*
+ * ENTIDX is filled 0..n-1 BEFORE the <2 early-out, so a 0- or
+ * 1-entry listing still prints through a valid index (the
+ * read-before-write trace in ls.s's header).
+@@ -371,49 +384,83 @@ SORTENTRIES ldx   #0
+             cmp   #2
+             bcs   :cansort
+             jmp   :sdone
+-:cansort    lda   #1
+-            sta   SORTI
++:cansort    lda   ENTRYCOUNT
++            lsr   a
++            sta   SORTGAP            ;gap = n/2, halved per pass
++:gaploop    lda   SORTGAP
++            beq   :gdone             ;gap 0: the gap=1 pass ran last
++            bra   :gcont
++:gdone      jmp   :sdone
++:gcont
++            lda   SORTGAP
++            sta   SORTI              ;i = gap
+ :outer      lda   SORTI
+             cmp   ENTRYCOUNT
+             bcc   :dosort
+-            jmp   :sdone
++            jmp   :nextgap
+ :dosort     ldx   SORTI
+             lda   ENTIDX,x
+             sta   SORTKEY            ;the record being placed
+             jsr   ENTADDR            ;LS_ENT = &entries[key],
+                                      ;fixed for this outer step
+-            lda   SORTI
+             sec
+-            sbc   #1
++            lda   SORTI
++            sbc   SORTGAP
++            sta   SORTLIM            ;lowest valid j = i-gap
+             sta   SORTJ
+-:inner      lda   SORTJ
+-*-- $FF, NOT "negative". `bmi` here tested bit 7, which is set
+-*-- by the sentinel $FF (j fell off the bottom) AND by every
+-*-- real index from 128 up -- so the inner scan bailed instantly
+-*-- for every element past 127 and the tail of a big directory
+-*-- came out unsorted. THAT is what the old 128 cap was really
+-*-- pinned to: not the size of ENTRIES, but this branch. Raising
+-*-- the cap without this is a silently wrong listing, which is
+-*-- how check-e2e-fs case 16 caught it (2026-09-20).
+-            cmp   #$FF
+-            beq   :place
+-            tax
++:inner      lda   SORTLIM
++            cmp   SORTJ
++            bcc   :place             ;j fell below i-gap: place
++*-- Unsigned bound, NOT "negative". The old insertion inner loop
++*-- bailed on bit 7 (its $FF sentinel is indistinguishable from
++*-- real indices >= 128) and silently left a big directory's tail
++*-- unsorted -- the bug the 128 cap was pinned to (2026-09-20).
++*-- j >= 128 is ordinary here (n up to 255), so SORTLIM/SORTJ are
++*-- compared unsigned throughout.
++            ldx   SORTJ
+             lda   ENTIDX,x
+             jsr   ENTADDR2           ;LS_ENT2 = &entries[idx[j]]
+             jsr   ENTCMP             ;-t/-r-aware; plain mode is
+-            cmp   #$FF               ;the old STRCMPI unchanged.
+-            bne   :place             ;$FF = key before idx[j]:
+-            ldx   SORTJ              ;shift ONE BYTE up
++                                     ;the old STRCMPI unchanged.
++            cmp   #$FF
++            beq   :shift             ;key before idx[j]: shift
++:tiechk     cmp   #0
++            bne   :place             ;$01 = key after idx[j]
++*-- A=0 tie: stable order = ORIGINAL record index ascending.
++*-- ENTIDX[j] holds the compared record's original index; the
++*-- key's is SORTKEY. idx[j] < key -> that record stays first
++*-- (place); idx[j] > key -> key first (shift). Equal indices
++*-- cannot occur (distinct records), so no third case exists.
++            ldx   SORTJ
+             lda   ENTIDX,x
+-            sta   ENTIDX+1,x
+-            dec   SORTJ
++            cmp   SORTKEY
++            bcc   :place
++:shift      ldx   SORTJ
++            lda   ENTIDX,x
++            sta   LS_TMP16           ;ENTADDR2's scratch, dead now
++            clc
++            lda   SORTJ
++            adc   SORTGAP
++            tax
++            lda   LS_TMP16
++            sta   ENTIDX,x           ;idx[j+gap] = idx[j]
++            sec
++            lda   SORTJ
++            sbc   SORTGAP
++            sta   SORTJ
+             bra   :inner
+-:place      ldx   SORTJ              ;idx[j+1] = key. j may be
+-            inx                      ;-1: X wraps $FF -> 0, so
+-            lda   SORTKEY            ;index ENTIDX,x -- NOT
+-            sta   ENTIDX,x           ;ENTIDX+1,x (+256 at $FF)
++:place      clc
++            lda   SORTJ
++            adc   SORTGAP
++            tax
++            lda   SORTKEY
++            sta   ENTIDX,x           ;idx[j+gap] = key
+             inc   SORTI
+             jmp   :outer
++:nextgap    lda   SORTGAP
++            lsr   a
++            sta   SORTGAP
++            jmp   :gaploop
+ :sdone      rts
+ 
+ *---------------------------------------------------------------
+-- 
+2.53.0
+

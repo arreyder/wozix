@@ -1,0 +1,205 @@
+A2-3727: Bank-59 headroom reclaim, slice 5 (zero-copy lookup, narrower types).
+
+Shrink the VFS Bank-59 resident image without changing cache layout or hot
+path semantics:
+- minix_ro.c: mx_lookup scans each path component in place and passes the
+  path pointer plus length to mx_dir_scan/mx_dirfind instead of copying it
+  into a 31-byte stack buffer (mx_dirfind's match is length-based and needs
+  no NUL terminator); mx_read_inode computes its inode zone/offset in 16
+  bits.
+- minix_rw.c: bound rw_split's path scan by pcap and use 16-bit unsigned
+  path/name/split lengths and prep parameters; compute inode write offsets
+  in 16 bits; narrow rw_write_block's in-block offset and copy length to
+  16 bits; use the bank's shared mx_zero/mx_copy helpers for the zero-
+  extend buffer and dirent writes; narrow the double-indirect loop index.
+Text shrinks 757 B on both plain and --tmpfs; b59asm.s trims the .bss
+alignment pad 11 B so pd.fs.cache keeps its pre-reclaim low byte ($F5 plain
+/ $E1 tmpfs). Net Bank-59 headroom +771 B on both variants; the 8-phase
+ls/ls -l check is unchanged-or-faster with identical output and SmartPort
+counts.
+--- a/os/maux/vfs/minix_ro.c
++++ b/os/maux/vfs/minix_ro.c
+@@ -406,8 +406,8 @@
+     if (ino < 1 || ino > fs->s_ninodes)
+         return MX_EINVAL;
+     mx_irq_gap(); /* A2-614 */
+-    zoff = (uint32_t)(ino - 1) / MX_INODES_PER_ZONE;
+-    off = ((uint32_t)(ino - 1) % MX_INODES_PER_ZONE) * MX_INODE_SIZE;
++    zoff = (uint16_t)((ino - 1u) / MX_INODES_PER_ZONE);
++    off = (uint16_t)(((ino - 1u) % MX_INODES_PER_ZONE) * MX_INODE_SIZE);
+     z = mx_cache_get(fs, fs->inode_tab_zone + zoff);
+     if (!z)
+         return MX_EIO;
+@@ -812,18 +812,17 @@
+     while (*p == '/')
+         ++p;
+     while (*p) {
+-        char name[MX_NAME_MAX + 1];
++        /* A2-3727: mx_dirfind takes name+length, so scan the component in
++         * place without copying it into a 31-byte stack buffer. */
++        const char *name = p;
+         unsigned nlen = 0; /* unsigned: a 256-byte component must not wrap */
+ 
+         while (*p && *p != '/') {
+-            if (nlen < MX_NAME_MAX)
+-                name[nlen] = *p;
+             ++nlen;
+             ++p;
+         }
+         if (nlen > MX_NAME_MAX)
+             return MX_ENOENT;
+-        name[nlen] = '\0';
+         while (*p == '/')
+             ++p;
+         if (nlen == 0)
+--- a/os/maux/vfs/minix_rw.c
++++ b/os/maux/vfs/minix_rw.c
+@@ -267,13 +267,13 @@
+ 
+ static int rw_write_inode(mx_fs_t *fs, uint16_t ino, const mx_inode_t *in)
+ {
+-    uint32_t zoff, off;
++    uint16_t zoff, off;
+     uint8_t *z, *p;
+     int k;
+     if (ino < 1 || ino > fs->s_ninodes)
+         return MX_EINVAL;
+-    zoff = (uint32_t)(ino - 1) / MX_INODES_PER_ZONE;
+-    off = ((uint32_t)(ino - 1) % MX_INODES_PER_ZONE) * MX_INODE_SIZE;
++    zoff = (uint16_t)((ino - 1u) / MX_INODES_PER_ZONE);
++    off = (uint16_t)(((ino - 1u) % MX_INODES_PER_ZONE) * MX_INODE_SIZE);
+     z = mx_cache_get_mut(fs, fs->inode_tab_zone + zoff);
+     if (!z)
+         return MX_EIO;
+@@ -357,7 +357,7 @@
+  * and the combined frame spills just as badly as the inline loop did.
+  * Returns MX_OK, MX_ENOSPC, or MX_EIO. */
+ static __attribute__((noinline)) int rw_write_block(mx_fs_t *fs, mx_inode_t *in, uint32_t block,
+-                          uint32_t inblk, const uint8_t *q, uint32_t n)
++                          unsigned inblk, const uint8_t *q, unsigned n)
+ {
+     uint32_t z = 0;
+     uint8_t *p;
+@@ -383,7 +383,7 @@
+     p = mx_cache_get_mut(fs, z);
+     if (!p)
+         return MX_EIO;
+-    mx_copy(p + inblk, q, (unsigned)n);
++    mx_copy(p + inblk, q, n);
+     /* A2-681: a fresh zone's content is durable before rw_set_zone
+      * below references it. */
+     if (fresh && mx_flush(fs) != MX_OK)
+@@ -403,9 +403,7 @@
+     uint8_t zz[32];
+     uint32_t base = in->size;
+     uint32_t gap = target - in->size;
+-    uint32_t i;
+-    for (i = 0; i < sizeof zz; ++i)
+-        zz[i] = 0;
++    mx_zero(zz, 0u, sizeof zz);
+     while (gap) {
+         uint32_t n = gap > (uint32_t)sizeof zz ? (uint32_t)sizeof zz : gap;
+         int32_t r = rw_write_data(fs, in, base, zz, n);
+@@ -430,13 +428,13 @@
+     while (done < len) {
+         uint32_t pos = offset + done;
+         uint32_t block = pos / MX_ZONE_SIZE;
+-        uint32_t inblk = pos % MX_ZONE_SIZE;
+-        uint32_t n = MX_ZONE_SIZE - inblk;
++        unsigned inblk = (unsigned)(pos % MX_ZONE_SIZE);
++        unsigned n = (unsigned)(MX_ZONE_SIZE - inblk);
+         int r;
+-        if (n > len - done)
+-            n = len - done;
++        if ((uint32_t)n > len - done)
++            n = (unsigned)(len - done);
+         if (n > MX_GAP_BYTES) /* A2-614: bound each masked copy */
+-            n = MX_GAP_BYTES;
++            n = (unsigned)MX_GAP_BYTES;
+         mx_irq_gap();
+         r = rw_write_block(fs, in, block, inblk, buf + done, n);
+         if (r == MX_ENOSPC)
+@@ -489,7 +487,7 @@
+  * durable, and only then clear and persist the bitmap bit. */
+ static int rw_free_double_children(mx_fs_t *fs, uint32_t master)
+ {
+-    uint32_t k;
++    unsigned k;
+     if (!master || !mx_zone_valid(fs, master))
+         return MX_OK; /* 0 = hole, or out-of-range: never touch it */
+     for (k = 0; k < MX_INDIRECT_PER; ++k) {
+@@ -577,20 +575,23 @@
+ 
+ /* --- path / directory helpers ------------------------------------------- */
+ 
+-static int rw_split(const char *path, char *parent, uint32_t pcap, char *name, uint32_t ncap)
++static int rw_split(const char *path, char *parent, unsigned pcap, char *name, unsigned ncap)
+ {
+-    uint32_t len = 0, i, slash = 0;
++    unsigned len = 0, i, slash = 0;
+     if (!path || path[0] != '/')
+         return MX_EINVAL;
+-    while (path[len])
++    /* A2-3727: bound the scan by the destination path buffer. */
++    while (len < pcap && path[len])
+         ++len;
++    if (len >= pcap)
++        return MX_EINVAL;
+     while (len > 1 && path[len - 1] == '/')
+         --len;
+     for (i = 0; i < len; ++i)
+         if (path[i] == '/')
+             slash = i;
+     {
+-        uint32_t nlen = len - slash - 1;
++        unsigned nlen = len - slash - 1;
+         if (nlen == 0 || nlen > MX_NAME_MAX)
+             return MX_EINVAL;
+         if (nlen + 1 > ncap)
+@@ -630,16 +631,11 @@
+                             uint16_t ino, const char *name)
+ {
+     uint8_t e[MX_DIRENT_SIZE];
+-    uint8_t i;
+     int32_t w;
+-    for (i = 0; i < MX_DIRENT_SIZE; ++i)
+-        e[i] = 0;
++    mx_zero(e, 0u, MX_DIRENT_SIZE);
+     wr16(e, ino);
+-    if (name) {
+-        unsigned nlen = slen(name);
+-        for (i = 0; i < nlen; ++i)
+-            e[2 + i] = (uint8_t)name[i];
+-    }
++    if (name)
++        mx_copy(e + 2, name, slen(name));
+     w = mx_write(fs, parentIno, pos, e, MX_DIRENT_SIZE);
+     if (w != (int32_t)MX_DIRENT_SIZE)
+         return w < 0 ? (int)w : MX_EIO;
+@@ -785,7 +781,7 @@
+  * CREATE/MKDIR/UNLINK prefix, in that order in all three);
+  * rw_prep_new adds must-not-exist + inode allocation (CREATE/MKDIR). */
+ static __attribute__((noinline)) int rw_prep_split(mx_fs_t *fs, const char *path, char *parent,
+-                         uint32_t pcap, char *name, uint32_t ncap)
++                         unsigned pcap, char *name, unsigned ncap)
+ {
+     if (!fs || !fs->write_blk512)
+         return MX_EROFS;
+@@ -795,7 +791,7 @@
+ }
+ 
+ static __attribute__((noinline)) int rw_prep_parent(mx_fs_t *fs, const char *path, char *parent,
+-                          uint32_t pcap, char *name, uint32_t ncap,
++                          unsigned pcap, char *name, unsigned ncap,
+                           uint16_t *pino_out)
+ {
+     mx_inode_t pin;
+@@ -813,7 +809,7 @@
+ }
+ 
+ static __attribute__((noinline)) int rw_prep_new(mx_fs_t *fs, const char *path, char *parent,
+-                       uint32_t pcap, char *name, uint32_t ncap,
++                       unsigned pcap, char *name, unsigned ncap,
+                        uint16_t *pino_out, uint16_t *nino_out)
+ {
+     mx_inode_t tmp;
