@@ -567,15 +567,21 @@ WOZ_DHGR_INLINE uint32_t woz_dhgr_crc32_visible_bank(const uint8_t *page)
     return crc;
 }
 
-/* ---- guarded hardware switch sequences (kernel lease required) ---- */
+/* ---- guarded hardware switch sequences (kernel lease required) ----
+ *
+ * Enter writes (7): PAGE2OFF ($C054), CLR80STORE ($C000), HIRESON ($C057),
+ * 80COL on ($C00D), AN3 low / DHGR ($C05E), TXTCLR ($C050), MIXCLR ($C052).
+ * Leave writes (8): PAGE2OFF, CLR80STORE, AN3 high ($C05F), TXTSET ($C051),
+ * MIXCLR, HIRESOFF ($C056), CLR/SET80COL ($C00C/$C00D), then CLR/SET80STORE
+ * ($C000/$C001). Only RD80STORE ($C018) and RD80COL ($C01F) are saved and
+ * restored by leave. If bus->read is NULL, enter saves no state (saved80 and
+ * saved_col80 stay 0), so leave restores the canonical 40-column CLR80STORE
+ * text state. Leave is idempotent after clearing entered/caps_ok.
+ */
 
 typedef struct {
     uint8_t entered;
     uint8_t saved80;
-    uint8_t saved_hires;
-    uint8_t saved_text;
-    uint8_t saved_mix;
-    uint8_t saved_page2;
     uint8_t saved_col80;
     uint8_t caps_ok;
 } woz_dhgr_saved_t;
@@ -599,10 +605,6 @@ WOZ_DHGR_INLINE int woz_dhgr_enter_bus(woz_dhgr_saved_t *st,
         return -WOZ_DHGR_EOPNOTSUPP; /* zero switch writes */
     if (bus->read) {
         st->saved80 = bus->read(0xC018u, bus->ctx);
-        st->saved_text = bus->read(0xC01Au, bus->ctx);
-        st->saved_mix = bus->read(0xC01Bu, bus->ctx);
-        st->saved_page2 = bus->read(0xC01Cu, bus->ctx);
-        st->saved_hires = bus->read(0xC01Du, bus->ctx);
         st->saved_col80 = bus->read(0xC01Fu, bus->ctx);
     }
     bus->write(0xC054u, 0u, bus->ctx); /* PAGE2OFF before CLR80STORE */

@@ -17,7 +17,13 @@ Runs (host only, 0 MAME/Docker/hardware):
   5. Real 65C02 a2emu65 --video-mmu harness: writes the exact 560x192 mono
      alternating pattern into Main + Aux-0 page 1 via the canonical switches;
      dumps both 8192-byte banks and compares bit-for-bit with the host C oracle
-     (also asserts all 512+512 holes stay zero).
+     (also asserts all 512+512 holes stay zero and the post-halt restored
+     switch state TEXT=1, HIRES=0, MIX=0, PAGE2=0, 80STORE=0, AN3HIGH=1).
+  6. Follow-up before promoting /bin/dhgrdemo into the workstation image or
+     /etc/bin-manifest.txt: execute the compiled 65C02 dhgrdemo.bin
+     (`--sim-buf --verify` and fail-closed capability probe) under a Wozix
+     65C02 simulator. This unshipped PR1 reference layer intentionally stays
+     HOST + a2emu65 only.
 """
 import json
 import os
@@ -102,7 +108,9 @@ def build_harness():
     a = Asm(0x4000)
     clr80, set80 = 0xC000, 0xC001
     col80 = 0xC00D
-    txtclr, mixclr = 0xC050, 0xC052
+    txtclr = 0xC050
+    txtset = 0xC051
+    mixclr = 0xC052
     p2off, p2on = 0xC054, 0xC055
     hireson, hiresoff = 0xC057, 0xC056
     an3dhgr, an3hgr = 0xC05E, 0xC05F
@@ -112,7 +120,7 @@ def build_harness():
     a.label("start")
     a.sei()
     a.lda_imm(0); a.sta_abs(banksel)
-    a.sta_abs(clr80); a.sta_abs(p2off)
+    a.sta_abs(p2off); a.sta_abs(clr80)
     a.sta_abs(hireson); a.sta_abs(col80); a.sta_abs(an3dhgr)
     a.sta_abs(txtclr); a.sta_abs(mixclr)
     # Aux-0 page 1 writes: $C073=0, 80STORE=1, PAGE2=1 (HIRES=1)
@@ -151,7 +159,7 @@ def build_harness():
     a.inc_abs(row); a.lda_abs(row); a.cmp_imm(192); a.bne("main_row")
     # canonical text restore
     a.lda_imm(0); a.sta_abs(p2off); a.sta_abs(clr80); a.sta_abs(an3hgr)
-    a.sta_abs(hiresoff); a.lda_imm(1); a.sta_abs(txtclr); a.sta_abs(mixclr)
+    a.sta_abs(hiresoff); a.lda_imm(1); a.sta_abs(txtset); a.sta_abs(mixclr)
     a.lda_imm(7); a.sta_abs(banksel)
     a.label("halt"); a.jmp(a.here())
     code = a.assemble()
@@ -346,6 +354,15 @@ int main(int argc, char **argv) {
                             halt_info, sw, dumps = parse_dumps(out.stdout)
                             if halt_info is None:
                                 fail("a2emu65 harness no HALT line")
+                            expected_sw = {
+                                "TEXT": 1, "HIRES": 0, "MIX": 0,
+                                "PAGE2": 0, "80STORE": 0, "AN3HIGH": 1,
+                            }
+                            sw_bad = {k: sw.get(k) for k, want in expected_sw.items()
+                                      if sw.get(k) != want}
+                            if sw_bad:
+                                fail("a2emu65 post-halt switch state mismatch: got %r expected %r" %
+                                     (sw_bad, expected_sw))
                             cm = dumps.get(("main", 0x2000))
                             ca = dumps.get(("aux0", 0x2000))
                             if cm != hm_b or ca != ha_b:

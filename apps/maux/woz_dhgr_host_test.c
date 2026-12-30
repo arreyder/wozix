@@ -2,7 +2,8 @@
  * Checks every mono boundary, all 16 colours x 4 horizontal phases, exact
  * bar byte patterns vs apps/video/dhgr.s / dhgrcolour.go order, zero writes
  * to 512 Main + 512 Aux holes across all modes and 32-frame cube/torus32,
- * and fail-closed EOPNOTSUPP/zero-bus-writes when kernel DHGR cap absent. */
+ * fail-closed EOPNOTSUPP/zero-bus-access when kernel DHGR cap absent, and
+ * exact enter/leave softswitch address sequences for saved80/col80 = 0/0x80. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -47,9 +48,38 @@ static void check_holes(const char *tag)
     CK(woz_dhgr_holes_intact_bank(g_aux), "%s: Aux holes mutated", tag);
 }
 
-static uint32_t bus_writes;
-static void bus_write(uint16_t a, uint8_t v, void *ctx) { (void)v; (void)ctx; bus_writes++; if (bus_writes <= 32) { (void)a; } }
-static uint8_t bus_read(uint16_t a, void *ctx) { (void)ctx; if (a == 0xC018) return 0x80; if (a == 0xC01F) return 0x80; return 0; }
+typedef struct {
+    int reads;
+    int writes;
+    uint16_t read_addr[8];
+    uint16_t write_addr[16];
+    uint8_t write_val[16];
+    uint8_t store80; /* RD80STORE ($C018): 0x00 or 0x80 */
+    uint8_t col80;   /* RD80COL ($C01F): 0x00 or 0x80 */
+} mock_bus_t;
+
+static uint8_t mock_read(uint16_t a, void *ctx)
+{
+    mock_bus_t *m = (mock_bus_t *)ctx;
+    if (m->reads < (int)(sizeof(m->read_addr) / sizeof(m->read_addr[0])))
+        m->read_addr[m->reads] = a;
+    m->reads++;
+    if (a == 0xC018u) return m->store80;
+    if (a == 0xC01Fu) return m->col80;
+    return 0u;
+}
+
+static void mock_write(uint16_t a, uint8_t v, void *ctx)
+{
+    mock_bus_t *m = (mock_bus_t *)ctx;
+    if (m->writes < (int)(sizeof(m->write_addr) / sizeof(m->write_addr[0]))) {
+        m->write_addr[m->writes] = a;
+        m->write_val[m->writes] = v;
+    }
+    m->writes++;
+}
+
+static void mock_reset(mock_bus_t *m) { memset(m, 0, sizeof(*m)); }
 
 int main(void)
 {
@@ -186,39 +216,114 @@ int main(void)
         check_holes("torus repeat");
         CK((woz_dhgr_crc32_visible_bank(g_main) ^ (woz_dhgr_crc32_visible_bank(g_aux) << 1)) == tor_crc[31], "torus deterministic");
     }
-    /* 6. Fail-closed capability + zero bus writes */
+    /* 6. Fail-closed capability + exact softswitch address sequences */
     {
         woz_dhgr_caps_t caps;
         woz_dhgr_saved_t st;
-        woz_dhgr_bus_t bus = { bus_read, bus_write, NULL };
-        int rc;
+        mock_bus_t mock;
+        woz_dhgr_bus_t bus = { mock_read, mock_write, &mock };
+        woz_dhgr_bus_t bus_no_read = { NULL, mock_write, &mock };
+        static const uint16_t enter_addrs[7] = {
+            0xC054u, 0xC000u, 0xC057u, 0xC00Du, 0xC05Eu, 0xC050u, 0xC052u
+        };
+        static const uint16_t leave_addrs_00[8] = {
+            0xC054u, 0xC000u, 0xC05Fu, 0xC051u, 0xC052u, 0xC056u, 0xC00Cu, 0xC000u
+        };
+        static const uint16_t leave_addrs_11[8] = {
+            0xC054u, 0xC000u, 0xC05Fu, 0xC051u, 0xC052u, 0xC056u, 0xC00Du, 0xC001u
+        };
+        int rc, k;
+        mock_reset(&mock);
         unsetenv(WOZ_DHGR_PROFILE1_ENV);
         rc = woz_dhgr_probe_caps(&caps);
         CK(rc == -WOZ_DHGR_EOPNOTSUPP, "default host probe rc=%d", rc);
         CK(!woz_dhgr_caps_ok(&caps), "default caps ok");
         memset(&caps, 0, sizeof(caps));
         caps.enhanced_iie = 1; caps.aux0_80col = 1; /* missing kernel_dhgr */
-        bus_writes = 0;
+        mock_reset(&mock);
         CK(woz_dhgr_enter_bus(&st, &caps, &bus) == -WOZ_DHGR_EOPNOTSUPP, "missing kernel cap rc");
-        CK(bus_writes == 0, "switch writes without kernel cap: %u", bus_writes);
+        CK(mock.writes == 0 && mock.reads == 0, "switch access without kernel cap: writes=%d reads=%d",
+           mock.writes, mock.reads);
         woz_dhgr_caps_synthetic(&caps);
         CK(!woz_dhgr_caps_ok(&caps), "synthetic must not unlock hardware");
-        bus_writes = 0;
+        mock_reset(&mock);
         CK(woz_dhgr_enter_bus(&st, &caps, &bus) == -WOZ_DHGR_EOPNOTSUPP, "synthetic hw rc");
-        CK(bus_writes == 0, "synthetic wrote switches: %u", bus_writes);
+        CK(mock.writes == 0 && mock.reads == 0, "synthetic switch access: writes=%d reads=%d",
+           mock.writes, mock.reads);
         caps.enhanced_iie = 1; caps.aux0_80col = 1; caps.kernel_dhgr = 1;
         CK(woz_dhgr_caps_ok(&caps), "full caps ok");
-        bus_writes = 0;
-        CK(woz_dhgr_enter_bus(&st, &caps, &bus) == 0, "enter rc");
-        CK(bus_writes == 7, "enter writes=%u", bus_writes);
-        CK(st.entered == 1, "entered flag");
-        bus_writes = 0;
+
+        /* Saved RD80STORE/RD80COL=0: exact enter and 8-write leave sequence. */
+        mock_reset(&mock);
+        mock.store80 = 0x00u; mock.col80 = 0x00u;
+        CK(woz_dhgr_enter_bus(&st, &caps, &bus) == 0, "enter rc 00");
+        CK(mock.reads == 2 && mock.read_addr[0] == 0xC018u && mock.read_addr[1] == 0xC01Fu,
+           "enter reads=%d", mock.reads);
+        CK(st.saved80 == 0x00u && st.saved_col80 == 0x00u && st.entered == 1, "saved 00 flags");
+        CK(mock.writes == 7, "enter writes=%d", mock.writes);
+        for (k = 0; k < 7; ++k) {
+            CK(mock.write_addr[k] == enter_addrs[k], "enter addr[%d]=$%04X want $%04X",
+               k, mock.write_addr[k], enter_addrs[k]);
+            CK(mock.write_val[k] == 0u, "enter val[%d]=$%02X", k, mock.write_val[k]);
+        }
+        mock_reset(&mock);
         woz_dhgr_leave_bus(&st, &bus);
-        CK(bus_writes == 8, "leave writes=%u", bus_writes);
+        CK(mock.writes == 8, "leave writes=%d", mock.writes);
+        for (k = 0; k < 8; ++k) {
+            CK(mock.write_addr[k] == leave_addrs_00[k], "leave00 addr[%d]=$%04X want $%04X",
+               k, mock.write_addr[k], leave_addrs_00[k]);
+            CK(mock.write_val[k] == 0u, "leave00 val[%d]=$%02X", k, mock.write_val[k]);
+        }
+        CK(mock.reads == 0, "leave reads=%d", mock.reads);
         CK(st.entered == 0, "left flag");
-        bus_writes = 0;
+        mock_reset(&mock);
         woz_dhgr_leave_bus(&st, &bus);
-        CK(bus_writes == 0, "double leave wrote");
+        CK(mock.writes == 0 && mock.reads == 0, "double leave wrote=%d", mock.writes);
+
+        /* Saved RD80STORE/RD80COL=1: exact enter and restore 80COL/80STORE. */
+        mock_reset(&mock);
+        mock.store80 = 0x80u; mock.col80 = 0x80u;
+        CK(woz_dhgr_enter_bus(&st, &caps, &bus) == 0, "enter rc 80");
+        CK(st.saved80 == 0x80u && st.saved_col80 == 0x80u && st.entered == 1, "saved 80 flags");
+        CK(mock.writes == 7, "enter80 writes=%d", mock.writes);
+        for (k = 0; k < 7; ++k) {
+            CK(mock.write_addr[k] == enter_addrs[k], "enter80 addr[%d]=$%04X want $%04X",
+               k, mock.write_addr[k], enter_addrs[k]);
+            CK(mock.write_val[k] == 0u, "enter80 val[%d]=$%02X", k, mock.write_val[k]);
+        }
+        mock_reset(&mock);
+        woz_dhgr_leave_bus(&st, &bus);
+        CK(mock.writes == 8, "leave80 writes=%d", mock.writes);
+        for (k = 0; k < 8; ++k) {
+            CK(mock.write_addr[k] == leave_addrs_11[k], "leave11 addr[%d]=$%04X want $%04X",
+               k, mock.write_addr[k], leave_addrs_11[k]);
+            CK(mock.write_val[k] == 0u, "leave11 val[%d]=$%02X", k, mock.write_val[k]);
+        }
+        CK(mock.reads == 0, "leave80 reads=%d", mock.reads);
+        CK(st.entered == 0, "left80 flag");
+
+        /* bus->read == NULL saves nothing; leave restores 40-col/CLR80STORE. */
+        mock_reset(&mock);
+        CK(woz_dhgr_enter_bus(&st, &caps, &bus_no_read) == 0, "enter rc no-read");
+        CK(mock.reads == 0 && mock.writes == 7, "no-read enter reads=%d writes=%d",
+           mock.reads, mock.writes);
+        CK(st.saved80 == 0u && st.saved_col80 == 0u && st.entered == 1, "no-read saved flags");
+        for (k = 0; k < 7; ++k) {
+            CK(mock.write_addr[k] == enter_addrs[k], "enterNR addr[%d]=$%04X want $%04X",
+               k, mock.write_addr[k], enter_addrs[k]);
+            CK(mock.write_val[k] == 0u, "enterNR val[%d]=$%02X", k, mock.write_val[k]);
+        }
+        mock_reset(&mock);
+        woz_dhgr_leave_bus(&st, &bus_no_read);
+        CK(mock.reads == 0 && mock.writes == 8, "no-read leave reads=%d writes=%d",
+           mock.reads, mock.writes);
+        for (k = 0; k < 8; ++k) {
+            CK(mock.write_addr[k] == leave_addrs_00[k], "leaveNR addr[%d]=$%04X want $%04X",
+               k, mock.write_addr[k], leave_addrs_00[k]);
+            CK(mock.write_val[k] == 0u, "leaveNR val[%d]=$%02X", k, mock.write_val[k]);
+        }
+        CK(st.entered == 0, "leftNR flag");
+
         setenv(WOZ_DHGR_PROFILE1_ENV, "1", 1);
         rc = woz_dhgr_probe_caps(&caps);
         CK(rc == 0 && woz_dhgr_caps_ok(&caps), "env probe rc=%d", rc);

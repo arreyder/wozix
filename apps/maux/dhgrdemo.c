@@ -154,7 +154,7 @@ int main(int argc, char **argv)
         o.frames = 1u;
     if (o.frames > 64u)
         o.frames = 64u;
-    if (o.mode != MODE_CUBE && o.mode != MODE_TORUS && o.frames == 1u) {
+    if (o.mode != MODE_CUBE && o.mode != MODE_TORUS && o.frames > 1u) {
         /* keep single frame for static patterns */
         o.frames = 1u;
     }
