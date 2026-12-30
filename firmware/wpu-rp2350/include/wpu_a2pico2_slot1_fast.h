@@ -220,6 +220,38 @@
 #define WPU_S1F_OP_RES_CANCEL 0x21u /* [owner] -> RESULT=cancelled_count */
 #define WPU_S1F_OP_RES_INFO   0x22u /* [owner] -> 32 B LE stats rt_out */
 
+/* A2-4294 (gh#118/gh#99): Slot-1 A2Pico2 GFX ABI v1 command block.
+ * Contiguous 0x30..0x38; 0x23..0x2F stay reserved/fail-closed (0x23..0x26
+ * remain reserved for #106 Timer) and 0x39..0x3F are reserved/fail-closed.
+ * Every GFX command runs on Core 0 through wpu_a2pico2_slot1_gfx.c; Core 1
+ * only stages, validates O(1) arguments, publishes BUSY and streams the
+ * resulting output bytes through the existing RX FIFO port. Payloads are
+ * little-endian; wire layouts and reply formats are documented in
+ * include/wpu_a2pico2_slot1_gfx.h. */
+#define WPU_S1F_OP_GFX_INFO         0x30u /* [] -> RESULT=ABI, 32 B info */
+#define WPU_S1F_OP_GFX_MESH_CREATE  0x31u /* [owner,nv,ne,nt,...] -> RESULT=handle */
+#define WPU_S1F_OP_GFX_MESH_BUILTIN 0x32u /* [owner,mesh_id,0,0,0] -> handle */
+#define WPU_S1F_OP_GFX_DESTROY      0x33u /* [owner,handle] -> RESULT=0 */
+#define WPU_S1F_OP_GFX_BEGIN_FRAME  0x34u /* [bg,frame] -> clear backbuffer */
+#define WPU_S1F_OP_GFX_DRAW_WIRE    0x35u /* [owner,mesh,ax,ay,az,color] */
+#define WPU_S1F_OP_GFX_DRAW_SOLID   0x36u /* [owner,mesh,ax,ay,az,color,mode,0] */
+#define WPU_S1F_OP_GFX_FLUSH_HGR    0x37u /* [page,gap,whole,0] -> spans FIFO */
+#define WPU_S1F_OP_GFX_INVALIDATE   0x38u /* [page 0|1|2(all)] */
+#define WPU_S1F_OP_GFX_FIRST        WPU_S1F_OP_GFX_INFO
+#define WPU_S1F_OP_GFX_LAST         WPU_S1F_OP_GFX_INVALIDATE
+#define WPU_S1F_OP_GFX_RESERVED_MAX 0x3Fu
+
+/* A2-4294: reply from the Core-0 GFX bridge. `result` is published in the
+ * RESULT register; when out_active is set, `out` is a static Core-0-owned
+ * buffer retained until the next command/reset, and its out_len bytes are
+ * published in OUT_LEN and drained through the FIFO. */
+typedef struct {
+    uint32_t result;
+    const uint8_t *out;
+    uint16_t out_len;
+    uint8_t out_active;
+} wpu_gfx_slot1_reply_t;
+
 /* A2-3971 frozen INFO descriptor values (RFC #125 section 3.1.3). */
 #define WPU_RT_SIGNATURE              0x54525057u
 #define WPU_RT_ABI_VERSION            0x00000100u
@@ -326,6 +358,17 @@ typedef struct {
     uint8_t work_out[WPU_S1F_MAX_OUTPUT];
     uint16_t work_out_len;
     uint32_t work_result;
+    /* A2-4294: Core-0-staged GFX output, copied to gfx_* by Core-1 poll()
+     * only when result_gen matches the live generation. */
+    const uint8_t *work_gfx_out;
+    uint16_t work_gfx_out_len;
+    uint8_t work_gfx_out_active;
+    /* Core-1-visible published GFX output (points to the static bridge
+     * buffer while gfx_out_active != 0). */
+    const uint8_t *gfx_out;
+    uint16_t gfx_out_len;
+    uint16_t gfx_out_pos;
+    uint8_t gfx_out_active;
     /* A2-3688 (FW-STREAM-01): Core-0 worker error channel. Written
      * before the result_gen release-store, read by Core-1 poll
      * after the matching acquire-load. Nonzero (a WPU_S1F_ERR_*
@@ -372,6 +415,10 @@ typedef struct {
      * on the bus path. The abort kind lives in abort_pending
      * (WPU_S1F_ABORT_*), consumed by s1f_apply_abort. */
     uint8_t w_rt;
+    /* A2-4294: Core-0-private flag marking the handed-off job as GFX ABI.
+     * Strong bridge hooks replace the weak stubs in wpu_a2pico2_slot1_fast.c
+     * when wpu_a2pico2_slot1_gfx.c is linked. */
+    uint8_t w_gfx;
     /* A2-4002/A2-4003 FW-08: Core-0-private copies of this job's
      * per-bank snapshots (bank_rt_*_gen[bank]), copied at worker
      * pickup before any worker_ack_gen acknowledgement. Core 0
@@ -466,6 +513,17 @@ int wpu_a2pico2_slot1_fast_busy(const wpu_a2pico2_slot1_fast_t *f);
 /* ISR-safe reset abort: only bumps the generation and sets the volatile
  * abort flag. Core 1's poll applies the abort; never touches in_buf. */
 void wpu_a2pico2_slot1_fast_irq_abort(wpu_a2pico2_slot1_fast_t *f);
+/* A2-4294: weak GFX bridge hooks (strong definitions in
+ * wpu_a2pico2_slot1_gfx.c). Fast-plane-only builds keep the weak stubs so
+ * GFX opcodes fail closed with ERR|UNSUPPORTED and reset hooks are no-ops. */
+int wpu_gfx_slot1_available(void);
+uint8_t wpu_gfx_slot1_valid_args(uint8_t op, const uint8_t *payload,
+                                 uint32_t len);
+uint8_t wpu_gfx_slot1_exec(uint8_t op, const uint8_t *payload, uint32_t len,
+                          wpu_gfx_slot1_reply_t *reply);
+void wpu_gfx_slot1_request_reset(void);
+int wpu_gfx_slot1_reconcile(void);
+void wpu_gfx_slot1_on_reset(void);
 /* Core 0 worker: advance the generation-tagged job by at most budget
  * input bytes (0 defaults to 64), or finalize/release it when done or
  * aborted. Returns nonzero when it did work or owns an active job. */

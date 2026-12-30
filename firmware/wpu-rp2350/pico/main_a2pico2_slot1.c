@@ -82,6 +82,7 @@
 #include "wpu_a2pico2_slot1.h"
 #include "wpu_gpio_safe.h"
 #include "wpu_a2pico2_slot1_fast.h"
+#include "wpu_a2pico2_slot1_gfx.h"
 #include "wpu_a2pico2_slot1_rom.h"
 
 #ifndef WPU_A2PICO2_SLOT1_EXEC_ROM
@@ -217,6 +218,17 @@ static uint8_t *wpu_shadow_inactive_locked(void)
  * acquires g_active_shadow before any drain, so the bytes are visible. */
 static inline uint8_t wpu_out_byte(uint16_t pos)
 {
+    /* A2-4294: GFX output (GFX_INFO descriptor / FLUSH_HGR span wire)
+     * lives in the static bridge buffer published by Core-0 poll(). */
+    if (__atomic_load_n(&g_fast.gfx_out_active, __ATOMIC_RELAXED) != 0u) {
+        const uint8_t *p = __atomic_load_n(&g_fast.gfx_out,
+                                           __ATOMIC_RELAXED);
+        uint16_t len = __atomic_load_n(&g_fast.gfx_out_len,
+                                       __ATOMIC_RELAXED);
+        return (p != NULL && pos < len)
+                   ? __atomic_load_n(&p[pos], __ATOMIC_RELAXED)
+                   : 0u;
+    }
     if (__atomic_load_n(&g_fast.rt_out_active, __ATOMIC_RELAXED) != 0u)
         return pos < WPU_RT_MAX_OUTPUT_BYTES
                    ? __atomic_load_n(&g_fast.rt_out[pos], __ATOMIC_RELAXED)
@@ -902,6 +914,9 @@ int main(void)
     printf("wpu-rp2350-a2pico2-slot1: Slot 1 DEVSEL-only WPU (no boot ROM)\n");
 #endif
 
+    /* A2-4294: Core-0-owned gfx arena init before fast-plane reset; the
+     * reset hook then invalidates shadows/clears publication state. */
+    wpu_gfx_slot1_init();
     wpu_a2pico2_slot1_fast_reset(&g_fast);
     wpu_shadow_init();
 #if WPU_A2PICO2_SLOT1_EXEC_ROM

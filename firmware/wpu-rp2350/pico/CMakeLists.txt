@@ -210,7 +210,13 @@ add_executable(${WPU_SLOT1_EXE}
     main_a2pico2_slot1.c
     ${CMAKE_CURRENT_SOURCE_DIR}/vendor/a2pico/a2pico2.c
     ../src/wpu_a2pico2_slot1_fast.c
+    # A2-4294 (gh#118/gh#99): Slot-1 A2Pico2 GFX HAL bridge + portable core.
+    ../src/wpu_a2pico2_slot1_gfx.c
+    ../../wpu-gfx/src/wpu_gfx_core.c
     ../src/wpu_rt_fast.c
+    # A2-4279/A2-4294: resource store consumed by wpu_rt_fast.c; this
+    # source was missing from the Slot-1 link (host Makefile SRCS had it).
+    ../src/wpu_res_store.c
     ../src/wpu_sd_cache.c
     ../wpu_predict.c
     # A2-3603 SAFE-01: bus-safe startup gate consulted before arming.
@@ -221,6 +227,7 @@ target_include_directories(${WPU_SLOT1_EXE} PRIVATE
     ../include
     ..
     ../../wpu-runtime/include
+    ../../wpu-gfx/include
     ${CMAKE_CURRENT_SOURCE_DIR}/vendor/a2pico)
 target_link_libraries(${WPU_SLOT1_EXE} PRIVATE pico_stdlib pico_multicore hardware_pio hardware_gpio hardware_structs hardware_clocks hardware_sync hardware_adc hardware_flash hardware_timer)
 target_compile_definitions(${WPU_SLOT1_EXE} PRIVATE

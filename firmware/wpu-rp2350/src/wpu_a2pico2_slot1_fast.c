@@ -67,6 +67,36 @@ uint8_t wpu_rt_fast_caps(const wpu_a2pico2_slot1_fast_t *f)
     return wpu_a2pico2_slot1_fast_caps();
 }
 
+/* A2-4294: weak GFX bridge hooks. Strong definitions live in
+ * wpu_a2pico2_slot1_gfx.c when the portable gfx core is linked into the
+ * Slot-1 image; fast-plane-only builds fail GFX opcodes closed. */
+int wpu_gfx_slot1_available(void) __attribute__((weak));
+int wpu_gfx_slot1_available(void) { return 0; }
+uint8_t wpu_gfx_slot1_valid_args(uint8_t op, const uint8_t *payload,
+                                 uint32_t len) __attribute__((weak));
+uint8_t wpu_gfx_slot1_valid_args(uint8_t op, const uint8_t *payload,
+                                 uint32_t len)
+{
+    (void)op; (void)payload; (void)len;
+    return WPU_RT_ERR_UNSUPPORTED;
+}
+uint8_t wpu_gfx_slot1_exec(uint8_t op, const uint8_t *payload, uint32_t len,
+                          wpu_gfx_slot1_reply_t *reply) __attribute__((weak));
+uint8_t wpu_gfx_slot1_exec(uint8_t op, const uint8_t *payload, uint32_t len,
+                          wpu_gfx_slot1_reply_t *reply)
+{
+    (void)op; (void)payload; (void)len;
+    if (reply != NULL)
+        memset(reply, 0, sizeof *reply);
+    return WPU_RT_ERR_UNSUPPORTED;
+}
+void wpu_gfx_slot1_request_reset(void) __attribute__((weak));
+void wpu_gfx_slot1_request_reset(void) { }
+int wpu_gfx_slot1_reconcile(void) __attribute__((weak));
+int wpu_gfx_slot1_reconcile(void) { return 0; }
+void wpu_gfx_slot1_on_reset(void) __attribute__((weak));
+void wpu_gfx_slot1_on_reset(void) { }
+
 static void s1f_sha256_block(uint32_t h[8], const uint8_t *p);
 static const uint32_t s1f_h0[8] = {0x6a09e667u,0xbb67ae85u,0x3c6ef372u,0xa54ff53au,
                                   0x510e527fu,0x9b05688cu,0x1f83d9abu,0x5be0cd19u};
@@ -138,6 +168,10 @@ static void s1f_clear_control(wpu_a2pico2_slot1_fast_t *f)
     f->rt_out_len = 0;
     f->rt_out_pos = 0;
     f->rt_out_active = 0; /* scalar only; buffers lazily overwritten */
+    f->gfx_out = NULL;
+    f->gfx_out_len = 0;
+    f->gfx_out_pos = 0;
+    f->gfx_out_active = 0;
     /* job_gen is intentionally left for the worker to acknowledge and
      * release its bank; try_handoff waits for worker_ack_gen before it
      * overwrites job_gen with a newer generation (no orphaned bank). */
@@ -201,6 +235,9 @@ static void s1f_apply_abort(wpu_a2pico2_slot1_fast_t *f)
          * synchronous CTRL.RESET apply, which stores ABORT_RESET
          * before calling here): plain reset, idle STATUS=0x00. */
         s1f_rt_request_reset(f);
+        /* A2-4294: defer GFX arena reset/owner release to Core 0 so a
+         * Core-1 reset can never race a Core-0 render. O(1) atomic. */
+        wpu_gfx_slot1_request_reset();
     }
     f->resets++;
     /* No trailing abort_pending clear (FW-09): pending was consumed
@@ -220,6 +257,10 @@ static void s1f_fail(wpu_a2pico2_slot1_fast_t *f, uint8_t code)
     f->rt_out_len = 0;
     f->rt_out_pos = 0;
     f->rt_out_active = 0; /* no partial output drainable on ERR */
+    f->gfx_out = NULL;
+    f->gfx_out_len = 0;
+    f->gfx_out_pos = 0;
+    f->gfx_out_active = 0;
 }
 
 /* Hand an accepted START to Core 0 once its input bank is not owned by
@@ -279,6 +320,11 @@ static int s1f_is_rt_op(uint8_t op)
     return op >= WPU_S1F_OP_RT_INFO && op <= WPU_S1F_OP_RES_INFO;
 }
 
+static int s1f_is_gfx_op(uint8_t op)
+{
+    return op >= WPU_S1F_OP_GFX_FIRST && op <= WPU_S1F_OP_GFX_LAST;
+}
+
 static void s1f_begin(wpu_a2pico2_slot1_fast_t *f)
 {
     /* A2-3971: CTRL.START with OP=RT_INFO is an explicit no-op
@@ -293,7 +339,17 @@ static void s1f_begin(wpu_a2pico2_slot1_fast_t *f)
         s1f_fail(f, WPU_RT_ERR_UNSUPPORTED);
         return;
     }
-    if (f->op != WPU_S1F_OP_CRC32 && f->op != WPU_S1F_OP_SHA256 &&
+    if (f->op >= 0x30u) {
+        /* A2-4294: GFX block 0x30..0x38; 0x39..0xFF fail closed
+         * UNSUPPORTED, including when the gfx bridge is not linked. */
+        if (f->op > WPU_S1F_OP_GFX_RESERVED_MAX ||
+            !s1f_is_gfx_op(f->op) || !wpu_gfx_slot1_available()) {
+            s1f_fail(f, WPU_RT_ERR_UNSUPPORTED);
+            return;
+        }
+    }
+    if (!s1f_is_gfx_op(f->op) &&
+        f->op != WPU_S1F_OP_CRC32 && f->op != WPU_S1F_OP_SHA256 &&
         !s1f_is_stream_op(f->op) && !s1f_is_rt_op(f->op)) {
         s1f_fail(f, WPU_S1F_ERR_NO_OP);
         return;
@@ -305,6 +361,14 @@ static void s1f_begin(wpu_a2pico2_slot1_fast_t *f)
     if (f->in_staged != f->in_len) {
         s1f_fail(f, WPU_S1F_ERR_LENGTH);
         return;
+    }
+    if (s1f_is_gfx_op(f->op)) {
+        uint8_t code = wpu_gfx_slot1_valid_args(
+            f->op, f->in_buf[f->stage_bank], f->in_len);
+        if (code != WPU_S1F_ERR_OK) {
+            s1f_fail(f, code);
+            return;
+        }
     }
     /* A2-3684: UPDATE/FINAL require the matching stream shadow.
      * A cross-algorithm UPDATE fails here without touching the
@@ -353,6 +417,10 @@ static void s1f_begin(wpu_a2pico2_slot1_fast_t *f)
     f->out_len = 0;
     f->out_pos = 0;
     f->result = 0;
+    f->gfx_out = NULL;
+    f->gfx_out_len = 0;
+    f->gfx_out_pos = 0;
+    f->gfx_out_active = 0;
     f->computing = 1;
     f->pending_start = 1;
     __sync_synchronize();
@@ -464,6 +532,25 @@ static void s1f_worker_finalize(wpu_a2pico2_slot1_fast_t *f)
         f->work_err = wpu_rt_fast_exec(f, f->w_op,
                                        f->in_buf[f->w_bank], f->w_len);
         f->work_out_len = 0;
+    } else if (f->w_gfx) {
+        /* A2-4294: whole GFX command on Core 0; output pointer is
+         * retained in the static bridge buffer until the next command
+         * and published only if the generation remains live. */
+        wpu_gfx_slot1_reply_t reply;
+
+        memset(&reply, 0, sizeof reply);
+        f->work_gfx_out = NULL;
+        f->work_gfx_out_len = 0;
+        f->work_gfx_out_active = 0;
+        f->work_out_len = 0;
+        f->work_err = wpu_gfx_slot1_exec(f->w_op, f->in_buf[f->w_bank],
+                                         f->w_len, &reply);
+        f->work_result = reply.result;
+        if (f->work_err == WPU_S1F_ERR_OK && reply.out_active != 0u) {
+            f->work_gfx_out = reply.out;
+            f->work_gfx_out_len = reply.out_len;
+            f->work_gfx_out_active = 1u;
+        }
     } else if (f->w_stream_bad ||
         f->w_op == WPU_S1F_OP_SHA256_INIT ||
         f->w_op == WPU_S1F_OP_SHA256_UPDATE ||
@@ -568,11 +655,11 @@ static int s1f_worker_advance(wpu_a2pico2_slot1_fast_t *f, uint16_t budget)
         s1f_worker_release(f);
         return 1;
     }
-    if (f->w_rt) {
-        /* Runtime commands are not byte-absorb jobs: execute the
+    if (f->w_rt || f->w_gfx) {
+        /* Runtime/GFX commands are not byte-absorb jobs: execute the
          * whole staged payload once (Slice-1 host model; the
          * 64-instruction cooperative quantum bounds cancel latency
-         * between worker steps, not inside one VM invocation). */
+         * between worker steps, not inside one VM/GFX invocation). */
         s1f_worker_finalize(f);
         return 1;
     }
@@ -615,11 +702,16 @@ int wpu_a2pico2_slot1_fast_worker_step(wpu_a2pico2_slot1_fast_t *f,
 {
     uint32_t job_gen, gen;
     uint8_t bank;
+    int reconciled;
 
     if (f == NULL)
         return 0;
     if (budget == 0)
         budget = 64u;
+    /* A2-4294: Core 0 owns all GFX arena mutation. Reconcile a reset
+     * requested by Core 1 before touching another job (and even when
+     * no job is queued so the host/main loop can drain it promptly). */
+    reconciled = wpu_gfx_slot1_reconcile();
     if (f->w_active) {
         if (s1f_worker_stale(f, f->w_gen)) {
             s1f_worker_release(f);
@@ -629,7 +721,7 @@ int wpu_a2pico2_slot1_fast_worker_step(wpu_a2pico2_slot1_fast_t *f,
     }
     job_gen = __atomic_load_n(&f->job_gen, __ATOMIC_ACQUIRE);
     if (job_gen == 0u || job_gen == f->worker_seen_gen)
-        return 0;
+        return reconciled;
     gen = s1f_gen_load(f);
     if (job_gen != gen || s1f_abort_requested(f)) {
         s1f_worker_ack_stale(f, job_gen);
@@ -675,6 +767,10 @@ int wpu_a2pico2_slot1_fast_worker_step(wpu_a2pico2_slot1_fast_t *f,
      * but a mid-flight abort must still never publish a digest. */
     f->w_stream_bad = 0;
     f->w_rt = s1f_is_rt_op(f->w_op) ? 1 : 0;
+    f->w_gfx = s1f_is_gfx_op(f->w_op) ? 1 : 0;
+    f->work_gfx_out = NULL;
+    f->work_gfx_out_len = 0;
+    f->work_gfx_out_active = 0;
     if (f->w_op == WPU_S1F_OP_SHA256_INIT) {
         memcpy(f->s_sha_h, s1f_h0, sizeof f->s_sha_h);
         f->s_sha_used = 0;
@@ -728,19 +824,23 @@ void wpu_a2pico2_slot1_fast_poll(wpu_a2pico2_slot1_fast_t *f)
          * also fail ERR_NO_STREAM at begin instead of reaching
          * the worker again. */
         uint32_t code = f->work_err;
-        if (!f->w_rt)
-            f->stream_op = 0; /* RT errors never kill a legacy stream */
+        if (!f->w_rt && !f->w_gfx)
+            f->stream_op = 0; /* RT/GFX errors never kill a legacy stream */
         f->out_len = 0;
         f->out_pos = 0;
         /* A2-4001 FW-03: an error publishes no output -- clear any
-         * previous RT output so its bytes cannot drain from FIFO
+         * previous RT/GFX output so its bytes cannot drain from FIFO
          * under STATUS=ERR / OUT_LEN=0. */
         f->rt_out_active = 0;
         f->rt_out_len = 0;
         f->rt_out_pos = 0;
-        /* RT errors publish the WPU_ERR_* detail in RESULT (RFC
-         * section 3.2.2); legacy stream errors keep result 0. */
-        f->result = f->w_rt ? f->work_result : 0u;
+        f->gfx_out = NULL;
+        f->gfx_out_len = 0;
+        f->gfx_out_pos = 0;
+        f->gfx_out_active = 0;
+        /* RT/GFX errors publish detail in RESULT; legacy stream errors
+         * keep result 0. */
+        f->result = (f->w_rt || f->w_gfx) ? f->work_result : 0u;
         __sync_synchronize();
         f->computing = 0;
         f->status = (uint8_t)(WPU_S1F_STATUS_ERR |
@@ -756,10 +856,28 @@ void wpu_a2pico2_slot1_fast_poll(wpu_a2pico2_slot1_fast_t *f)
         f->rt_out_active = f->work_rt_out_active;
         f->rt_out_len = f->work_rt_out_active ? f->work_rt_out_len : 0;
         f->rt_out_pos = 0;
+        f->gfx_out = NULL;
+        f->gfx_out_len = 0;
+        f->gfx_out_pos = 0;
+        f->gfx_out_active = 0;
         f->out_len = f->rt_out_len;
+        f->out_pos = 0;
+    } else if (f->w_gfx) {
+        f->rt_out_active = 0;
+        f->rt_out_len = 0;
+        f->rt_out_pos = 0;
+        f->gfx_out_active = f->work_gfx_out_active;
+        f->gfx_out = f->work_gfx_out_active ? f->work_gfx_out : NULL;
+        f->gfx_out_len = f->work_gfx_out_active ? f->work_gfx_out_len : 0;
+        f->gfx_out_pos = 0;
+        f->out_len = f->gfx_out_len;
         f->out_pos = 0;
     } else {
         f->rt_out_active = 0;
+        f->gfx_out = NULL;
+        f->gfx_out_len = 0;
+        f->gfx_out_pos = 0;
+        f->gfx_out_active = 0;
         len = f->work_out_len;
         if (len > WPU_S1F_MAX_OUTPUT)
             len = WPU_S1F_MAX_OUTPUT;
@@ -820,6 +938,9 @@ void wpu_a2pico2_slot1_fast_reset(wpu_a2pico2_slot1_fast_t *f)
     f->resets = 1u;
     f->res_reset_epoch_hint = epoch_hint;
     __sync_synchronize();
+    /* A2-4294: full reset is a Core-0 context; reset the GFX arena
+     * immediately (generation-tagged slots stay stale, shadows invalid). */
+    wpu_gfx_slot1_on_reset();
 }
 
 void wpu_a2pico2_slot1_fast_write(wpu_a2pico2_slot1_fast_t *f, unsigned reg,
@@ -903,6 +1024,10 @@ void wpu_a2pico2_slot1_fast_write(wpu_a2pico2_slot1_fast_t *f, unsigned reg,
                 f->rt_out_active = 0;
                 f->rt_out_len = 0;
                 f->rt_out_pos = 0;
+                f->gfx_out = NULL;
+                f->gfx_out_len = 0;
+                f->gfx_out_pos = 0;
+                f->gfx_out_active = 0;
             }
         } else if ((val & WPU_S1F_CTRL_CLEAR) != 0u) {
             if (f->computing)
@@ -916,6 +1041,10 @@ void wpu_a2pico2_slot1_fast_write(wpu_a2pico2_slot1_fast_t *f, unsigned reg,
             f->rt_out_active = 0;
             f->rt_out_len = 0;
             f->rt_out_pos = 0;
+            f->gfx_out = NULL;
+            f->gfx_out_len = 0;
+            f->gfx_out_pos = 0;
+            f->gfx_out_active = 0;
             /* CLEAR idle aborts RT session (FW-02: reconciled by
              * Core 0 at the next RT job, not mutated here). */
             s1f_rt_request_cancel(f);
@@ -945,6 +1074,11 @@ uint8_t wpu_a2pico2_slot1_fast_read(wpu_a2pico2_slot1_fast_t *f, unsigned reg)
     case WPU_S1F_REG_FIFO:
         if (f->computing)
             return 0; /* no output is published until DONE */
+        if (f->gfx_out_active) {
+            if (f->gfx_out != NULL && f->gfx_out_pos < f->gfx_out_len)
+                return f->gfx_out[f->gfx_out_pos++];
+            return 0;
+        }
         if (f->rt_out_active) {
             if (f->rt_out_pos < f->rt_out_len)
                 return f->rt_out[f->rt_out_pos++];
