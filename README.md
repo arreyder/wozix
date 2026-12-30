@@ -1,3 +1,5 @@
+![Wozix winged WZ and Rocky the raccoon](assets/wozix-rocky.png)
+
 # Wozix
 
 A Unix-like, multitasking operating system for the Enhanced Apple //e, built on maux.
@@ -13,3 +15,5 @@ On real hardware, we can boot from SmartPort, log in over serial and Ethernet, a
 This repository introduces the project. It does not yet contain a source distribution or a bootable release. Hardware listed here describes our development machine, not a minimum configuration.
 
 [December 2026 retrospective and hardware notes](docs/retrospective-2026-12.md)
+
+**Mascot:** Rocky the raccoon · **Project domain:** wozix.org
