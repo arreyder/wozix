@@ -50,6 +50,10 @@
 #define WPU_GFX_PG_MAX_RUN 24u
 #define WPU_GFX_PG_MAX_PAIRS 16u
 #define WPU_GFX_PG_RUN_MIN 9u
+/* Full 256 B page group: header 1 + 2x(5 RUN24 ops: 5*(2+24)=130) +
+ * end-group 1 = 262 B. A full 32-page resync plus EOF is 8,385 B. */
+#define WPU_GFX_PG_PAGE_BYTES 262u
+#define WPU_GFX_PG_FULL_WIRE_BYTES (32u * WPU_GFX_PG_PAGE_BYTES + 1u)
 #define WPU_GFX_WIRE_V1 0u /* permanent V1 scanline literal control */
 #define WPU_GFX_WIRE_PG 1u /* A2-4318 PG page-grouped RUN+PAIRS */
 #define WPU_GFX_SPAN_GAP_MAX 6u /* producer gap coalescing sweep upper bound */
@@ -202,9 +206,12 @@ int wpu_gfx_apply_hgr_scanlines(uint8_t *dst, const uint8_t *spans,
  * page groups: dirty visible offsets only ((y&0x7F)<0x78), contiguous runs
  * >= 9 emitted as RUN chunks <= 24 B, remaining dirty bytes accumulated as
  * PAIRS ops <= 16 pairs; groups emitted only for pages with >=1 dirty byte;
- * non-empty frames end with the 0x80 EOF sentinel. prev==NULL emits all
- * 7,680 visible bytes (full resync, 8,385 B incl. headers/EOF). Returns
- * bytes written, or 0 with *needed set (unchanged frame -> *needed=0). */
+ * non-empty frames end with the 0x80 EOF sentinel. Any page whose diff
+ * would exceed WPU_GFX_PG_PAGE_BYTES (262 B) falls back to a full-page RUN
+ * group, so every frame is <= WPU_GFX_PG_FULL_WIRE_BYTES (8,385 B incl.
+ * EOF). prev==NULL emits all 7,680 visible bytes (full resync, 8,385 B
+ * incl. headers/EOF). Returns bytes written, or 0 with *needed set
+ * (unchanged frame -> *needed=0). */
 size_t wpu_gfx_diff_hgr_pg(const uint8_t *cur, const uint8_t *prev,
                            uint8_t *out, size_t cap, size_t *needed);
 size_t wpu_gfx_emit_full_hgr_pg(const uint8_t *cur, uint8_t *out, size_t cap,
@@ -242,7 +249,9 @@ void wpu_gfx_abort_pending(wpu_gfx_ctx_t *ctx);
 size_t wpu_gfx_flush_page(wpu_gfx_ctx_t *ctx, wpu_gfx_hal_t *hal, uint8_t page,
                           uint8_t *span_out, size_t cap, size_t *needed);
 /* A2-4318 wire-mode-aware flush: wire_mode 0 = V1 canonical scanlines
- * (same as wpu_gfx_flush_page), 1 = PG page-grouped RUN+PAIRS. Any other
+ * (same as wpu_gfx_flush_page), 1 = PG page-grouped RUN+PAIRS. PG flushes
+ * fall back to the 8,385 B full-page resync whenever the encoded diff
+ * exceeds the PG upper bound or does not fit the caller buffer. Any other
  * wire_mode returns 0 with *needed=0 and leaves state untouched. Deferred
  * commit / HAL / invalidation semantics are identical to V1. */
 size_t wpu_gfx_flush_page_mode(wpu_gfx_ctx_t *ctx, wpu_gfx_hal_t *hal,

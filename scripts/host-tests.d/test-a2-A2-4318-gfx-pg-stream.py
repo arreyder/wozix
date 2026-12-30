@@ -8,7 +8,8 @@ and real apps/maux/woz_hgr.h woz_hgr_blit_pg_ram consumer, plain and
 ASan/UBSan. Covers wireframe-torus32, solid-torus32, solid-cube and maze
 (4 scenes x 64 frames, 32 per HGR page) with full 8,192-byte page compare
 (512 hole sentinels 0xA5 ^ off_lo, x=0/6/7/255/256/279 markers), core PG
-encode/apply API, invalid wire_mode>=2 ERR_PARAM, and 5 fault families
+encode/apply API including the 8-dirty/1-clean worst-case short-run
+fallback (<= 8,385 B), invalid wire_mode>=2 ERR_PARAM, and 5 fault families
 (partial FIFO drain, busy CTRL.CANCEL, foreign CRC32 mid-drain, owner
 teardown, malformed PG cmds/bit6/bit5/hole-write/truncation). Zero hardware,
 zero MAME, zero kernel bytes. Always runs make clean in finally.
@@ -57,6 +58,9 @@ def main():
                 return 1
         if "PG_CORE_API " not in out:
             print("FAIL: core PG API marker missing")
+            return 1
+        if "PG_CORE_API_WORST_CASE " not in out:
+            print("FAIL: core PG worst-case short-run diff marker missing")
             return 1
         if "FAIL " in out:
             print("FAIL: a CHECK failed in test output")

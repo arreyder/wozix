@@ -601,6 +601,28 @@ static void pg_pairs_add(pg_pairs_t *pp, uint8_t y, uint8_t v,
         pg_pairs_flush(pp, out, cap, total);
 }
 
+static size_t pg_emit_full_page(uint8_t *out, size_t cap, size_t total,
+                                uint8_t page, const uint8_t *cur)
+{
+    uint32_t seg, off, q;
+    size_t base = (size_t)page * 256u;
+
+    total = pg_emit(out, cap, total, (uint8_t)page);
+    for (seg = 0u; seg < 2u; seg++) {
+        uint32_t start = seg == 0u ? 0u : 128u;
+        for (off = 0u; off < 120u; off += WPU_GFX_PG_MAX_RUN) {
+            uint32_t k = 120u - off;
+            if (k > WPU_GFX_PG_MAX_RUN) k = WPU_GFX_PG_MAX_RUN;
+            total = pg_emit(out, cap, total, (uint8_t)k);
+            total = pg_emit(out, cap, total, (uint8_t)(start + off));
+            for (q = 0u; q < k; q++)
+                total = pg_emit(out, cap, total,
+                                cur[base + start + off + q]);
+        }
+    }
+    return pg_emit(out, cap, total, 0x00u);
+}
+
 /* A2-4318 frozen PG page-grouped RUN+PAIRS encoder. */
 size_t wpu_gfx_diff_hgr_pg(const uint8_t *cur, const uint8_t *prev,
                            uint8_t *out, size_t cap, size_t *needed) {
@@ -614,6 +636,7 @@ size_t wpu_gfx_diff_hgr_pg(const uint8_t *cur, const uint8_t *prev,
     }
     for (p = 0u; p < 32u; p++) {
         size_t base = (size_t)p * 256u;
+        size_t page_start;
         uint32_t y;
         int any = 0;
         pg_pairs_t pp;
@@ -627,6 +650,7 @@ size_t wpu_gfx_diff_hgr_pg(const uint8_t *cur, const uint8_t *prev,
         }
         if (!any) continue;
         pp.n = 0u;
+        page_start = total;
         total = pg_emit(out, cap, total, (uint8_t)p);
         groups++;
         /* Two visible segments per 256 B page: 0..119 and 128..247. */
@@ -677,6 +701,8 @@ size_t wpu_gfx_diff_hgr_pg(const uint8_t *cur, const uint8_t *prev,
         }
         pg_pairs_flush(&pp, out, cap, &total);
         total = pg_emit(out, cap, total, 0x00u);
+        if (total - page_start > WPU_GFX_PG_PAGE_BYTES)
+            total = pg_emit_full_page(out, cap, page_start, (uint8_t)p, cur);
     }
     if (groups == 0u) {
         if (needed) *needed = 0u;
@@ -849,6 +875,9 @@ size_t wpu_gfx_flush_page_mode(wpu_gfx_ctx_t *ctx, wpu_gfx_hal_t *hal,
         else
             n = wpu_gfx_diff_hgr_pg(ctx->hgr_cur, ctx->hgr_shadow[page],
                                     span_out, cap, &req);
+        if (req > WPU_GFX_PG_FULL_WIRE_BYTES ||
+            (n == 0u && req > cap))
+            n = wpu_gfx_emit_full_hgr_pg(ctx->hgr_cur, span_out, cap, &req);
     } else if (!ctx->hgr_shadow_valid[page]) {
         n = wpu_gfx_diff_hgr_scanlines(ctx->hgr_cur, NULL,
                                        ctx->span_merge_gap,

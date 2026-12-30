@@ -553,10 +553,11 @@ static void test_fault_busy_cancel(void)
     verify_page(0u);
     cmd_commit(0u, wpu_gfx_arena.seq);
 
-    /* Arm a second FLUSH_HGR for Page 1 and let the Core-0 worker finish
-     * it WITHOUT poll publication, then assert busy CANCEL ($04). */
+    /* Arm a second FLUSH_HGR for Page 1 in the active PG wire mode and let
+     * the Core-0 worker finish it WITHOUT poll publication, then assert
+     * busy CANCEL ($04). */
     draw_scene(SK_SOLID_CUBE, owner, handle, mirror_handle, 1u);
-    p[0] = 1u; p[1] = 4u; p[2] = 0u; p[3] = 0u;
+    p[0] = 1u; p[1] = 4u; p[2] = 0u; p[3] = g_wire_mode;
     stage_start(WPU_S1F_OP_GFX_FLUSH_HGR, p, 4u);
     CHECK(wpu_a2pico2_slot1_fast_busy(&g_fast));
     while (guard++ < 100000u) {
@@ -677,9 +678,11 @@ static void test_fault_owner_teardown(void)
     ha = cmd_builtin(owner_a, WPU_GFX_MESH_CUBE);
     mirror_create_mesh(SK_SOLID_CUBE, owner_a, &mha);
     draw_scene(SK_SOLID_CUBE, owner_a, ha, mha, 0u);
-    flen = do_flush(0u, 4u, 0u, g_wire, &res);
+    flen = flush_start(0u, 4u, 0u, &res);
     CHECK(flen == PG_FULL_WIRE_BYTES);
-    drain_fifo(g_wire, 300u); /* abandon uncommitted pending page 0 */
+    CHECK(flen > 300u);
+    drain_fifo(g_wire, 300u); /* partial drain; abandon uncommitted pending page 0 */
+    CHECK(g_fast.gfx_out_active != 0u && g_fast.gfx_out_pos == 300u);
     CHECK(wpu_gfx_has_pending(&wpu_gfx_arena));
     CHECK(wpu_gfx_arena.slots[WPU_GFX_HANDLE_SLOT(ha)].active != 0u);
 
@@ -830,6 +833,86 @@ static void test_fault_malformed_pg(void)
     fflush(stdout);
 }
 
+static void test_core_pg_worst_case_diff(void)
+{
+    uint8_t cur[WPU_GFX_HGR_BYTES], prev[WPU_GFX_HGR_BYTES];
+    uint8_t dst[WPU_GFX_HGR_BYTES], wire[WPU_GFX_SLOT1_OUT_MAX];
+    uint8_t pcur[WPU_GFX_HGR_BYTES], pprev[WPU_GFX_HGR_BYTES];
+    size_t need = 0u, used = 0u, i;
+    size_t n;
+    uint32_t p, y;
+    int eof = 0, nops;
+    size_t payload = 0u;
+
+    CHECK(WPU_GFX_PG_PAGE_BYTES == 262u);
+    CHECK(WPU_GFX_PG_FULL_WIRE_BYTES == (size_t)PG_FULL_WIRE_BYTES);
+    build_visible_mask();
+    fill_sentinel(cur);
+    fill_sentinel(prev);
+    /* 8 dirty / 1 clean repeating across both 120-byte visible segments
+     * of every 256 B page: PAIRS would expand to 444 B/page / 14,209 B,
+     * so each page must fall back to its 262 B full RUN group. */
+    for (p = 0u; p < 32u; p++) {
+        size_t base = (size_t)p * 256u;
+        for (y = 0u; y < 256u; y++) {
+            if ((y & 0x7Fu) >= 0x78u)
+                continue;
+            if (((y & 0x7Fu) % 9u) != 8u)
+                cur[base + y] = (uint8_t)(prev[base + y] ^ 0x5Au);
+        }
+    }
+    n = wpu_gfx_diff_hgr_pg(cur, prev, wire, PG_FULL_WIRE_BYTES, &need);
+    CHECK(n == PG_FULL_WIRE_BYTES && need == PG_FULL_WIRE_BYTES);
+    CHECK(validate_wire(wire, n, &eof, &payload) == 0);
+    CHECK(eof == 1 && payload == 7680u);
+    fill_sentinel(dst);
+    CHECK(wpu_gfx_apply_hgr_pg(dst, wire, n) == 0);
+    for (i = 0u; i < WPU_GFX_HGR_BYTES; i++) {
+        if (g_visible_mask[i])
+            CHECK(dst[i] == cur[i]);
+        else
+            CHECK(dst[i] == sentinel_byte(i));
+    }
+    /* An oversized caller buffer must still receive the bounded <= 8,385 B
+     * frame, never the old 14,209 B expansion. */
+    memset(wire, 0, sizeof wire);
+    need = 0u;
+    n = wpu_gfx_diff_hgr_pg(cur, prev, wire, sizeof wire, &need);
+    CHECK(n == PG_FULL_WIRE_BYTES && need == PG_FULL_WIRE_BYTES);
+    /* One byte short -> n=0 with bounded needed, not unbounded expansion. */
+    need = 0u;
+    n = wpu_gfx_diff_hgr_pg(cur, prev, wire, PG_FULL_WIRE_BYTES - 1u, &need);
+    CHECK(n == 0u && need == PG_FULL_WIRE_BYTES);
+    /* A single dense short-run page falls back per page: 262 B + EOF. */
+    fill_sentinel(pcur);
+    fill_sentinel(pprev);
+    for (y = 0u; y < 256u; y++) {
+        if ((y & 0x7Fu) >= 0x78u)
+            continue;
+        if (((y & 0x7Fu) % 9u) != 8u)
+            pcur[y] = (uint8_t)(pprev[y] ^ 0x5Au);
+    }
+    need = 0u;
+    n = wpu_gfx_diff_hgr_pg(pcur, pprev, wire, sizeof wire, &need);
+    CHECK(n == WPU_GFX_PG_PAGE_BYTES + 1u && need == n);
+    CHECK(validate_wire(wire, n, &eof, &payload) == 0);
+    CHECK(eof == 1 && payload == 240u);
+    fill_sentinel(dst);
+    nops = woz_hgr_blit_pg_ram(dst, wire, n, WOZ_HGR_BIT7_KEEP, &used);
+    CHECK(nops > 0 && used == n);
+    for (y = 0u; y < 256u; y++) {
+        if ((y & 0x7Fu) >= 0x78u)
+            CHECK(dst[y] == sentinel_byte(y));
+        else
+            CHECK(dst[y] == pcur[y]);
+    }
+    printf("PG_CORE_API_WORST_CASE pattern=8-dirty-1-clean pages=32 "
+           "full_diff_bytes=%u old_pairs_bytes=14209 single_page_bytes=%u "
+           "bounded=1\n", (unsigned)PG_FULL_WIRE_BYTES,
+           (unsigned)(WPU_GFX_PG_PAGE_BYTES + 1u));
+    fflush(stdout);
+}
+
 static void test_core_pg_api(void)
 {
     uint8_t cur[WPU_GFX_HGR_BYTES], prev[WPU_GFX_HGR_BYTES];
@@ -912,6 +995,7 @@ int main(void)
     CHECK(woz_hgr_x_byte[279] == 39u && woz_hgr_x_bit[279] == 0x40u);
 
     test_core_pg_api();
+    test_core_pg_worst_case_diff();
     run_closed_loop_scene(SK_WIRE_TORUS);
     run_closed_loop_scene(SK_SOLID_TORUS);
     run_closed_loop_scene(SK_SOLID_CUBE);

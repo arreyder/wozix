@@ -690,7 +690,7 @@ WOZ_HGR_NOINLINE int woz_hgr_blit_pg(uint8_t *page, woz_hgr_getc_t getc,
     for (;;) {
         int h = getc(ctx);
         uint8_t hdr, cmd;
-        size_t base;
+        uint16_t base;
 
         if (h < 0)
             return -WOZ_HGR_EIO;
@@ -699,12 +699,12 @@ WOZ_HGR_NOINLINE int woz_hgr_blit_pg(uint8_t *page, woz_hgr_getc_t getc,
             return nops; /* end-of-frame sentinel, stops cleanly */
         if (hdr & 0x60u)
             return -WOZ_HGR_EINVAL; /* bank bit6 / reserved bit5 */
-        base = (size_t)(hdr & 0x1Fu) * 256u;
+        base = (uint16_t)((hdr & 0x1Fu) * 256u);
         for (;;) {
             int c = getc(ctx);
             uint8_t buf[WOZ_HGR_PG_MAX_PAIRS * 2u];
             uint8_t cbyte;
-            uint32_t n, t;
+            uint16_t n, t;
 
             if (c < 0)
                 return -WOZ_HGR_EIO; /* truncated EOF / group */
@@ -712,13 +712,14 @@ WOZ_HGR_NOINLINE int woz_hgr_blit_pg(uint8_t *page, woz_hgr_getc_t getc,
             if (cmd == 0x00u)
                 break; /* end group; next byte is next header/0x80 */
             if (cmd >= 0x01u && cmd <= WOZ_HGR_PG_MAX_RUN) {
-                uint32_t k = cmd, y, yy;
+                uint16_t k = cmd, y, yy;
                 int yb = getc(ctx);
 
                 if (yb < 0)
                     return -WOZ_HGR_EIO;
                 y = (uint8_t)yb;
-                if (y + k > 256u || base + y + k > WOZ_HGR_BYTES)
+                if ((unsigned)(y + k) > 256u ||
+                    (unsigned)(base + y + k) > WOZ_HGR_BYTES)
                     return -WOZ_HGR_EINVAL;
                 for (t = 0u; t < k; ++t)
                     if (((y + t) & 0x7Fu) >= WOZ_HGR_HOLE_BASE)
@@ -744,13 +745,13 @@ WOZ_HGR_NOINLINE int woz_hgr_blit_pg(uint8_t *page, woz_hgr_getc_t getc,
                     buf[t] = (uint8_t)pb;
                 }
                 for (t = 0u; t < n; ++t) {
-                    uint32_t y = buf[t * 2u];
+                    uint16_t y = buf[t * 2u];
                     if ((y & 0x7Fu) >= WOZ_HGR_HOLE_BASE ||
-                        base + y >= WOZ_HGR_BYTES)
+                        (unsigned)(base + y) >= WOZ_HGR_BYTES)
                         return -WOZ_HGR_EINVAL; /* screen-hole write */
                 }
                 for (t = 0u; t < n; ++t) {
-                    uint32_t y = buf[t * 2u];
+                    uint16_t y = buf[t * 2u];
                     cbyte = woz_hgr_pg_bit7(buf[t * 2u + 1u], bit7);
                     page[base + y] = cbyte;
                 }
